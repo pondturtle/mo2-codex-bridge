@@ -12,10 +12,11 @@ from pathlib import Path
 
 from .common import atomic_write, contained_path
 from .nexus_archive import (
-    capture_archive_baseline, capture_retry_baseline, inspect_existing_nexus_archive, inspect_nexus_archive,
-    observe_nexus_transfer_start, revalidate_verified_archive,
+    capture_archive_baseline, capture_nexus_submission, capture_nexus_transfer_start, capture_retry_baseline,
+    inspect_existing_nexus_archive, inspect_nexus_archive, revalidate_nexus_submission,
+    revalidate_nexus_transfer_start, revalidate_verified_archive,
 )
-from .nexus_catalog import PublicCatalogBackoff, fetch_public_files
+from .nexus_catalog import PublicCatalogBackoff, PublicCatalogCooldown, fetch_public_files
 from .nexus_links import NexusLink, managed_nexus_game, normalize_nexus_file, normalize_nexus_files, parse_nexus_link
 from .nexus_native import NexusNative
 
@@ -23,13 +24,21 @@ from .nexus_native import NexusNative
 _LOOKUP_TIMEOUT = 40
 _LOOKUP_TTL = 300
 _MAX_LOOKUPS = 16
+_MAX_EXACT_TIMEOUTS = 256
 _MAX_CHECKS = 8
 _MAX_EXISTING_CHECKS = 4
 _EXISTING_MAX_RESULT_AGE = 60
 _MAX_RECEIPT = 4 * 1024 * 1024
 _DOWNLOAD_ID = re.compile(r"[a-f0-9]{64}")
 _NATIVE_START_INTERVAL = 5
-_START_OBSERVATION_TTL = 5
+_EXACT_TIMEOUT = {
+    "status": "unavailable", "lookup_timed_out": True,
+    "message": "MO2 did not return exact-file metadata in time. Use nexus_files with retry_lookup=true to request a new lookup.",
+}
+
+
+class _NativeEvidenceChanged(ValueError):
+    """The reserved request is safe to block before the native handoff."""
 
 
 def _identity(game, mod_id, file_id):
@@ -46,7 +55,7 @@ class NexusDownloads:
     """Organizer calls stay on its GUI thread. Workers do network metadata or hashing."""
 
     def __init__(self, organizer, data, *, window=None, native=None, catalog=fetch_public_files,
-                 executor=None, clock=time.monotonic):
+                 executor=None, clock=time.monotonic, wall_clock=time.time):
         self.organizer = organizer
         self.store = Path(data) / "nexus-download-intents"
         self.native = NexusNative(organizer, window=window) if native is None else native
@@ -56,8 +65,9 @@ class NexusDownloads:
         self.clock = clock
         self.started_at = self.clock()
         self.pacing = None
-        self.public_backoff_until = 0
+        self.catalog_cooldown = PublicCatalogCooldown(data, clock=clock, wall_clock=wall_clock)
         self.lookups = {}
+        self._native_timeouts = set()
         self.checks = {}
         self.existing_checks = {}
         self.cancelled = threading.Event()
@@ -88,15 +98,28 @@ class NexusDownloads:
         managed = self.organizer.managedGame()
         return managed_nexus_game(managed), managed.gameShortName(), self.organizer.downloadsPath()
 
-    def _receipt_path(self, download_id):
+    def _receipt_path(self, download_id, *, create_store=False):
         if not isinstance(download_id, str) or not _DOWNLOAD_ID.fullmatch(download_id):
             raise ValueError("An exact Nexus download ID is required")
         if self.store.is_symlink() or self.store.is_junction():
             raise ValueError("Linked Nexus download receipt store refused")
+        if create_store:
+            # Bind the path after the directory exists, including when a
+            # competing client creates it between the two path resolutions.
+            self.store.mkdir(parents=True, exist_ok=True)
+            if self.store.is_symlink() or self.store.is_junction():
+                raise ValueError("Linked Nexus download receipt store refused")
+        else:
+            try:
+                self.store.lstat()
+            except FileNotFoundError:
+                return None
         return contained_path(self.store, download_id + ".json")
 
     def _read_record(self, download_id):
         path = self._receipt_path(download_id)
+        if path is None:
+            return None
         try:
             with path.open("rb") as stream:
                 raw = stream.read(_MAX_RECEIPT + 1)
@@ -148,11 +171,10 @@ class NexusDownloads:
         return child
 
     def _reserve(self, record):
-        path = self._receipt_path(record["download_id"])
         encoded = json.dumps(record, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > _MAX_RECEIPT:
             raise ValueError("Nexus download baseline exceeds its receipt size limit")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = self._receipt_path(record["download_id"], create_store=True)
         # Publish a complete, flushed receipt without replacing a competing
         # reservation. No native submission has occurred before this point.
         fd, temporary = tempfile.mkstemp(prefix=".nexus-intent-", dir=path.parent)
@@ -173,21 +195,63 @@ class NexusDownloads:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def _lookup(self, link):
+    def _expire_native_lookup(self, key, item):
+        self._native_timeouts.add(key)
+        del self.lookups[key]
+        item.update(_EXACT_TIMEOUT)
+        cancel = item.pop("cancel", None)
+        if cancel is not None:
+            cancel()
+
+    def _fetch_catalog(self, game, mod_id):
+        if self.catalog is fetch_public_files:
+            return self.catalog(game, mod_id, cooldown=self.catalog_cooldown, cancelled=self.cancelled.is_set)
+        return self.catalog_cooldown.request(lambda: self.catalog(game, mod_id), cancelled=self.cancelled.is_set)
+
+    def _catalog_result(self, key, item):
+        cooled = self._public_backoff(self.clock())
+        if cooled is not None:
+            return cooled
+        del self.lookups[key]
+        result = self._rate_limited(0)
+        if item["retry_after_seconds"]:
+            result["message"] = "The Nexus catalog cooldown ended. Repeat the lookup if needed."
+        return result
+
+    def _lookup(self, link, *, retry_lookup=False):
         now = self.clock()
-        for key, item in list(self.lookups.items()):
+        key = (link.game, link.mod_id, link.file_id)
+        for cached, item in list(self.lookups.items()):
             self._poll_catalog(item, now)
+            if item["status"] == "rate_limited":
+                if item["retry_after_seconds"] and self._public_backoff(self.clock()) is None:
+                    del self.lookups[cached]
+                # A zero delay is reported once to the requester.
+                continue
             if now < item["expires"]:
                 continue
             if item.get("future") is not None:
                 continue
-            if item.get("cancel") is not None:
-                item["cancel"]()
-            del self.lookups[key]
-        key = (link.game, link.mod_id, link.file_id)
+            if item["status"] == "pending" and cached[2] is not None:
+                self._expire_native_lookup(cached, item)
+            else:
+                del self.lookups[cached]
         item = self.lookups.get(key)
         if item is not None:
-            return item
+            if item["status"] == "rate_limited":
+                return self._catalog_result(key, item)
+            if link.file_id is None and item["status"] == "pending":
+                cooled = self._public_backoff(self.clock())
+                if cooled is not None:
+                    return cooled
+            if not retry_lookup or item["status"] != "unavailable":
+                return item
+            del self.lookups[key]
+        retrying_timeout = key in self._native_timeouts
+        if retrying_timeout and not retry_lookup:
+            return dict(_EXACT_TIMEOUT)
+        if link.file_id is not None and not retrying_timeout and len(self._native_timeouts) >= _MAX_EXACT_TIMEOUTS:
+            raise ValueError("Too many exact Nexus lookups have timed out. Retry one existing lookup or restart MO2.")
         if link.file_id is None:
             cooled = self._public_backoff(now)
             if cooled is not None:
@@ -201,37 +265,54 @@ class NexusDownloads:
             del self.lookups[previous]
         item = {"status": "pending", "expires": now + _LOOKUP_TIMEOUT}
         self.lookups[key] = item
+        self._native_timeouts.discard(key)
+
+        def still_pending():
+            if self.lookups.get(key) is not item or item["status"] != "pending":
+                return False
+            if self.clock() >= item["expires"]:
+                self._expire_native_lookup(key, item)
+                return False
+            return True
 
         def failed(_reason=None):
-            if self.lookups.get(key) is item:
+            if still_pending():
+                item.pop("cancel", None)
                 item.update(status="unavailable", message="MO2 did not confirm metadata for the exact Nexus file.",
                             expires=self.clock() + _LOOKUP_TIMEOUT)
 
         def succeeded(raw):
-            if self.lookups.get(key) is not item:
+            if not still_pending():
                 return
             try:
                 result = normalize_nexus_file(raw, requested_file_id=link.file_id)
             except (ValueError, TypeError):
                 failed()
                 return
+            item.pop("cancel", None)
             item.update(status="available", data={"file": result}, expires=self.clock() + _LOOKUP_TTL)
 
         try:
             if link.file_id is None:
-                item["future"] = self.executor.submit(self.catalog, link.game, link.mod_id)
+                item["future"] = self.executor.submit(self._fetch_catalog, link.game, link.mod_id)
             else:
-                item["cancel"] = self.native.request_file(link.game, link.mod_id, link.file_id, succeeded, failed)
+                cancel = self.native.request_file(link.game, link.mod_id, link.file_id, succeeded, failed)
+                if item["status"] == "pending":
+                    item["cancel"] = cancel
         except Exception:
             failed()
-        return self._poll_catalog(item, now)
+        self._poll_catalog(item, now)
+        return self._catalog_result(key, item) if item["status"] == "rate_limited" else item
+
+    @staticmethod
+    def _rate_limited(seconds):
+        return {"status": "rate_limited", "retry_after_seconds": seconds,
+                "message": "Nexus requested a pause before another public catalog request."
+                           if seconds else "Nexus declined the catalog request without specifying a wait. Repeat the lookup if needed."}
 
     def _public_backoff(self, now):
-        remaining = self.public_backoff_until - now
-        if remaining > 0:
-            return {"status": "rate_limited", "retry_after_seconds": math.ceil(remaining),
-                    "message": "Nexus requested a pause before another public catalog request."}
-        return None
+        remaining = self.catalog_cooldown.remaining(now)
+        return self._rate_limited(remaining) if remaining else None
 
     def _poll_catalog(self, item, now):
         future = item.get("future")
@@ -242,13 +323,7 @@ class NexusDownloads:
             data = normalize_nexus_files(future.result())
             item.update(status="available", data=data, expires=now + _LOOKUP_TTL)
         except PublicCatalogBackoff as delay:
-            self.public_backoff_until = max(self.public_backoff_until, now + delay.retry_after_seconds)
-            cooled = self._public_backoff(now)
-            if cooled is None:
-                item.update(status="unavailable", message="Nexus did not return a public file catalog.",
-                            expires=now + _LOOKUP_TIMEOUT)
-            else:
-                item.update(cooled, expires=self.public_backoff_until)
+            item.update(self._rate_limited(delay.retry_after_seconds))
         except Exception:
             item.update(status="unavailable",
                         message="Public Nexus file metadata is unavailable. Use the Nexus Files page.",
@@ -256,20 +331,23 @@ class NexusDownloads:
         return item
 
     def files(self, params):
-        link = self._link(params, {"url", "file_id", "offset", "limit"})
+        link = self._link(params, {"url", "file_id", "offset", "limit", "retry_lookup"})
         offset, limit = params.get("offset", 0), params.get("limit", 30)
+        retry_lookup = params.get("retry_lookup", False)
+        if type(retry_lookup) is not bool or (link.file_id is None and "retry_lookup" in params):
+            raise ValueError("Retry requires an exact Nexus file and a boolean retry_lookup value")
         if (type(offset) is not int or not 0 <= offset <= 5000
                 or type(limit) is not int or not 1 <= limit <= 50
                 or (link.file_id is not None and {"offset", "limit"} & params.keys())):
             raise ValueError("Use an offset from 0 to 5000 and a file-list limit from 1 to 50")
-        info = self._lookup(link)
+        info = self._lookup(link, retry_lookup=retry_lookup)
         result = {"status": info["status"], "game": link.game, "mod_id": link.mod_id,
                   "file_id": link.file_id, "files_url": link.files_url}
         if "message" in info:
             result["message"] = info["message"]
-        if info["status"] == "rate_limited":
-            result.update(self._public_backoff(self.clock()) or
-                          {"status": "unavailable", "message": "Repeat the catalog request to try again."})
+        for field in ("retry_after_seconds", "lookup_timed_out"):
+            if field in info:
+                result[field] = info[field]
         if info["status"] == "available":
             data = info["data"]
             if "files" in data:
@@ -357,11 +435,18 @@ class NexusDownloads:
         cooled = self._public_backoff(self.clock())
         if cooled is not None:
             return cooled
+        if catalog["status"] == "rate_limited":
+            return {key: catalog[key] for key in ("status", "retry_after_seconds", "message")}
+        if catalog["status"] != "available":
+            if catalog["status"] == "pending":
+                return None
+            raise ValueError("The public Nexus catalog could not be verified. Use the manual Mod Manager Download workflow.")
         info = self._lookup(link)
-        if "pending" in (catalog["status"], info["status"]):
+        if info["status"] == "pending":
             return None
-        if info["status"] != "available" or catalog["status"] != "available":
-            raise ValueError("MO2 could not confirm this exact Nexus file. Use the manual Mod Manager Download workflow.")
+        if info["status"] != "available":
+            raise ValueError("MO2 could not confirm this exact Nexus file. Use nexus_files with retry_lookup=true "
+                             "to retry metadata explicitly, or use the manual Mod Manager Download workflow.")
         file_info = info["data"]["file"]
         if file_info.get("category_id") not in {1, 2, 3, 4, 5}:
             raise ValueError("This file is not confirmed as a direct-download category. Use its Nexus Files page.")
@@ -383,6 +468,10 @@ class NexusDownloads:
         return contained_path(directory, "nexus-native-start.json")
 
     def _pacing_marker(self):
+        try:
+            self.store.parent.lstat()
+        except FileNotFoundError:
+            return None
         path = self._pacing_path()
         try:
             with path.open("rb") as handle:
@@ -408,26 +497,171 @@ class NexusDownloads:
             record = self._read(previous)
             if record is None or record["mode"] != "premium" or record["baseline"].get("existing"):
                 raise ValueError("The previous automatic Nexus start receipt could not be verified.")
-            self._ensure_scope(record, *scope)
             self.pacing = {"record": record, "submitted": self.started_at}
-        self._ensure_scope(self.pacing["record"], *scope)
-        return self.pacing
+        state = self.pacing
+        record = state["record"]
+        self._ensure_scope(record, *scope[:2], record["downloads_root"])
+        move = state.get("relocation")
+        moved = Path(record["downloads_root"]) != Path(scope[2]).absolute()
+        if move is not None and (not moved or move["scope"] != scope):
+            if move.get("future") is not None:
+                move["future"].cancel()
+            del state["relocation"]
+        if moved:
+            state.setdefault("relocation", {"scope": scope})
+        return state
 
-    def _record_native_start(self, record, expected_previous):
+    @staticmethod
+    def _relocation_roots(record, scope):
+        from .nexus_archive import _UNFINISHED, _download_files, _matching_root, _root
+
+        new, new_identity = _root(scope[2])
+        if any(name.endswith(_UNFINISHED) for name in _download_files(new)):
+            # An incomplete payload copied without its sidecar can be absent
+            # from the native queue and still belong to the preceding attempt.
+            raise ValueError("The new Downloads folder contains an unfinished payload")
+        original = Path(record["downloads_root"])
+        baseline = record["baseline"]
+        if not original.is_absolute() or Path(baseline["root"]) != original:
+            raise ValueError("The preceding receipt has no matching original location")
+        try:
+            old, _ = _matching_root(original, baseline)
+        except FileNotFoundError:
+            # A rename preserves the original directory identity. The copy of
+            # its baseline is used only for evidence, never to rebind a receipt.
+            if new_identity != baseline["root_identity"]:
+                raise
+            baseline = {**baseline, "root": str(new)}
+            _matching_root(new, baseline)
+            old = new
+        if old != new and new_identity == baseline["root_identity"]:
+            raise ValueError("The two Downloads paths resolve to the same directory")
+        return old, baseline, new, new_identity
+
+    def _observe_relocation(self, record, scope):
+        old, baseline, new, new_identity = self._relocation_roots(record, scope)
+        target, name = record["target"], record.get("expected_name")
+        cancelled = self.cancelled.is_set
+        terminal = inspect_nexus_archive(old, target, baseline, cancelled=cancelled)
+        if terminal["status"] in {"waiting", "metadata_only"}:
+            absence = capture_retry_baseline(old, target, baseline, expected_name=name)
+            if absence["_directory_proof"] != terminal.get("_directory_proof"):
+                return None
+            terminal = {"absence": absence}
+        elif terminal["status"] != "verified":
+            return None
+
+        proof = {"old_root": old, "baseline": baseline, "terminal": terminal,
+                 "new_root": new, "new_identity": new_identity}
+        if old != new:
+            new_baseline = capture_archive_baseline(new, target)
+            if new_baseline["existing"]:
+                copied_baseline, copied = inspect_existing_nexus_archive(new, target, cancelled=cancelled)
+                if (copied["status"] != "verified" or "archive" not in terminal
+                        or (name and name.casefold() in new_baseline["names"]
+                            and copied["archive"]["name"].casefold() != name.casefold())
+                        or any(copied["archive"][k] != terminal["archive"][k] for k in ("bytes", "sha256"))):
+                    return None
+                proof.update(new_baseline=copied_baseline, copied=copied)
+            else:
+                proof.update(new_baseline=new_baseline,
+                             new_absence=capture_retry_baseline(new, target, new_baseline, expected_name=name))
+        return proof, self.clock()
+
+    def _relocation_still_holds(self, state):
+        move = state["relocation"]
+        saved = move.get("proof")
+        record = state["record"]
+        target, name = record["target"], record.get("expected_name")
+        if (not saved or self.clock() < move["due"] or self._scope() != move["scope"]
+                or not self._queue_idle(target["game"])):
+            return False
+        try:
+            if self._read(record["download_id"]) != record:
+                return False
+            old, baseline, new, identity = self._relocation_roots(record, move["scope"])
+            if (old != saved["old_root"] or new != saved["new_root"] or identity != saved["new_identity"]
+                    or baseline != saved["baseline"]):
+                return False
+            terminal = saved["terminal"]
+            if "absence" in terminal:
+                if capture_retry_baseline(old, target, baseline, expected_name=name) != terminal["absence"]:
+                    return False
+            elif not revalidate_verified_archive(old, target, baseline, terminal):
+                return False
+            if "new_absence" in saved:
+                if capture_retry_baseline(new, target, saved["new_baseline"], expected_name=name) != saved["new_absence"]:
+                    return False
+            if "copied" in saved and not revalidate_verified_archive(new, target, saved["new_baseline"], saved["copied"]):
+                return False
+            return (self._scope() == move["scope"] and self._queue_idle(target["game"])
+                    and self._pacing_marker() == record["download_id"])
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            return False
+
+    def _defer_relocated_start(self, state):
+        move = state["relocation"]
+        record = state["record"]
+        status = {"status": "waiting_for_previous_download", "previous_download_id": record["download_id"]}
+        if not self._queue_idle(record["target"]["game"]):
+            return dict(status, reason="downloads_relocation_queue_busy",
+                        message="Confirm MO2 is the only instance and finish or cancel unfinished downloads before changing locations.")
+        future = move.get("future")
+        if future is not None and future.done():
+            del move["future"]
+            try:
+                checked = future.result()
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                checked = None
+            if checked is None:
+                return dict(status, reason="downloads_relocation_unverified",
+                            message="The original request or new Downloads location could not be verified. "
+                                    "Check the preceding ID and both folders for unfinished files before trying again.")
+            proof, checked_at = checked
+            move["proof"] = proof
+            started = max(state["submitted"], state.get("confirmed", state["submitted"]))
+            if "archive" in proof["terminal"]:
+                started = max(started, checked_at)
+            move["due"] = started + _NATIVE_START_INTERVAL
+            future = None
+        if "proof" in move:
+            now = self.clock()
+            if now < move["due"]:
+                return {"status": "download_paced", "previous_download_id": record["download_id"],
+                        "retry_after_seconds": math.ceil(move["due"] - now),
+                        "message": "Wait for the download start interval, then repeat the exact approved request."}
+            if self._relocation_still_holds(state):
+                return None
+            del move["proof"]
+        if future is None:
+            try:
+                move["future"] = self.executor.submit(self._observe_relocation, record, move["scope"])
+            except RuntimeError:
+                return dict(status, reason="downloads_relocation_unverified",
+                            message="The location check could not start. Check the preceding ID before trying again.")
+        return dict(status, reason="downloads_relocation_checking",
+                    message="Checking the previous download and the new Downloads location. Repeat this exact request for the result.")
+
+    def _record_native_start(self, record, expected_previous, ready):
         path = self._pacing_path()
 
         def still_current():
             if self._pacing_marker() != expected_previous:
                 raise ValueError("The preceding automatic download changed before submitting.")
+            if not ready():
+                raise _NativeEvidenceChanged()
+            if self._pacing_marker() != expected_previous:
+                raise _NativeEvidenceChanged()
 
         raw = json.dumps({"download_id": record["download_id"]}).encode("ascii")
         atomic_write(path, raw, before_replace=still_current)
         self.pacing = {"record": record, "submitted": self.clock()}
 
     def _observe_preceding_start(self, record):
-        confirmed = observe_nexus_transfer_start(record["downloads_root"], record["target"], record["baseline"],
+        evidence = capture_nexus_transfer_start(record["downloads_root"], record["target"], record["baseline"],
+                                                 expected_name=record.get("expected_name"),
                                                  cancelled=self.cancelled.is_set)
-        return confirmed, self.clock()
+        return evidence, self.clock()
 
     def _confirmed_absence_still_holds(self, state):
         record = state["record"]
@@ -440,48 +674,64 @@ class NexusDownloads:
         except (OSError, ValueError, RuntimeError):
             return False
 
+    def _preceding_start_still_holds(self, state, retry_of):
+        if state is None:
+            return True
+        if "relocation" in state:
+            return self._relocation_still_holds(state)
+        due = state.get("confirmed", state["submitted"]) + _NATIVE_START_INTERVAL
+        if self.clock() < due:
+            return False
+        record = state["record"]
+        if retry_of == record["download_id"]:
+            # The approved retry rechecks the exact absence and idle queue
+            # in its own ready callback immediately before the handoff.
+            return True
+        if "absent" in state and self._confirmed_absence_still_holds(state):
+            return True
+        evidence = state.get("evidence")
+        return evidence is not None and revalidate_nexus_transfer_start(
+            record["downloads_root"], record["target"], record["baseline"], evidence,
+            expected_name=record.get("expected_name"))
+
     def _defer_native_start(self, state, *, retry_of):
         if state is None:
             return None
+        if "relocation" in state:
+            return self._defer_relocated_start(state)
         now = self.clock()
         record = state["record"]
         previous = record["download_id"]
-        # An approved retry already proved exact absence and an idle queue.
-        # A status-proven failure allows a subsequent, separately requested start.
-        due = state.get("confirmed", state["submitted"]) + _NATIVE_START_INTERVAL
-        if now >= due:
-            if retry_of == previous or ("absent" in state and self._confirmed_absence_still_holds(state)):
-                return None
-            state.pop("absent", None)
-        if now < due and (retry_of == previous or "absent" in state or "confirmed" in state):
-            return {"status": "download_paced", "previous_download_id": previous,
-                    "retry_after_seconds": math.ceil(due - now),
-                    "message": "Wait for the download start interval, then repeat the exact approved request."}
-
         future = state.get("future")
         if future is not None and future.done():
             del state["future"]
             try:
-                started, observed = future.result()
-                fresh = started and 0 <= now - observed <= _START_OBSERVATION_TTL
+                evidence, observed = future.result()
             except Exception:
-                fresh = False
-            if fresh:
-                if "confirmed" in state:
-                    return None
-                state["confirmed"] = now
-                return {"status": "download_paced", "previous_download_id": previous,
-                        "retry_after_seconds": _NATIVE_START_INTERVAL,
-                        "message": "The previous transfer started. Wait before repeating the exact approved request."}
-            state.pop("confirmed", None)
-            future = None
-        if future is None:
+                evidence = None
+            now = self.clock()
+            if evidence is not None and state["submitted"] <= observed <= now:
+                # This is a historical start fact. Slow polling does not
+                # invalidate it, but the current transfer still has to match.
+                state.setdefault("confirmed", observed)
+                state["evidence"] = evidence
+
+        due = state.get("confirmed", state["submitted"]) + _NATIVE_START_INTERVAL
+        if now < due and (retry_of == previous or "absent" in state or "confirmed" in state):
+            return {"status": "download_paced", "previous_download_id": previous,
+                    "retry_after_seconds": math.ceil(due - now),
+                    "message": "Wait for the download start interval, then repeat the exact approved request."}
+        if self._preceding_start_still_holds(state, retry_of):
+            return None
+        state.pop("evidence", None)
+        state.pop("absent", None)
+        if "future" not in state:
             try:
                 state["future"] = self.executor.submit(self._observe_preceding_start, record)
             except RuntimeError:
                 pass  # The bridge is closing or its worker is unavailable.
         return {"status": "waiting_for_previous_download", "previous_download_id": previous,
-                "message": "The previous exact transfer has not been confirmed. Check its download ID. "
+                "message": "Current evidence for the previous exact transfer is pending or unavailable. Check its download ID. "
                            "No new download was submitted."}
 
     def _claim_and_submit(self, record, scope, native_call, *, ready=None, before_claim=None, retry_of=None):
@@ -491,6 +741,8 @@ class NexusDownloads:
             deferred = self._defer_native_start(previous, retry_of=retry_of)
             if deferred is not None:
                 return deferred
+            if retry_of is None and ready is not None and not ready():
+                raise ValueError("Downloads evidence changed before reservation. Check for the exact file in MO2 Downloads.")
         if before_claim is not None:
             before_claim()
         if not self._reserve(record):
@@ -500,15 +752,26 @@ class NexusDownloads:
             self._ensure_scope(prior, *scope)
             return self._existing(prior)
         result = self._public(record)
-        if ready is not None and not ready():
+        if native_call is None and ready is not None and not ready():
             result.pop("url", None)
             result.update(status="submission_blocked",
                           message="MO2's queue or Downloads directory changed after reserving this attempt. Check this new ID before taking action.")
             return result
         if native_call is not None:
             expected = None if previous is None else previous["record"]["download_id"]
+
+            def final_ready():
+                return (self._scope() == scope and self._preceding_start_still_holds(previous, retry_of)
+                        and (ready is None or ready())
+                        and self._public_backoff(self.clock()) is None)
+
             try:
-                self._record_native_start(record, expected)
+                self._record_native_start(record, expected, final_ready)
+            except _NativeEvidenceChanged:
+                result.update(status="submission_blocked",
+                              message="Download evidence changed before the MO2 handoff. "
+                                      "This request was not submitted. Check the reserved ID.")
+                return result
             except (OSError, ValueError, RuntimeError):
                 result.update(status="submission_blocked",
                               message="The start interval record could not be saved. "
@@ -559,7 +822,21 @@ class NexusDownloads:
         record = {"schema": 1, "download_id": download_id, "mode": mode,
                   "target": target, "downloads_root": str(Path(root).absolute()), "baseline": baseline,
                   "expected_name": expected_name}
-        return self._claim_and_submit(record, (game, short_name, root), native_call, before_claim=before_claim)
+        scope = game, short_name, root
+        evidence = None
+
+        def ready():
+            nonlocal evidence
+            if self._scope() != scope:
+                return False
+            if evidence is None:
+                evidence = capture_nexus_submission(root, target, baseline, expected_name=expected_name)
+                return evidence is not None
+            return revalidate_nexus_submission(root, target, baseline,
+                                               expected_name=expected_name, evidence=evidence)
+
+        return self._claim_and_submit(record, scope, native_call,
+                                      ready=ready if native_call is not None else None, before_claim=before_claim)
 
     def _queue_idle(self, game):
         return (self.native.only_live_mo2_instance() is True
@@ -624,9 +901,54 @@ class NexusDownloads:
     @staticmethod
     def _ensure_scope(record, game, short_name, root):
         target = record["target"]
-        if (target["game"] != game or target["game_short"] != short_name
-                or Path(record["downloads_root"]) != Path(root).absolute()):
-            raise ValueError("This Nexus download belongs to another managed game or Downloads directory")
+        if target["game"] != game or target["game_short"] != short_name:
+            raise ValueError("This Nexus download belongs to a different managed game.")
+        if Path(record["downloads_root"]) != Path(root).absolute():
+            raise ValueError("This Nexus download belongs to the original MO2 Downloads directory. "
+                             "Restore that location to check or retry the same ID.")
+
+    def _inspect_tracked_archive(self, record):
+        result = inspect_nexus_archive(record["downloads_root"], record["target"], record["baseline"],
+                                       cancelled=self.cancelled.is_set)
+        if result["status"] != "verified" or record["mode"] != "premium":
+            return result
+
+        # Archive status alone does not classify conflicting aliases of the
+        # expected name. Collect the same strict proof used by pacing on this
+        # worker, so a successful status need not trigger another worker.
+        try:
+            if self._pacing_marker() == record["download_id"]:
+                proof, observed = self._observe_preceding_start(record)
+                if (proof is not None and proof["ready"]
+                        and proof["archive_key"] == result["archive"]["name"].casefold()):
+                    result["_pacing_start"] = (proof, observed)
+        except (OSError, ValueError, RuntimeError):
+            pass  # Pacing evidence is optional for read-only archive status.
+        return result
+
+    def _pacing_for_status(self, record):
+        try:
+            if self._pacing_marker() == record["download_id"]:
+                state = self._load_pacing(self._scope())
+                if state is not None and "relocation" not in state and state["record"] == record:
+                    return state
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            # A broken or concurrently changed marker cannot make this
+            # read-only archive result unsafe or release a different request.
+            pass
+        return None
+
+    def _remember_verified_start(self, record, proof, observed):
+        state = self._pacing_for_status(record)
+        if state is not None and state["submitted"] <= observed <= self.clock():
+            # Preserve an earlier confirmation. An older worker result must
+            # not replace the proof of the completed transfer.
+            state.setdefault("confirmed", observed)
+            state["evidence"] = proof
+            state.pop("absent", None)
+            superseded = state.pop("future", None)
+            if superseded is not None:
+                superseded.cancel()
 
     def status(self, params):
         if set(params) != {"download_id"}:
@@ -656,6 +978,8 @@ class NexusDownloads:
             result = self._existing(record)
             if result["status"] == "superseded":
                 return result
+            if evidence["status"] == "verified" and "_pacing_start" in evidence:
+                self._remember_verified_start(record, *evidence["_pacing_start"])
             if evidence["status"] in {"waiting", "metadata_only"} and self._queue_idle(record["target"]["game"]):
                 try:
                     current = capture_retry_baseline(record["downloads_root"], record["target"],
@@ -665,8 +989,9 @@ class NexusDownloads:
                 except (OSError, ValueError, RuntimeError):
                     same_directory = False
                 if same_directory:
-                    if self.pacing is not None and self.pacing["record"]["download_id"] == download_id:
-                        self.pacing["absent"] = current
+                    state = self._pacing_for_status(record)
+                    if state is not None:
+                        state["absent"] = current
                     evidence = {
                         "status": "no_archive",
                         "message": "The MO2 download queue is idle and no archive or partial file matches this request. An explicit retry can recheck eligibility.",
@@ -681,7 +1006,5 @@ class NexusDownloads:
                 if done is None:
                     raise ValueError("Nexus archive checks are busy; check the existing download ID again later")
                 del self.checks[done]
-            self.checks[download_id] = self.executor.submit(
-                inspect_nexus_archive, record["downloads_root"], record["target"], record["baseline"],
-                cancelled=self.cancelled.is_set)
+            self.checks[download_id] = self.executor.submit(self._inspect_tracked_archive, record)
         return dict(result, status="checking_archive", message="Checking this exact file in MO2's Downloads directory.")

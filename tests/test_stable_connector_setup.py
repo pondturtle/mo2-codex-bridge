@@ -1,5 +1,6 @@
 """Exercise the permanent installer path without contacting live MO2 or Codex."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from unittest.mock import patch
 
 
@@ -15,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('stable_connector_setup_under_test', ROOT / 'setup.py')
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
+NEWER_VERSION = '0.1.3-local.999-candidate.1'
 
 
 class StableConnectorTests(unittest.TestCase):
@@ -52,6 +55,27 @@ class StableConnectorTests(unittest.TestCase):
 
     def install(self, source=None, **kwargs):
         return setup.install_with_connector(self.mo2, source or self.source, self.config, **kwargs)
+
+    def write_newer_connector(self):
+        source = self.make_release('newer connector release', version=NEWER_VERSION)
+        with patch.object(setup, 'VERSION', NEWER_VERSION):
+            blob = setup.connector_payload(self.mo2, source, setup.source_payload(source))
+        self.server.parent.mkdir(parents=True, exist_ok=True)
+        self.server.write_bytes(blob)
+
+    def assert_downgrade_refuses_without_changes(self, **kwargs):
+        component = self.mo2 / 'plugins/mo2_codex_bridge'
+        before_component = setup.inventory(component)
+        paths = (self.server, self.config, self.mcp, self.server.parent / '.codex-plugin/plugin.json')
+        before_connector = [p.read_bytes() if p.exists() else None for p in paths]
+        with (patch.object(setup, 'atomic_bytes', wraps=setup.atomic_bytes) as write,
+              patch.object(setup.shutil, 'copytree', wraps=setup.shutil.copytree) as copy,
+              self.assertRaisesRegex(ValueError, 'downgrade')):
+            self.install(**kwargs)
+        write.assert_not_called()
+        copy.assert_not_called()
+        self.assertEqual(setup.inventory(component), before_component)
+        self.assertEqual([p.read_bytes() if p.exists() else None for p in paths], before_connector)
 
     def entry(self, *, server=None, enabled=True):
         return {
@@ -92,7 +116,7 @@ class StableConnectorTests(unittest.TestCase):
         generated['mcpServers']['mo2_bridge']['args'].insert(0, '-B')
         self.mcp.write_text(json.dumps(generated), encoding='utf-8')
 
-        future_version = '0.1.3-local.8-candidate.999'
+        future_version = NEWER_VERSION
         release_two = self.make_release('versioned release 2', version=future_version)
         with (patch.object(setup, 'VERSION', future_version),
               patch.object(setup.shutil, 'which', return_value='fixture-codex.exe'),
@@ -164,7 +188,7 @@ class StableConnectorTests(unittest.TestCase):
         self.install()
         before = self.server.read_bytes()
         prior_config = self.mcp.read_bytes()
-        next_version = '0.1.3-local.8-candidate.999'
+        next_version = NEWER_VERSION
         release_two = self.make_release('versioned update', version=next_version)
         failure = setup.SetupInstallError('fixture rejected', {'installed': False})
         with patch.object(setup, 'VERSION', next_version), patch.object(setup, 'install', side_effect=failure):
@@ -177,7 +201,7 @@ class StableConnectorTests(unittest.TestCase):
     def test_uncertain_component_state_preserves_connector_and_rollback(self):
         self.install()
         before = self.server.read_bytes()
-        next_version = '0.1.3-local.8-candidate.999'
+        next_version = NEWER_VERSION
         release_two = self.make_release('versioned update', version=next_version)
         failure = setup.SetupInstallError('fixture interrupted',
                                           {'recovery': 'manual recovery required; keep MO2 closed'})
@@ -193,7 +217,7 @@ class StableConnectorTests(unittest.TestCase):
         before = self.server.read_bytes()
         component = self.mo2 / 'plugins/mo2_codex_bridge'
         previous_files = setup.inventory(component)
-        next_version = '0.1.3-local.8-candidate.999'
+        next_version = NEWER_VERSION
         release_two = self.make_release('versioned update', version=next_version)
         replace = setup.os.replace
 
@@ -213,7 +237,7 @@ class StableConnectorTests(unittest.TestCase):
     def test_interruption_after_component_commit_preserves_matching_connector(self):
         self.install()
         before = self.server.read_bytes()
-        version = '0.1.3-local.8-candidate.999'
+        version = NEWER_VERSION
         release_two = self.make_release('versioned update', version=version)
         install = setup.install
 
@@ -244,6 +268,102 @@ class StableConnectorTests(unittest.TestCase):
         self.assertFalse(self.server.exists())
         self.assertFalse((self.mo2 / 'plugins/mo2_codex_bridge').exists())
 
+    def test_open_mo2_after_connector_activation_defers_connector_recovery(self):
+        self.install()
+        before = self.server.read_bytes()
+        component = self.mo2 / 'plugins/mo2_codex_bridge'
+        original = setup.component_state(component, self.mo2)
+        next_version = '0.1.3-local.999-candidate.1'
+        release = self.make_release('candidate while MO2 opens', version=next_version)
+        replace = setup.os.replace
+        opened = False
+
+        def activate_and_open(source, destination):
+            nonlocal opened
+            replace(source, destination)
+            if Path(destination) == self.server:
+                opened = True
+
+        def verify_closed():
+            if opened:
+                raise ValueError('MO2 opened during setup')
+
+        with (patch.object(setup, 'VERSION', next_version),
+              patch.object(setup, 'ensure_mo2_closed', side_effect=verify_closed),
+              patch.object(setup.os, 'replace', side_effect=activate_and_open),
+              self.assertRaises(setup.SetupInstallError) as failed):
+            self.install(release)
+        self.assertEqual(setup.component_state(component, self.mo2), original)
+        self.assertEqual(setup.connector_version(self.server.read_bytes(), self.mo2), next_version)
+        self.assertEqual(Path(failed.exception.details['connector_backup']).read_bytes(), before)
+        self.assertIn('Manual recovery required', failed.exception.details['connector_recovery'])
+
+    def test_paired_install_rejects_same_byte_component_replacement_after_preflight(self):
+        self.install()
+        component = self.mo2 / 'plugins/mo2_codex_bridge'
+        inventory = setup.inventory(component)
+        backup = self.root / 'externally parked component'
+        external_id = None
+        before = self.server.read_bytes()
+        release_version = '0.1.3-local.999-candidate.1'
+        release = self.make_release('updated release', version=release_version)
+        install = setup.install
+
+        def swap_before_install(*args, **kwargs):
+            nonlocal external_id
+            component.rename(backup)
+            shutil.copytree(backup, component)
+            external_id = component.stat().st_ino
+            return install(*args, **kwargs)
+
+        with (patch.object(setup, 'VERSION', release_version),
+              patch.object(setup, 'install', side_effect=swap_before_install),
+              self.assertRaises(setup.SetupInstallError) as failed):
+            self.install(release)
+        self.assertEqual(setup.inventory(component), inventory)
+        self.assertEqual(component.stat().st_ino, external_id)
+        self.assertEqual(Path(failed.exception.details['connector_backup']).read_bytes(), before)
+        self.assertIn('changed after paired preflight', str(failed.exception))
+        self.assertIn('component state is uncertain', failed.exception.details['connector_recovery'])
+
+    def test_identical_reinstall_backup_failure_keeps_installed_pair(self):
+        self.install()
+        component = self.mo2 / 'plugins/mo2_codex_bridge'
+        before_component = setup.inventory(component)
+        before_identity = component.stat()
+        before_connector = self.server.read_bytes()
+        before_mcp = self.mcp.read_bytes()
+        with (patch.object(setup.shutil, 'copytree', side_effect=OSError('injected backup failure')),
+              self.assertRaises(setup.SetupInstallError) as result):
+            self.install()
+        self.assertEqual(setup.inventory(component), before_component)
+        after_identity = component.stat()
+        self.assertEqual((after_identity.st_dev, after_identity.st_ino),
+                         (before_identity.st_dev, before_identity.st_ino))
+        self.assertEqual(self.server.read_bytes(), before_connector)
+        self.assertEqual(self.mcp.read_bytes(), before_mcp)
+        self.assertEqual(result.exception.details['recovery'], 'no component changes')
+        self.assertEqual(result.exception.details['connector_recovery'], 'connector unchanged')
+        self.assertFalse((Path(result.exception.details['backup']) / 'failed-component').exists())
+
+    def test_newer_connector_blocks_downgrade_without_component(self):
+        self.write_newer_connector()
+        self.assert_downgrade_refuses_without_changes()
+
+    def test_newer_connector_blocks_downgrade_with_older_component(self):
+        self.install()
+        self.write_newer_connector()
+        self.assert_downgrade_refuses_without_changes()
+
+    def test_newer_component_blocks_downgrade_with_older_connector(self):
+        self.install()
+        source = self.make_release('newer component release', version=NEWER_VERSION)
+        with patch.object(setup, 'VERSION', NEWER_VERSION):
+            setup.install(self.mo2, source)
+        component = self.mo2 / 'plugins/mo2_codex_bridge'
+        expected = json.loads((component / setup.RECORD).read_text(encoding='utf-8'))
+        self.assert_downgrade_refuses_without_changes(expected_current=expected)
+
     def test_unknown_connector_bytes_are_preserved(self):
         self.server.parent.mkdir(parents=True)
         self.server.write_bytes(b'unfamiliar connector')
@@ -251,6 +371,22 @@ class StableConnectorTests(unittest.TestCase):
             self.install()
         self.assertEqual(self.server.read_bytes(), b'unfamiliar connector')
         self.assertFalse((self.mo2 / 'plugins/mo2_codex_bridge').exists())
+
+    def test_connector_record_cannot_relabel_the_connector_code(self):
+        self.install()
+        rewritten = io.BytesIO()
+        with zipfile.ZipFile(self.server) as original, zipfile.ZipFile(rewritten, 'w') as changed:
+            for entry in original.infolist():
+                raw = original.read(entry)
+                if entry.filename == setup.CONNECTOR_RECORD:
+                    record = json.loads(raw)
+                    record['version'] = '0.1.3-local.8-candidate.1'
+                    raw = json.dumps(record).encode()
+                changed.writestr(entry.filename, raw)
+        self.server.write_bytes(rewritten.getvalue())
+        with self.assertRaisesRegex(ValueError, 'unfamiliar or modified'):
+            self.install()
+        self.assertEqual(self.server.read_bytes(), rewritten.getvalue())
 
     def test_another_mo2_cannot_take_over_permanent_connector(self):
         self.install()

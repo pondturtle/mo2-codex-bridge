@@ -3,12 +3,15 @@ from email.utils import format_datetime, parsedate_to_datetime
 import http.client
 import json
 import math
+import os
+from pathlib import Path
 import re
 import socket
-from threading import Timer
+import stat
+from threading import Lock, Timer
 from time import monotonic, time
 
-from .common import VERSION
+from .common import VERSION, atomic_write, contained_path
 from .nexus_links import _game_text, _id
 
 
@@ -19,6 +22,8 @@ _MAX_ROWS = 5000
 _TIMEOUT = 12
 _NUMERIC_TEXT = re.compile(r"[0-9]{1,19}")
 _BACKOFF_STATUSES = {429, 503}
+_COOLDOWN_FILE = "nexus-public-cooldown.json"
+_COOLDOWN_SCOPE = f"https://{_HOST}{_PATH}"
 
 # https://graphql.nexusmods.com/#query-game
 _GAME_QUERY = """
@@ -53,6 +58,114 @@ class PublicCatalogBackoff(PublicCatalogError):
             raise ValueError("Invalid Nexus catalog wait")
         self.retry_after_seconds = retry_after_seconds
         super().__init__("Nexus asked the bridge to wait before requesting its public file catalog again")
+
+
+class PublicCatalogCooldown:
+    """Track Retry-After for this bridge data directory and its fixed public API."""
+
+    def __init__(self, data, *, clock=monotonic, wall_clock=time):
+        self.data = Path(data)
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self._dispatch = Lock()
+        self._wait = (0, 0)
+        self._stored = None
+        self._unavailable = False
+        try:
+            self._restore()
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            self._unavailable = True
+
+    def _path(self):
+        if self.data.is_symlink() or self.data.is_junction():
+            raise ValueError("Linked Nexus cooldown directory refused")
+        return contained_path(self.data, _COOLDOWN_FILE)
+
+    def _read(self):
+        try:
+            path = self._path()
+            expected = path.stat(follow_symlinks=False)
+            if not stat.S_ISREG(expected.st_mode) or expected.st_nlink != 1 or expected.st_size > 512:
+                raise ValueError("Invalid Nexus cooldown file")
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not os.path.samestat(expected, info) or not stat.S_ISREG(info.st_mode)
+                        or info.st_nlink != 1 or info.st_size != expected.st_size):
+                    raise ValueError("Nexus cooldown file changed while opening it")
+                return stream.read(513)
+        except FileNotFoundError:
+            return None
+
+    def _restore(self):
+        raw = self._read()
+        if raw is None:
+            return
+        record = json.loads(raw, object_pairs_hook=_object, parse_constant=_nonfinite)
+        if (len(raw) > 512 or not isinstance(record, dict)
+                or set(record) != {"scope", "wall", "monotonic", "seconds"}
+                or record["scope"] != _COOLDOWN_SCOPE
+                or type(record["seconds"]) is not int or not 0 < record["seconds"] < 10**19
+                or any(type(record[key]) not in {int, float} or not 0 <= record[key] < 10**19
+                       for key in ("wall", "monotonic"))):
+            raise ValueError("Invalid Nexus cooldown record")
+        now, wall = self._clock(), self._wall_clock()
+        # Windows' monotonic clock is shared across processes. Count only
+        # elapsed time confirmed by both clocks after reopening. A backward
+        # clock change or a reboot can lengthen a wait, never shorten it.
+        mono_elapsed, wall_elapsed = now - record["monotonic"], wall - record["wall"]
+        elapsed = max(0, min(mono_elapsed, wall_elapsed))
+        remaining = max(0, record["seconds"] - math.floor(elapsed))
+        self._wait = (now, remaining)
+        self._stored = raw
+        if remaining and (mono_elapsed < 0 or wall_elapsed < 0):
+            # Preserve the full remainder on the new clocks so successive
+            # reopens after a clock reset can still make progress.
+            self._persist(now, wall, remaining)
+
+    def _persist(self, now, wall, seconds):
+        def current():
+            if self._read() != self._stored:
+                raise ValueError("Nexus cooldown record changed during update")
+
+        path = self._path()
+        record = {"scope": _COOLDOWN_SCOPE, "wall": wall, "monotonic": now, "seconds": seconds}
+        encoded = json.dumps(record, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        atomic_write(path, encoded, before_replace=current)
+        self._stored = encoded
+
+    def remaining(self, now=None):
+        started, seconds = self._wait
+        current = self._clock() if now is None else now
+        return max(0, seconds - math.floor(max(0, current - started)))
+
+    def _remember(self, seconds):
+        now = self._clock()
+        if seconds <= self.remaining(now):
+            return
+        self._wait = (now, seconds)
+        try:
+            self._persist(now, self._wall_clock(), seconds)
+        except (OSError, ValueError, TypeError):
+            # Keep the known wait in memory and refuse new calls if durability
+            # could not be established. Never emit filesystem details.
+            self._unavailable = True
+
+    def request(self, operation, *, cancelled=None):
+        # The same worker lock guards dispatch and recording a response hold.
+        # A queued POST cannot slip in after a preceding Retry-After response.
+        with self._dispatch:
+            if cancelled is not None and cancelled():
+                raise PublicCatalogError("The local Nexus catalog request was canceled")
+            wait = self.remaining()
+            if wait:
+                raise PublicCatalogBackoff(wait)
+            if self._unavailable:
+                raise PublicCatalogError("The local Nexus cooldown record could not be verified")
+            try:
+                return operation()
+            except PublicCatalogBackoff as delay:
+                self._remember(delay.retry_after_seconds)
+                raise
 
 
 def _http_date(value):
@@ -182,15 +295,20 @@ def _bound_game(row, domain):
         raise PublicCatalogError("Nexus returned an invalid game identity") from None
 
 
-def fetch_public_files(game, mod_id):
+def fetch_public_files(game, mod_id, *, cooldown=None, cancelled=None):
     """Return enough public metadata to choose an exact file. Makes two queries."""
     if _game_text(game).lower() != game:
         raise ValueError("A canonical Nexus game identifier is required")
     _id(mod_id)
     deadline = monotonic() + _TIMEOUT
-    game_data = _graph(_GAME_QUERY, {"domain": game}, deadline)
+    def query(document, variables):
+        if cooldown is None:
+            return _graph(document, variables, deadline)
+        return cooldown.request(lambda: _graph(document, variables, deadline), cancelled=cancelled)
+
+    game_data = query(_GAME_QUERY, {"domain": game})
     game_id = _bound_game(game_data.get("game"), game)
-    data = _graph(_FILES_QUERY, {"gameId": str(game_id), "modId": str(mod_id)}, deadline)
+    data = query(_FILES_QUERY, {"gameId": str(game_id), "modId": str(mod_id)})
     mod = data.get("mod")
     if (not isinstance(mod, dict) or type(mod.get("modId")) is not int
             or mod["modId"] != mod_id or _bound_game(mod.get("game"), game) != game_id):

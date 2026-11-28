@@ -103,6 +103,71 @@ class NexusTransferStartTests(unittest.TestCase):
         with patch.object(archive, "_scan", side_effect=grow_on_rescan) as observer:
             self.assertTrue(self.observe())
 
+    def test_known_size_limits_partial_during_capture_and_final_recheck(self):
+        payload = self.file(PARTIAL)
+        target = dict(TARGET, size_bytes=9)
+        proof = archive.capture_nexus_transfer_start(self.root, target, self.baseline)
+        self.assertIsNotNone(proof)
+        with payload.open("ab") as stream:
+            stream.write(b"12")
+        self.assertTrue(archive.revalidate_nexus_transfer_start(self.root, target, self.baseline, proof))
+        with payload.open("ab") as stream:
+            stream.write(b"3")
+        self.assertFalse(archive.revalidate_nexus_transfer_start(self.root, target, self.baseline, proof))
+        self.assertFalse(self.observe(target))
+
+    def test_unrelated_unidentified_zip_never_blocks_exact_transfer_start(self):
+        self.file(PARTIAL)
+        (self.root / "unrelated.zip").write_bytes(b"other")
+        proof = archive.capture_nexus_transfer_start(self.root, TARGET, self.baseline, expected_name="Exact.7z")
+        self.assertIsNotNone(proof)
+        # A second unrelated import after the worker returned does not create an exact candidate.
+        (self.root / "another.zip").write_bytes(b"other")
+        self.assertTrue(archive.revalidate_nexus_transfer_start(self.root, TARGET, self.baseline, proof,
+                                                               expected_name="Exact.7z"))
+        (self.root / "1_Exact.7z").write_bytes(b"unknown")
+        self.assertFalse(archive.revalidate_nexus_transfer_start(self.root, TARGET, self.baseline, proof,
+                                                                expected_name="Exact.7z"))
+        self.assertFalse(self.observe(expected_name="Exact.7z"))
+
+    def test_final_recheck_rejects_replaced_payload_or_competing_metadata(self):
+        payload = self.file(PARTIAL)
+        self.file("Unrelated.zip", file_id=43)
+        verify = lambda proof: archive.revalidate_nexus_transfer_start(self.root, TARGET, self.baseline, proof)
+        proof = archive.capture_nexus_transfer_start(self.root, TARGET, self.baseline)
+        self.assertTrue(verify(proof))
+        payload.rename(payload.with_name("retired"))
+        payload.write_bytes(b"payload")
+        self.assertFalse(verify(proof))
+        proof = archive.capture_nexus_transfer_start(self.root, TARGET, self.baseline)
+        self.assertTrue(verify(proof))
+        self.sidecar("Unrelated.zip")
+        self.assertFalse(verify(proof))
+
+    def test_final_recheck_refuses_pause_and_accepts_fresh_completion_proof(self):
+        payload = self.file(PARTIAL)
+        capture = lambda: archive.capture_nexus_transfer_start(self.root, TARGET, self.baseline)
+        verify = lambda proof: archive.revalidate_nexus_transfer_start(self.root, TARGET, self.baseline, proof)
+        proof = capture()
+        self.sidecar(PARTIAL, paused="true")
+        self.assertFalse(verify(proof))
+        self.assertIsNone(capture())
+        payload.rename(self.root / "Exact.7z")
+        self.sidecar("Exact.7z")
+        self.assertFalse(verify(proof))
+        completed = capture()
+        self.assertIsNotNone(completed)
+        self.assertTrue(verify(completed))
+
+    def test_numbered_exact_transfer_can_coexist_with_a_known_other_original(self):
+        self.file("Exact.7z", file_id=43)
+        self.baseline = archive.capture_archive_baseline(self.root, TARGET)
+        self.file("1_Exact.7z.unfinished")
+        proof = archive.capture_nexus_transfer_start(self.root, TARGET, self.baseline, expected_name="Exact.7z")
+        self.assertIsNotNone(proof)
+        self.assertTrue(archive.revalidate_nexus_transfer_start(self.root, TARGET, self.baseline, proof,
+                                                               expected_name="Exact.7z"))
+
     def test_refuses_directory_change_and_competing_metadata_rewrite(self):
         self.file(PARTIAL)
         self.file("Other.7z", file_id=43)

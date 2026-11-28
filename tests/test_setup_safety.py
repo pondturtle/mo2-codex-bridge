@@ -88,6 +88,141 @@ class SetupSafetyTests(unittest.TestCase):
         self.assertTrue(result['installed'])
         self.assertEqual(setup.code_inventory(setup.inventory(self.destination)),
                          {n: setup.digest(raw) for n, raw in setup.source_payload(self.source).items()})
+
+    def test_identical_reinstall_backup_failure_leaves_original_in_place(self):
+        self.install()
+        original = setup.inventory(self.destination)
+        original_id = self.destination.stat().st_ino
+        with patch.object(setup.shutil, 'copytree', side_effect=OSError('backup write failed')):
+            with self.assertRaises(setup.SetupInstallError) as failed:
+                self.install()
+        self.assertEqual(setup.inventory(self.destination), original)
+        self.assertEqual(self.destination.stat().st_ino, original_id)
+        self.assertEqual(failed.exception.details['recovery'], 'no component changes')
+        self.assertFalse((Path(failed.exception.details['backup']) / 'failed-component').exists())
+
+    def test_identical_reinstall_backup_verification_failure_preserves_original(self):
+        self.install()
+        original = setup.inventory(self.destination)
+        original_id = self.destination.stat().st_ino
+        copy = setup.shutil.copytree
+
+        def corrupt_backup(source, destination):
+            copy(source, destination)
+            (Path(destination) / 'common.py').write_bytes(b'# simulated incomplete copy\n')
+
+        with patch.object(setup.shutil, 'copytree', side_effect=corrupt_backup):
+            with self.assertRaises(setup.SetupInstallError) as failed:
+                self.install()
+        self.assertEqual(setup.inventory(self.destination), original)
+        self.assertEqual(self.destination.stat().st_ino, original_id)
+        self.assertEqual(failed.exception.details['recovery'], 'no component changes')
+
+    def test_identical_reinstall_after_effect_activation_error_restores_original_object(self):
+        self.install()
+        original = setup.inventory(self.destination)
+        original_id = self.destination.stat().st_ino
+        replace = setup.os.replace
+
+        def activate_then_fail(source, destination):
+            replace(source, destination)
+            if Path(destination) == self.destination and 'setup-staging' in Path(source).parts:
+                raise KeyboardInterrupt
+
+        with patch.object(setup.os, 'replace', side_effect=activate_then_fail):
+            with self.assertRaises(setup.SetupInstallError) as failed:
+                self.install()
+        self.assertEqual(setup.inventory(self.destination), original)
+        self.assertEqual(self.destination.stat().st_ino, original_id)
+        self.assertIn('restored and verified', failed.exception.details['recovery'])
+
+    def test_identical_external_directory_is_not_quarantined_on_failure(self):
+        self.install()
+        original = setup.inventory(self.destination)
+        replace = setup.os.replace
+        external = self.root / 'external replacement'
+        parked = self.root / 'staged tree parked'
+        external_id = None
+
+        def replace_then_interfere(source, destination):
+            nonlocal external_id
+            replace(source, destination)
+            if Path(destination) == self.destination and 'setup-staging' in Path(source).parts:
+                setup.shutil.copytree(self.destination, external)
+                external_id = external.stat().st_ino
+                replace(self.destination, parked)
+                replace(external, self.destination)
+                raise OSError('simulated external change')
+
+        with patch.object(setup.os, 'replace', side_effect=replace_then_interfere):
+            with self.assertRaises(setup.SetupInstallError) as failed:
+                self.install()
+        self.assertEqual(setup.inventory(self.destination), original)
+        self.assertEqual(self.destination.stat().st_ino, external_id)
+        self.assertEqual(setup.inventory(Path(failed.exception.details['retired_component'])), original)
+        self.assertIn('manual recovery required', failed.exception.details['recovery'])
+
+    def test_retired_readback_failure_stops_before_activation(self):
+        expected = self.legacy()
+        replace = setup.os.replace
+
+        def corrupt_then_interrupt(source, destination):
+            replace(source, destination)
+            if Path(destination).name == 'retired-component':
+                (Path(destination) / 'plugin.py').write_text('# changed during retirement')
+            elif Path(destination) == self.destination and 'setup-staging' in Path(source).parts:
+                raise KeyboardInterrupt
+
+        with patch.object(setup.os, 'replace', side_effect=corrupt_then_interrupt):
+            with self.assertRaises(setup.SetupInstallError) as failed:
+                self.install(expected_current=expected)
+        self.assertIn('manual recovery required', failed.exception.details['recovery'])
+        # A changed original must be detected before activating a new component.
+        retired = Path(failed.exception.details['retired_component'])
+        self.assertEqual((retired / 'plugin.py').read_text(), '# changed during retirement')
+        self.assertFalse(self.destination.exists())
+        self.assertFalse((retired.parent / 'failed-component').exists())
+
+    def test_retired_damage_after_activation_leaves_candidate_discoverable(self):
+        expected = self.legacy()
+        payload = setup.source_payload(self.source)
+        replace = setup.os.replace
+        retired = None
+
+        def break_retired_after_activation(source, destination):
+            nonlocal retired
+            replace(source, destination)
+            if Path(destination).name == 'retired-component':
+                retired = Path(destination)
+            elif Path(destination) == self.destination and 'setup-staging' in Path(source).parts:
+                (retired / 'plugin.py').write_text('# changed during activation')
+                raise OSError('simulated interruption after activation')
+
+        with patch.object(setup.os, 'replace', side_effect=break_retired_after_activation):
+            with self.assertRaises(setup.SetupInstallError) as failed:
+                self.install(expected_current=expected)
+        self.assertEqual(setup.code_inventory(setup.inventory(self.destination)),
+                         {name: setup.digest(raw) for name, raw in payload.items()})
+        self.assertFalse((retired.parent / 'failed-component').exists())
+        self.assertIn('manual recovery required', failed.exception.details['recovery'])
+
+    def test_after_effect_errors_during_recovery_still_verify_original(self):
+        self.install()
+        original = setup.component_state(self.destination, self.mo2)
+        replace = setup.os.replace
+
+        def replace_then_interrupt(source, destination):
+            replace(source, destination)
+            if Path(source).name == 'retired-component' or Path(destination).name == 'failed-component':
+                raise KeyboardInterrupt
+            if Path(destination) == self.destination and 'setup-staging' in Path(source).parts:
+                raise OSError('initial activation failure')
+
+        with patch.object(setup.os, 'replace', side_effect=replace_then_interrupt):
+            with self.assertRaises(setup.SetupInstallError) as failed:
+                self.install()
+        self.assertEqual(setup.component_state(self.destination, self.mo2), original)
+        self.assertIn('restored and verified', failed.exception.details['recovery'])
     def test_staging_failure_leaves_original_and_no_discoverable_partial_component(self):
         expected = self.legacy()
         original_json = setup.atomic_json
@@ -181,6 +316,45 @@ class SetupSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'implicit downgrade'):
             self.install()
         self.assert_original(expected)
+
+    def test_local_downgrade_is_refused_even_with_a_matching_current_manifest(self):
+        expected = self.legacy()
+        expected['version'] = '0.1.3-local.10-candidate.1'
+        (self.destination / setup.RECORD).write_text(json.dumps(expected))
+        for manifest in (None, expected):
+            with self.subTest(reviewed=manifest is not None):
+                with self.assertRaisesRegex(ValueError, 'implicit downgrade'):
+                    self.install(expected_current=manifest)
+                self.assert_original(expected)
+                self.assertFalse((self.mo2 / 'plugins/data').exists())
+
+    def test_reviewed_manifest_cannot_relabel_a_newer_installed_component(self):
+        expected = self.legacy()
+        expected['version'] = '0.1.3-local.10-candidate.1'
+        (self.destination / setup.RECORD).write_text(json.dumps(expected))
+        stale = {**expected, 'version': '0.1.3-local.8-candidate.1'}
+        with self.assertRaisesRegex(ValueError, 'version'):
+            self.install(expected_current=stale)
+        self.assert_original(expected)
+        self.assertFalse((self.mo2 / 'plugins/data').exists())
+
+    def test_version_order_compares_all_components_and_refuses_unknown_formats(self):
+        versions = ('0.1.2-local.500', '0.1.3', '0.1.3-local.8-candidate.200',
+                    '0.1.3-local.9-candidate.2', '0.1.3-local.9-candidate.10',
+                    '0.1.3-local.9', '0.1.3-local.10-candidate.1', '0.1.4')
+        self.assertEqual(sorted(reversed(versions), key=setup.version_order), list(versions))
+        with self.assertRaisesRegex(ValueError, 'Cannot verify'):
+            setup.version_order('0.1.3-local.9-unrecognized')
+
+    def test_managed_record_cannot_relabel_the_component_code(self):
+        self.install()
+        record_path = self.destination / setup.RECORD
+        record = json.loads(record_path.read_bytes())
+        record['version'] = '0.1.3-local.8-candidate.1'
+        record_path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, 'version does not match its code'):
+            self.install(expected_current=record)
+        self.assertEqual(json.loads(record_path.read_bytes()), record)
     def test_linked_destination_is_refused(self):
         expected = self.legacy()
         actual = setup.linked

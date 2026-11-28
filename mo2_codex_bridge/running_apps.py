@@ -14,6 +14,7 @@ import uuid
 from copy import deepcopy
 from ctypes import wintypes
 
+from .launch_command import read_launch_command
 from .steam_bootstrap import SteamBootstrap
 
 
@@ -364,6 +365,9 @@ class WindowsProcessObserver:
         # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE. No write access.
         return self._open(pid, 0x101000)
 
+    def launch_command(self, process):
+        return read_launch_command(self._query_process, process.handle)
+
     def pin_exited(self, pid, expected):
         return self._open(pid, 0x101000, expected=expected)
 
@@ -413,22 +417,11 @@ class _ProcessLineage:
         self._track_unresolved_parents = pinned_only
 
         self.observe(baseline)
-        if pinned_only:
-            return
-        # Only the exact MO2 generation and its observed starting subtree
-        # can link an MO2-spawned branch to this launch. The baseline
-        # processes themselves do not count as new survivors.
-        children = {}
-        for pid, (parent, _) in baseline.items():
-            children.setdefault(parent, []).append(pid)
-        owner_tree = {owner_pid}
-        pending = [owner_pid]
-        while pending:
-            for child in children.get(pending.pop(), ()):
-                if child not in owner_tree:
-                    owner_tree.add(child)
-                    pending.append(child)
-        self._owner_sequences = {baseline[pid][1] for pid in owner_tree}
+        self._baseline_sequences = {entry[1] for entry in self.baseline.values()}
+        if not pinned_only:
+            # Raw baseline PPIDs become possible edges, never independent
+            # launch roots. A baseline child can predate the current MO2 PID.
+            self._owner_sequences.add(self.baseline[owner_pid][1])
 
     def observe(self, rows, related=None, *, recover=False):
         if (len(rows) > self._MAX_SEQUENCES or self.owner_pid not in rows
@@ -473,7 +466,15 @@ class _ProcessLineage:
             previous_parent = self.previous.get(parent)
             if current_parent is not None:
                 self._first_parents[sequence] = current_parent[1]
-            if previous_parent is not None and previous_parent == current_parent:
+            verify_direct_parent = (self._track_unresolved_parents and parent > 0
+                                    and self.baseline.get(pid) != (parent, sequence)
+                                    and (current_parent is None or current_parent != self.baseline.get(parent)))
+            if verify_direct_parent:
+                # A process with an in-window PPID can have outlived an
+                # intermediary that exited before the first sample. A live
+                # replacement is only an explanation if it predates the child.
+                self._unresolved_roots.add(sequence)
+            if not verify_direct_parent and previous_parent is not None and previous_parent == current_parent:
                 # This parent generation was already present before the
                 # child appeared and still exists in the same snapshot.
                 self.parent_links[sequence] = previous_parent[1]
@@ -486,11 +487,6 @@ class _ProcessLineage:
                     possible.add(related[parent])
                 if possible:
                     self._possible_parents[sequence] = possible
-                elif self._track_unresolved_parents and parent > 0 and self.baseline.get(pid) != (parent, sequence):
-                    # A helper can outlive a parent that started and exited
-                    # between samples. A newly seen orphan has unresolved
-                    # launch ancestry even after the pinned wrapper exits.
-                    self._unresolved_roots.add(sequence)
         self.previous = dict(rows)
         scoped = self._launch_sequences()
         if recover:
@@ -515,15 +511,41 @@ class _ProcessLineage:
                     pending.append(child)
         return related
 
+    def _baseline_edges_for_survivors(self, rows, scoped):
+        """Find provisional baseline edges on the paths of new live survivors."""
+        if not self._owner_sequences:
+            return
+        roots = self._owner_sequences | self.protected_sequences
+        pending = [entry[1] for pid, entry in rows.items()
+                   if entry[1] in scoped and self.baseline.get(pid) != entry]
+        visited = set()
+        while pending:
+            sequence = pending.pop()
+            if sequence in visited or sequence in roots:
+                continue
+            visited.add(sequence)
+            if sequence in self.parent_links:
+                parent_sequence = self.parent_links[sequence]
+                if parent_sequence in scoped:
+                    pending.append(parent_sequence)
+                continue
+            possible = self._possible_parents.get(sequence, set())
+            pending.extend(possible & scoped)
+            if sequence in self._baseline_sequences and possible:
+                pid, parent = self.seen[sequence]
+                expected_parent = self.baseline.get(parent)
+                if expected_parent is not None and expected_parent[1] in possible:
+                    yield pid, sequence, parent, expected_parent[1]
+
     def _recover_links(self, rows, scoped):
-        """Probe competing parent generations only inside the launch scope."""
-        candidates = []
+        """Check candidate generations without probing stable external branches."""
+        candidates = list(self._baseline_edges_for_survivors(rows, scoped))
         self._unresolved_reasons = {}
         for pid, (parent, sequence) in rows.items():
             if sequence not in scoped or sequence in self.protected_sequences:
                 continue
             potential = self._possible_parents.get(sequence)
-            if potential is None or self.baseline.get(pid) == (parent, sequence):
+            if not potential or self.baseline.get(pid) == (parent, sequence):
                 continue
             current_parent = rows.get(parent)
             if current_parent is None or current_parent[1] not in potential:
@@ -554,6 +576,7 @@ class _ProcessLineage:
             elif parent_birth[1] < child_birth[1]:
                 self.parent_links[sequence] = parent_sequence
                 self._possible_parents.pop(sequence)
+                self._unresolved_roots.discard(sequence)
             elif parent_birth[1] > child_birth[1]:
                 # A recycled PID whose current process is younger than the
                 # child cannot be that child's parent. Any older generation
@@ -591,7 +614,10 @@ class _ProcessLineage:
                     visited.add(ancestor)
                     ancestor = self.parent_links[ancestor]
                 if ancestor in self._unresolved_roots:
-                    reason = "A new process has no observed parent generation"
+                    if ancestor in self._first_parents or self._possible_parents.get(ancestor):
+                        reason = "A new process has no verified parent generation"
+                    else:
+                        reason = "A new process has no observed parent generation"
                 elif ancestor in roots:
                     reason = "Ancestry leads to a tracked launch process"
                 else:
@@ -747,6 +773,7 @@ class _DirectLaunch:
     def __init__(self, observer, executable):
         self.observer = observer
         self.executable = executable
+        self.root_image = executable
         self.basename = ntpath.basename(executable)
         self.subject = "command wrapper" if self.basename == "cmd.exe" else "direct tool"
         self.lineage = None
@@ -784,6 +811,7 @@ class _DirectLaunch:
                       and (self.root is None or self.root.pid != pid)}
         if candidates:
             self._pin_root(candidates, owner)
+        self._observe_child(rows)
         root = self.root
         if root is None:
             self.lineage.observe(rows)
@@ -795,7 +823,7 @@ class _DirectLaunch:
         if self.finished_at is not None and (exited != self.exit_evidence["exited"]
                                              or exited > self.finished_at):
             raise ValueError(f"The {self.subject} exit evidence changed")
-        survivors = self.lineage.observe(rows, {root.pid: self.sequence},
+        survivors = self.lineage.observe(rows, self._pinned_processes(),
                                          recover=self.finished_at is not None)
         survivors.discard(root.pid)
         evidence = {"pid": root.pid, "created": root.created, "executable": root.executable,
@@ -804,6 +832,15 @@ class _DirectLaunch:
         if instances:
             instances[0]["children_observed"] = bool(survivors)
         return instances, [evidence], survivors
+
+    def _pinned_processes(self):
+        return {self.root.pid: self.sequence}
+
+    def _observe_child(self, rows):
+        pass
+
+    def _matches_root(self, process):
+        return True
 
     def _pin_root(self, candidates, owner):
         snapshot = self.observer.snapshot()
@@ -817,12 +854,14 @@ class _DirectLaunch:
             process = self.observer.pin(pid)
             keep = False
             try:
-                if path_key(process.executable) != self.executable:
+                if path_key(process.executable) != self.root_image:
                     continue
                 if (row[0] != owner or process.pid != pid or type(process.created) is not int
                         or not self.before_launch < process.created <= checked_at
                         or self.observer.pinned_sequence(process) != sequence):
                     raise ValueError(f"The {self.subject} identity does not match the MO2 launch")
+                if not self._matches_root(process):
+                    continue
                 if self.root is not None:
                     raise ValueError(f"Multiple exact {self.subject}s could match the MO2 launch")
                 self.root, self.sequence = process, sequence
@@ -851,6 +890,129 @@ class _DirectLaunch:
                               "exit_code": exit_code}
 
 
+class _VirtualizedToolLaunch(_DirectLaunch):
+    """Track the MO2 2.5.2 internal launcher and its exact tool child."""
+
+    def __init__(self, observer, executable, virtual_image):
+        super().__init__(observer, executable)
+        self.subject = "MO2 launch helper"
+        self.virtual_image = virtual_image
+        self.child = None
+        self.child_sequence = None
+        self.child_exit_evidence = None
+
+    def start(self):
+        super().start()
+        owner = self.observer.pin(self.observer.owner_pid)
+        try:
+            image = path_key(owner.executable)
+            if (ntpath.basename(image) != "modorganizer.exe"
+                    or owner.pid != self.observer.owner_pid
+                    or self.observer.pinned_sequence(owner) != self.lineage.baseline[owner.pid][1]):
+                raise ValueError("The MO2 host executable identity could not be verified")
+            self.root_image = image
+            self.basename = ntpath.basename(image)
+        finally:
+            owner.close()
+
+    def close(self):
+        if self.child is not None:
+            self.child.close()
+            self.child = None
+        super().close()
+
+    def _matches_root(self, process):
+        command = self.observer.launch_command(process)
+        if command is None:
+            return False
+        binary, verb, cwd, target = command
+        try:
+            path_key(cwd)
+            return verb == "launch" and path_key(binary) == self.root_image and path_key(target) == self.virtual_image
+        except ValueError:
+            return False
+
+    def _observe_child(self, rows):
+        helper = self.root
+        if (helper is None or helper.exit_time() is not None
+                or rows.get(helper.pid) != (self.observer.owner_pid, self.sequence)):
+            return
+        candidates = {pid: sequence for pid, (parent, sequence) in rows.items()
+                      if parent == helper.pid and self.lineage.baseline.get(pid) != (parent, sequence)
+                      and (self.child is None or self.child.pid != pid)}
+        if not candidates:
+            return
+        snapshot = self.observer.snapshot()
+        checked_at = self.observer.clock()
+        for pid, sequence in candidates.items():
+            row = snapshot.get(pid)
+            if row is None or row[1].casefold() != ntpath.basename(self.virtual_image):
+                continue
+            child = self.observer.pin(pid)
+            keep = False
+            try:
+                # A virtual Data path alone cannot identify the mod that
+                # supplied the binary. Require the actual configured image.
+                if path_key(child.executable) != self.executable:
+                    continue
+                if (row[0] != helper.pid or child.pid != pid or type(child.created) is not int
+                        or type(checked_at) is not int or not helper.created <= child.created <= checked_at
+                        or self.observer.pinned_sequence(child) != sequence or helper.exit_time() is not None):
+                    raise ValueError("The virtualized tool child identity could not be tied to the MO2 helper")
+                if self.child is not None:
+                    raise ValueError("Multiple exact tool children could match the MO2 launch helper")
+                self.child, self.child_sequence = child, sequence
+                keep = True
+            finally:
+                if not keep:
+                    child.close()
+
+    def observe(self):
+        instances, evidence, survivors = super().observe()
+        if self.child is not None:
+            child = self.child
+            exited = child.exit_time()
+            identity = {"pid": child.pid, "created": child.created, "executable": child.executable}
+            evidence.append(dict(identity, exited=exited))
+            if exited is None:
+                instances.append(identity)
+        return instances, evidence, survivors
+
+    def _pinned_processes(self):
+        identities = super()._pinned_processes()
+        if self.child is not None:
+            identities[self.child.pid] = self.child_sequence
+        return identities
+
+    def missing_evidence(self, survivors):
+        if self.root is None:
+            return ["mo2_helper"]
+        if self.child is None:
+            return ["tool_child"]
+        if self.finished_at is None:
+            result = []
+            if self.root.exit_time() is None:
+                result.append("helper_exit")
+            if self.child.exit_time() is None:
+                result.append("tool_exit")
+            return result + ["finish_callback"]
+        return ["related_process_exit"] if survivors else []
+
+    def confirm_finish(self, exit_code):
+        if self.root is None:
+            raise ValueError("The MO2 launch helper was not pinned before finish")
+        if self.child is None:
+            raise ValueError("The exact virtualized tool child was not pinned before finish")
+        super().confirm_finish(exit_code)
+        exited = self.child.exit_time()
+        if exited is None or exited > self.exit_evidence["exited"]:
+            raise ValueError("The virtualized tool did not exit before its MO2 launch helper")
+        if self.child.exit_code() != (exit_code & 0xffffffff):
+            raise ValueError("The MO2 launch helper exit code did not match the pinned tool")
+        self.child_exit_evidence = {"pid": self.child.pid, "created": self.child.created,
+                                    "executable": self.child.executable, "exited": exited, "exit_code": exit_code}
+
+
 class RunningApplications:
     def __init__(self, observer=None, *, on_skse_event=None, mo2_version=None):
         self._on_skse_event = on_skse_event
@@ -858,6 +1020,8 @@ class RunningApplications:
         self._launch_number = 0
         self.manual = set()
         self.managed_game = None
+        self.mods_path = None
+        self.game_data_path = None
         self._skse_launches = {}
         self._direct_launches = {}
         self._generic_sequences_unsupported = False
@@ -954,6 +1118,9 @@ class RunningApplications:
         launch = _DirectLaunch(self.observer, key)
         error = None
         try:
+            target = self._virtualized_target(key)
+            if target is not None:
+                launch = _VirtualizedToolLaunch(self.observer, key, target)
             launch.start()
         except Exception as failure:
             # Preserve the legacy guard on Windows builds that lack this kernel query.
@@ -964,13 +1131,31 @@ class RunningApplications:
             error = f"{type(failure).__name__}: {failure}"
 
         self._direct_launches[key] = launch
-        record.update(tracking="command_wrapper" if command_wrapper else "direct_tool",
+        tracking = "command_wrapper" if command_wrapper else "direct_tool"
+        if isinstance(launch, _VirtualizedToolLaunch):
+            tracking = "virtualized_tool"
+            record["missing_launch_evidence"] = ["mo2_helper"]
+        record.update(tracking=tracking,
                       completion_state="tracking", last_observed_processes=[],
                       callback_exit_evidence=[], completion_survivor_count=0,
                       completion_survivor_details=[])
         if error is not None:
             self._reject_direct(launch, record, error, observation=True)
         return True
+
+    def _virtualized_target(self, key):
+        if self.mods_path is None:
+            return None
+        mods = path_key(self.mods_path()).rstrip("\\")
+        prefix = mods + "\\"
+        if not key.startswith(prefix):
+            return None
+        mod_name, separator, relative = key[len(prefix):].partition("\\")
+        if not mod_name or not separator or not relative or ntpath.splitdrive(relative)[0]:
+            raise ValueError("The virtualized tool path must name a file inside one MO2 mod")
+        if self.game_data_path is None:
+            raise ValueError("The virtualized tool Data path is unavailable")
+        return ntpath.join(path_key(self.game_data_path()), relative)
 
     def finished(self, executable, exit_code=None):
         try:
@@ -979,6 +1164,8 @@ class RunningApplications:
             self.global_uncertainty = "Unmatched finish callback with invalid executable identity"
             return
         record = self.records.get(key)
+        if self._finish_virtualized(key, record, exit_code):
+            return
         if record is None:
             return
         skse = self._skse_launches.get(key)
@@ -1000,6 +1187,26 @@ class RunningApplications:
             record["finish_uncertainty"] = "MO2 finish did not establish observable process/tree completion; restart after closing tools"
         self._discard_closed(key, record)
 
+    def _finish_virtualized(self, key, record, exit_code):
+        launches = [(path, self.records[path], launch) for path, launch in self._direct_launches.items()
+                    if isinstance(launch, _VirtualizedToolLaunch) and launch.root_image == key
+                    and self.records[path]["pending_attempts"]]
+        if not launches:
+            original = self._direct_launches.get(key)
+            if isinstance(original, _VirtualizedToolLaunch):
+                self._reject_direct(original, record, "MO2 finish named the tool instead of its expected launch helper")
+                return True
+            return False
+        if len(launches) != 1 or record is not None:
+            reason = "The MO2 helper finish could match more than one outstanding launch"
+            for _, row, launch in launches:
+                self._reject_direct(launch, row, reason)
+            if record is not None:
+                record["finish_uncertainty"] = reason
+            return True
+        self._finish_direct(*launches[0], exit_code)
+        return True
+
     def _finish_direct(self, key, record, launch, exit_code):
         pending = record["pending_attempts"]
         if pending:
@@ -1010,6 +1217,8 @@ class RunningApplications:
                     raise ValueError(f"MO2 finish did not match one pending {launch.subject} launch")
                 launch.confirm_finish(exit_code)
                 record["callback_exit_evidence"] = [launch.exit_evidence]
+                if isinstance(launch, _VirtualizedToolLaunch):
+                    record["callback_exit_evidence"].append(launch.child_exit_evidence)
                 record["completion_state"] = "checking_survivors"
                 self._observe_direct(launch, record)
             except Exception as error:
@@ -1032,6 +1241,8 @@ class RunningApplications:
     def _observe_direct(self, launch, record):
         try:
             instances, evidence, survivors = launch.observe()
+            if isinstance(launch, _VirtualizedToolLaunch):
+                record["missing_launch_evidence"] = launch.missing_evidence(survivors)
         except Exception as error:
             self._reject_direct(launch, record, f"{type(error).__name__}: {error}", observation=True)
             return
@@ -1253,6 +1464,8 @@ class RunningApplications:
                                             "identity, matching exit callback and observed descendants",
                 "direct_tool_tracking": "MO2 2.5.2 direct executable with exact Windows identity, "
                                         "matching exit callback and observed descendants",
+                "virtualized_tool_tracking": "MO2 2.5.2 internal launch helper for executables under mods; "
+                                            "requires the exact helper, its tool child and matching exit evidence",
                 "unconfirmed_policy": "block changes; no time-based expiry or guessed cancellation",
                 "restart_required_for_unobservable_canceled_launch": True,
                 "uncertainty": self.global_uncertainty,

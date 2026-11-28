@@ -9,6 +9,7 @@ import tempfile
 import time
 import types
 import unittest
+import urllib.error
 import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -17,6 +18,105 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from client import BridgeClient, BridgeHTTPError, BridgeOperationError, BridgePendingError
 import mcp_server
+
+
+class ClientLocalPreflightTests(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory(prefix='mo2-client-fixture-')
+        self.addCleanup(fixture.cleanup)
+        self.client = BridgeClient(fixture.name)
+        self.session = Path(fixture.name) / 'plugins/data/mo2_codex_bridge/session.json'
+        self.session.parent.mkdir(parents=True)
+
+    def _valid_session(self):
+        self.session.write_text(json.dumps({
+            'host': '127.0.0.1', 'port': 12345, 'token': 'fixture-bearer-token',
+        }), encoding='utf-8')
+
+    def _assert_not_submitted(self, failure):
+        self.assertNotIsInstance(failure, BridgePendingError)
+        self.assertEqual(failure.failure['phase'], 'preflight')
+        self.assertFalse(failure.failure['pending'])
+        self.assertFalse(failure.failure['changes_may_have_occurred'])
+        self.assertIsNone(failure.job_id)
+        self.assertNotIn('Query this job ID', str(failure))
+
+    def test_closed_mo2_rejects_write_before_transmission(self):
+        with patch('client.urllib.request.build_opener') as opener:
+            with self.assertRaisesRegex(BridgeOperationError, 'bridge is offline') as raised:
+                self.client.call('set_mod_active', {}, request_id='rejected-at-source')
+        self._assert_not_submitted(raised.exception)
+        opener.assert_not_called()
+
+    def test_invalid_session_rejects_write_before_transmission(self):
+        invalid = (
+            ('malformed JSON', '{'),
+            ('non-object JSON', '[]'),
+            ('wrong host', '{"host":"127.0.0.2","port":12345,"token":"fixture-token"}'),
+            ('boolean port', '{"host":"127.0.0.1","port":true,"token":"fixture-token"}'),
+            ('missing token', '{"host":"127.0.0.1","port":12345}'),
+            ('empty token', '{"host":"127.0.0.1","port":12345,"token":""}'),
+            ('non-ASCII token', json.dumps({'host': '127.0.0.1', 'port': 12345, 'token': '\u2603'})),
+            ('injected header', json.dumps({'host': '127.0.0.1', 'port': 12345, 'token': 'x\r\nX-Test: test'})),
+        )
+        for reason, raw in invalid:
+            with self.subTest(reason=reason):
+                self.session.write_text(raw, encoding='utf-8')
+                with patch('client.urllib.request.build_opener') as opener:
+                    with self.assertRaisesRegex(BridgeOperationError, 'Invalid local bridge session') as raised:
+                        self.client.submit('hide_file', {}, request_id='never-enqueued')
+                self._assert_not_submitted(raised.exception)
+                opener.assert_not_called()
+
+    def test_locally_invalid_request_payload_is_not_submitted(self):
+        self._valid_session()
+        with patch('client.urllib.request.build_opener') as opener:
+            with self.assertRaises(BridgeOperationError) as raised:
+                self.client.submit('write_config', {'text': object()}, request_id='invalid-payload')
+        self._assert_not_submitted(raised.exception)
+        opener.assert_not_called()
+
+    def test_mcp_returns_definite_offline_failure_for_write(self):
+        with patch('client.urllib.request.build_opener') as opener:
+            reply = mcp_server.dispatch({'method': 'tools/call', 'params': {
+                'name': 'mo2_change', 'arguments': {
+                    'action': 'hide_file',
+                    'params': {'expected_profile': 'Fixture', 'expected_revision': 'fixture-revision'},
+                },
+            }}, self.client)
+        self.assertTrue(reply['isError'])
+        failure = json.loads(reply['content'][0]['text'])
+        self.assertEqual(failure['phase'], 'preflight')
+        self.assertFalse(failure['pending'])
+        self.assertFalse(failure['changes_may_have_occurred'])
+        self.assertNotIn('job_id', failure)
+        opener.assert_not_called()
+
+    def test_closed_mo2_does_not_disprove_an_existing_job(self):
+        with patch('client.urllib.request.build_opener') as opener:
+            with self.assertRaises(BridgePendingError) as raised:
+                self.client.job('existing-job')
+        self.assertEqual(raised.exception.job_id, 'existing-job')
+        self.assertEqual(raised.exception.failure['phase'], 'poll')
+        self.assertTrue(raised.exception.failure['pending'])
+        self.assertTrue(raised.exception.failure['changes_may_have_occurred'])
+        opener.assert_not_called()
+
+    def test_transport_failures_preserve_submission_uncertainty(self):
+        self._valid_session()
+        for failure in (TimeoutError('answer lost'), urllib.error.URLError('connection lost')):
+            with self.subTest(failure=type(failure).__name__):
+                with patch('client.urllib.request.build_opener') as opener:
+                    opener.return_value.open.side_effect = failure
+                    with self.assertRaises(BridgePendingError) as raised:
+                        self.client.submit('write_config', {}, request_id='possible-job')
+                self.assertEqual(raised.exception.job_id, 'possible-job')
+                self.assertTrue(raised.exception.failure['pending'])
+                self.assertTrue(raised.exception.failure['changes_may_have_occurred'])
+                opener.return_value.open.assert_called_once()
+                request = opener.return_value.open.call_args.args[0]
+                self.assertEqual(request.get_method(), 'POST')
+                self.assertEqual(json.loads(request.data)['request_id'], 'possible-job')
 
 
 class ClientRecoveryTests(unittest.TestCase):

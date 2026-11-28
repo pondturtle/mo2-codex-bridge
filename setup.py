@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,9 +23,10 @@ RECORD = '.bridge-install.json'
 CONNECTOR = 'mo2_bridge.pyz'
 CONNECTOR_RECORD = '.bridge-connector.json'
 MAX_CONNECTOR_BYTES = 16 * 1024 * 1024
+_UNSPECIFIED = object()
 REQUIRED = {'__init__.py', 'common.py', 'dialogs.py', 'operations.py', 'persistence.py', 'plugin.py', 'transport.py',
             'config_recovery.py', 'mod_persistence.py', 'order_recovery.py', 'configuration_encoding.py',
-            'managed_operations.py', 'job_store.py', 'running_apps.py', 'steam_bootstrap.py',
+            'managed_operations.py', 'job_store.py', 'running_apps.py', 'steam_bootstrap.py', 'launch_command.py',
             'native_backups.py', 'profile_usage.py', 'optional_plugin_preview.py', 'replacement_preview.py', 'nexus_links.py', 'nexus_catalog.py',
             'nexus_native.py', 'nexus_archive.py', 'nexus_downloads.py',
             'mod_change_previews.py', 'mod_placement.py', 'planned_profile_state.py',
@@ -132,6 +134,39 @@ def code_inventory(files):
     return {name: data['sha256'] for name, data in files.items() if '/' not in name and name.endswith('.py')}
 
 
+def component_identity(path, mo2):
+    safe_path(path, mo2)
+    try:
+        info = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISDIR(info.st_mode) or not info.st_ino
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError('Cannot verify an ordinary setup directory identity: ' + path.name)
+    return info.st_dev, info.st_ino, getattr(info, 'st_birthtime_ns', None)
+
+
+def component_state(path, mo2):
+    identity = component_identity(path, mo2)
+    if identity is None:
+        return None
+    files = inventory(path)
+    if files is None or component_identity(path, mo2) != identity:
+        raise ValueError('Setup directory changed during verification: ' + path.name)
+    return identity, files
+
+
+def declared_version(raw):
+    common = ast.parse(raw)
+    versions = [ast.literal_eval(n.value) for n in common.body if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == 'VERSION' for t in n.targets)]
+    if not versions:
+        return None
+    if len(versions) != 1 or not isinstance(versions[0], str):
+        raise ValueError('Bridge has ambiguous code version metadata')
+    return versions[0]
+
+
 def source_payload(source):
     root = Path(source) / 'mo2_codex_bridge'
     files = inventory(root)
@@ -152,10 +187,7 @@ def source_payload(source):
                     raise ValueError('Bridge release is missing a required imported module: ' + name)
     if {n: digest(raw) for n, raw in payload.items()} != code_inventory(files) or inventory(root) != files:
         raise ValueError('Release component changed while it was being staged')
-    common = ast.parse(payload['common.py'])
-    versions = [ast.literal_eval(n.value) for n in common.body if isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == 'VERSION' for t in n.targets)]
-    if versions != [VERSION]:
+    if declared_version(payload['common.py']) != VERSION:
         raise ValueError('Setup and component versions do not match')
     return payload
 
@@ -170,15 +202,40 @@ def expected_record(value):
     return value
 
 
+def version_order(version):
+    match = re.fullmatch(r'([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})'
+                         r'(?:-local\.([0-9]{1,9})(?:-candidate\.([0-9]{1,9}))?)?', version)
+    if match is None:
+        raise ValueError('Cannot verify the ordering of bridge version ' + repr(version))
+    major, minor, patch, local, candidate = match.groups()
+    base = (int(major), int(minor), int(patch))
+    local_number = -1 if local is None else int(local)
+    return (*base, local_number, candidate is None, int(candidate or 0))
+
+
+def refuse_downgrade(old, artifact):
+    if version_order(old) > version_order(VERSION):
+        raise ValueError(f'Refusing an implicit downgrade of the {artifact} from {old} to {VERSION}. '
+                         'For an intentional rollback, restore the verified previous component and connector together.')
+
+
 def authorize_existing(destination, current, payload, expected_current=None):
     if current is None:
         return
     actual = code_inventory(current)
     wanted = {name: digest(raw) for name, raw in payload.items()}
+    recorded = None
+    if RECORD in current:
+        raw = (destination / RECORD).read_bytes()
+        if digest(raw) != current[RECORD]['sha256']:
+            raise ValueError('Installed component manifest changed during preflight')
+        recorded = expected_record(json.loads(raw))
     if expected_current is not None:
         record = expected_record(expected_current)
-    elif (destination / RECORD).is_file():
-        record = expected_record(json.loads((destination / RECORD).read_text(encoding='utf-8')))
+        if recorded is not None and record['version'] != recorded['version']:
+            raise ValueError('The reviewed manifest conflicts with the installed component version')
+    elif recorded is not None:
+        record = recorded
     elif actual == wanted:
         return  # Idempotent reconciliation does not discard any existing code.
     else:
@@ -186,12 +243,16 @@ def authorize_existing(destination, current, payload, expected_current=None):
     if record['files'] != actual:
         raise ValueError('Installed bridge contains local changes; upgrade refused to preserve them')
     old = record['version']
-    if 'local' in old.casefold() and 'local' not in VERSION.casefold() and expected_current is None:
+    if 'common.py' in actual:
+        raw = (destination / 'common.py').read_bytes()
+        if digest(raw) != actual['common.py']:
+            raise ValueError('Installed bridge version evidence changed during preflight')
+        embedded = declared_version(raw)
+        if embedded is not None and embedded != old:
+            raise ValueError('Installed component version does not match its code')
+    if '-local.' in old and '-local.' not in VERSION and expected_current is None:
         raise ValueError('A local repaired build cannot be replaced by a public release without an explicitly reviewed manifest')
-    old_number = tuple(map(int, re.match(r'^(\d+)\.(\d+)\.(\d+)', old).groups())) if re.match(r'^(\d+)\.(\d+)\.(\d+)', old) else None
-    new_number = tuple(map(int, re.match(r'^(\d+)\.(\d+)\.(\d+)', VERSION).groups()))
-    if old_number is not None and old_number > new_number and expected_current is None:
-        raise ValueError('Refusing an implicit downgrade; supply an explicitly reviewed manifest')
+    refuse_downgrade(old, 'MO2 component')
 
 
 def atomic_bytes(path, raw, *, before):
@@ -234,7 +295,40 @@ def remove_staged(root, expected, parent):
     root.rmdir()
 
 
-def install(mo2, source, *, expected_current=None, check_closed=None, payload=None):
+def move_for_recovery(source, destination, expected, mo2, check_closed):
+    if component_state(source, mo2) != expected or component_identity(destination, mo2) is not None:
+        raise ValueError('Recovery source or destination changed; files preserved')
+    check_closed()
+    try:
+        os.replace(source, destination)
+    except BaseException:
+        # A rename can take effect before Windows or Python reports an error.
+        if component_identity(source, mo2) is not None or component_state(destination, mo2) != expected:
+            raise
+    if component_state(destination, mo2) != expected or component_identity(source, mo2) is not None:
+        raise ValueError('Recovery move could not be verified')
+
+
+def recover_component(mo2, destination, stage, retired, original, staged, activation_attempted, check_closed):
+    current = component_state(destination, mo2)
+    retired_state = component_state(retired, mo2)
+    if current == original and retired_state is None:
+        return 'no component changes'
+    if retired_state != original:
+        raise ValueError('The retired original could not be verified; automatic recovery stopped')
+    if current is not None:
+        if (not activation_attempted or staged is None or current != staged
+                or component_identity(stage, mo2) is not None):
+            raise ValueError('Unrecognized installed component preserved; automatic recovery stopped')
+        move_for_recovery(destination, retired.parent / 'failed-component', staged, mo2, check_closed)
+    if original is not None:
+        move_for_recovery(retired, destination, original, mo2, check_closed)
+    if component_state(destination, mo2) != original:
+        raise ValueError('Recovery verification failed; keep MO2 closed')
+    return 'original component restored and verified'
+
+
+def install(mo2, source, *, expected_current=None, check_closed=None, payload=None, expected_state=_UNSPECIFIED):
     """Install only the plugin component. Never register a client as a side effect."""
     mo2, source = validate_mo2(mo2), Path(source).resolve()
     check_closed = check_closed or ensure_mo2_closed
@@ -242,7 +336,10 @@ def install(mo2, source, *, expected_current=None, check_closed=None, payload=No
     check_closed()
     if payload is None:
         payload = source_payload(source)
-    before = inventory(destination)
+    original = component_state(destination, mo2)
+    if expected_state is not _UNSPECIFIED and original != expected_state:
+        raise ValueError('Installed component changed after paired preflight; files preserved')
+    before = original[1] if original is not None else None
     authorize_existing(destination, before, payload, expected_current)
     backup_root = safe_path(mo2 / 'plugins/data/mo2_codex_bridge/setup-backups', mo2)
     backup = backup_root / uuid.uuid4().hex
@@ -253,8 +350,7 @@ def install(mo2, source, *, expected_current=None, check_closed=None, payload=No
                'retired_component': str(backup / 'retired-component')}
     stage.mkdir(parents=True)
     staged = None
-    old_moved = False
-    new_moved = False
+    activation_attempted = False
     retired = backup / 'retired-component'
     try:
         for name, raw in payload.items():
@@ -263,32 +359,35 @@ def install(mo2, source, *, expected_current=None, check_closed=None, payload=No
                 stream.flush()
                 os.fsync(stream.fileno())
         atomic_json(stage / RECORD, {'version': VERSION, 'files': {n: digest(raw) for n, raw in payload.items()}})
-        staged = inventory(stage)
-        if code_inventory(staged) != {n: digest(raw) for n, raw in payload.items()}:
+        staged = component_state(stage, mo2)
+        if staged is None or code_inventory(staged[1]) != {n: digest(raw) for n, raw in payload.items()}:
             raise ValueError('Staged component bytes do not match the release')
         check_closed()
-        if inventory(destination) != before:
+        if component_state(destination, mo2) != original:
             raise ValueError('Installed component changed during staging; newer work preserved')
         backup.mkdir(parents=True)
         if before is not None:
             shutil.copytree(destination, backup / 'component')
             if inventory(backup / 'component') != before:
                 raise ValueError('Component recovery copy failed verification')
-        journal['staged_component'] = staged
+        journal['staged_component'] = staged[1]
         journal['status'] = 'prepared; original recovery copy verified'
         atomic_json(backup / 'setup-journal.json', journal)
         check_closed()
-        if inventory(destination) != before:
+        if component_state(destination, mo2) != original:
             raise ValueError('Installed component changed before commit; newer work preserved')
         if before is not None:
             os.replace(destination, retired)
-            old_moved = True
+            if component_state(retired, mo2) != original:
+                raise ValueError('The retired original changed before activation; files preserved')
         check_closed()
-        if destination.exists():
+        if component_identity(destination, mo2) is not None:
             raise ValueError('Component destination appeared before commit; preserve it')
+        if component_state(stage, mo2) != staged:
+            raise ValueError('The staged component changed before activation; files preserved')
+        activation_attempted = True
         os.replace(stage, destination)
-        new_moved = True
-        if inventory(destination) != staged:
+        if component_state(destination, mo2) != staged:
             raise ValueError('Installed component failed readback verification')
         check_closed()
         journal.update(installed=True, status='installed and verified')
@@ -297,31 +396,11 @@ def install(mo2, source, *, expected_current=None, check_closed=None, payload=No
         # recovery copy. Neither is under MO2's discoverable plugin directory.
         return dict(journal, installed_plugin=str(destination))
     except BaseException as error:
-        recovery = 'no component changes'
         try:
             check_closed()
-            # Reconcile observed directory state: an OS rename can have taken
-            # effect even when its caller receives an exception/interruption.
-            current = inventory(destination)
-            retired_current = inventory(retired)
-            if current == staged and staged is not None:
-                os.replace(destination, backup / 'failed-component')
-                current = None
-                new_moved = True
-            elif current != before and current is not None:
-                raise ValueError('Newer installed-component changes preserved; automatic recovery stopped')
-            if retired_current is not None:
-                if retired_current != before:
-                    raise ValueError('Recovery copy changed; automatic recovery stopped')
-                if current is None:
-                    os.replace(retired, destination)
-                    old_moved = True
-                elif current != before:
-                    raise ValueError('Recovery target changed; automatic recovery stopped')
-            if inventory(destination) != before:
-                raise ValueError('Recovery verification failed; keep MO2 closed')
-            recovery = 'original component restored and verified' if old_moved or new_moved else recovery
-        except Exception as recovery_error:
+            recovery = recover_component(mo2, destination, stage, retired, original, staged,
+                                         activation_attempted, check_closed)
+        except BaseException as recovery_error:
             recovery = 'manual recovery required; keep MO2 closed: ' + str(recovery_error)
         message = str(error) or type(error).__name__
         journal.update(installed=False, status='installation failed', error=message, recovery=recovery)
@@ -332,9 +411,10 @@ def install(mo2, source, *, expected_current=None, check_closed=None, payload=No
                 pass
         raise SetupInstallError(message, journal) from error
     finally:
-        if stage.exists() and staged is not None:
+        if staged is not None:
             try:
-                remove_staged(stage, staged, stage.parent)
+                if component_state(stage, mo2) == staged:
+                    remove_staged(stage, staged[1], stage.parent)
             except Exception:
                 pass  # Preserve an unfamiliar staged tree rather than delete it.
 
@@ -374,7 +454,9 @@ def connector_version(blob, mo2):
             if files != record['files'] or not {'__main__.py', 'client.py', 'LICENSE',
                                                  'mo2_codex_bridge/common.py'} <= files.keys():
                 raise ValueError('Connector package failed verification')
-    except (OSError, RuntimeError, TypeError, KeyError, ValueError, zipfile.BadZipFile) as error:
+            if declared_version(archive.read('mo2_codex_bridge/common.py')) != record['version']:
+                raise ValueError('Connector record and code versions differ')
+    except (OSError, RuntimeError, TypeError, KeyError, ValueError, SyntaxError, zipfile.BadZipFile) as error:
         raise ValueError('Permanent connector contains unfamiliar or modified files; it was preserved') from error
     if Path(record['mo2']) != mo2:
         raise ValueError('The permanent connector belongs to a different MO2 installation')
@@ -465,11 +547,12 @@ def install_with_connector(mo2, source, config_path, *, expected_current=None, r
     with connector_install_lock(root):
         before = read_connector(server, root)
         if before is not None:
-            connector_version(before, mo2)
+            refuse_downgrade(connector_version(before, mo2), 'permanent connector')
         settings = connector_configuration(mo2, server.parent, config_path)
         destination = safe_path(mo2 / 'plugins/mo2_codex_bridge', mo2)
-        original_component = inventory(destination)
-        authorize_existing(destination, original_component, component, expected_current)
+        original_component = component_state(destination, mo2)
+        authorize_existing(destination, original_component[1] if original_component is not None else None,
+                           component, expected_current)
         backup = None
         if before is not None and before != wanted:
             backup = safe_path(root / 'connector-backups' / uuid.uuid4().hex / CONNECTOR, root)
@@ -482,12 +565,13 @@ def install_with_connector(mo2, source, config_path, *, expected_current=None, r
                 atomic_bytes(server, wanted, before=None if before is None else digest(before))
             if read_connector(server, root) != wanted:
                 raise ValueError('Permanent connector failed readback verification')
-            report = install(mo2, source, expected_current=expected_current, payload=component)
+            report = install(mo2, source, expected_current=expected_current, payload=component,
+                             expected_state=original_component)
         except BaseException as error:
             recovery = 'connector unchanged'
             component_recovery = getattr(error, 'details', {}).get('recovery', '')
             try:
-                original_component_verified = inventory(destination) == original_component
+                original_component_verified = component_state(destination, mo2) == original_component
             except (OSError, ValueError):
                 original_component_verified = False
             component_uncertain = (component_recovery.startswith('manual recovery required')
@@ -498,7 +582,10 @@ def install_with_connector(mo2, source, config_path, *, expected_current=None, r
                 try:
                     observed = read_connector(server, root)
                     if observed == wanted:
+                        ensure_mo2_closed()
                         if before is None:
+                            if read_connector(server, root) != wanted:
+                                raise ValueError('Connector changed before recovery; preserved')
                             server.unlink()
                         else:
                             atomic_bytes(server, before, before=digest(wanted))

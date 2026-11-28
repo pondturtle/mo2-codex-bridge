@@ -1,17 +1,17 @@
 # MO2 Codex Bridge
 
-Independent fork of [shadowpendant69/mo2-codex-bridge](https://github.com/shadowpendant69/mo2-codex-bridge). The current version is `0.1.3-local.9-candidate.3`. The upstream project and fork changes were developed with AI assistance. [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+Independent fork of [shadowpendant69/mo2-codex-bridge](https://github.com/shadowpendant69/mo2-codex-bridge). The current version is `0.1.3-local.9-candidate.8`. The upstream project and fork changes were developed with AI assistance. [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
 ## Why this fork exists
 
 This fork adds verified Nexus downloads through MO2, mod placement and renaming, and read-only previews and inventories. It also fixes bugs in launch tracking, mod operations, and recovery.
 
-- **SKSE exit tracking.** Keeps writes blocked while Skyrim or a related tool may still be running. After verified exits, waits for processes linked to the launch. Steam can stay open. The guard also tracks MO2-launched command wrappers and direct tools by process identity.
-- **Download recovery.** Reports when a canceled download leaves no archive, allows one explicitly approved retry, and rejects a retry if the original archive is still present. Automatic Premium starts and retries share a minimum five-second interval.
-- **Interrupted requests.** Keeps job records across restarts. If an install or write times out, you can look up the original job without running the operation again.
+- **Launch tracking.** Keeps writes blocked while Skyrim or a related tool may still be running. After verified exits, waits for processes linked to the launch. Steam can stay open. The guard also tracks MO2-launched wrappers and tools by process identity. In MO2 2.5.2, it can verify the internal launch helper used for tools installed under `mods`, including Pandora. If the launch cannot be verified, status reports the missing evidence and writes stay blocked.
+- **Download recovery.** Reports when a canceled download leaves no archive, allows one explicitly approved retry, and rejects a retry if the original archive is still present. Automatic Premium starts and retries share a five-second minimum. A verified previous archive can satisfy pacing after restart.
+- **Interrupted requests.** Keeps job records across restarts. If an install or write may have reached MO2, look up the original job without running the operation again. A local failure before sending the request reports no submission.
 - **Configuration and load-order recovery.** Checks the target profile, backup integrity, and dependency order before restoring. Preserves configuration file encoding and saves a recovery copy before applying a restore.
 - **Mod installs, updates, and removals.** Preserves the relative order of existing plugins in supported installs and keeps optional plugins disabled during supported updates. Checks that MO2 saved the expected lists after a removal.
-- **Bridge upgrades.** Detects running MO2 on localized Windows, upgrades the connector in place, and verifies rollback copies of the connector and MO2 component.
+- **Bridge upgrades.** Detects running MO2 on localized Windows, upgrades the connector in place, and verifies rollback copies of the connector and MO2 component. Recovery distinguishes the original directory from a staged copy with identical contents.
 
 ## Install
 
@@ -36,6 +36,8 @@ Reopen MO2 and connect the client. Compare the connector version from MCP discov
 2. Run `python setup.py --mo2 'C:\Tools\MO2'` from the new release. Setup updates the permanent connector and the MO2 component. It saves the prior artifacts separately and reports their recovery paths. Existing registration keeps the same launch path.
 3. Reopen MO2 and reconnect. Check the versions and one relevant read action. If an older Work chat is in use, verify there too before relying on new tools.
 4. If the update needs to be reversed, close MO2 and the connector clients and restore the verified previous connector and MO2 component together.
+
+Setup checks the full installed version of the MO2 component and the permanent connector before upgrading. Use the verified paired backups for an intentional rollback. An expected-current manifest identifies installed files for a reviewed upgrade.
 
 `--component-only` updates only the MO2 plugin for a separately managed connector. Existing registrations that point to a versioned release are preserved. Migrate versioned registrations explicitly. Keep any older launcher that resumed chats still call and verify that it forwards to the permanent path before relying on it.
 
@@ -67,15 +69,17 @@ Apply the same arguments with the preview's plan_token, expected_profile, and ex
 
 ## Nexus downloads
 
-1. Call `nexus_files` with a public Nexus mod or file URL. A mod URL lists public files with versions, categories, exact IDs, and links. An exact file URL can use MO2's signed-in account to retrieve its metadata. Check the same URL again if the lookup is pending.
+1. Call `nexus_files` with a public Nexus mod or file URL. A mod URL lists public files with versions, categories, exact IDs, and links. An exact file URL can use MO2's signed-in account to retrieve its metadata. Check the same URL again if the lookup is pending. If the exact lookup times out, pass `retry_lookup: true` to `nexus_files` to explicitly request fresh metadata.
 2. After the user selects one file, call `nexus_download` with its file URL or a mod URL plus `file_id`, a fresh profile and revision, and `mode` set to `premium` or `manual`. Premium mode uses MO2's verified Premium account for eligible files. Manual mode returns the exact Nexus page so the user can choose **Mod Manager Download**. Start manual tracking before clicking. If file eligibility is pending, repeat the same request once its metadata is ready.
 3. Keep the `download_id` and call `nexus_download_status` to check the original request. Resume an interrupted transfer through MO2. The bridge keeps the reservation across chat or MO2 restarts and submits the exact file at most once. It returns the local archive, byte count, and SHA-256 only after checking new matching download evidence. Review the archive separately before installing it.
 
-Automatic Premium starts and retries share a minimum five-second interval in one MO2 instance. After the first handoff, the bridge waits for fresh evidence that the exact previous transfer began. A matching nonempty partial or completed archive can provide that evidence, so transfers can overlap.
+Automatic Premium starts and retries share a minimum five-second interval in one MO2 instance. The bridge records when it first confirms the exact previous transfer. A verified result from the previous request’s status check can supply this evidence after a restart. A later check can use that time after verifying the current transfer evidence, so ordinary polling can advance the batch. A matching nonempty partial or completed archive can provide evidence, and transfers can overlap. The bridge rechecks the requested file before sending it to MO2.
 
 - `waiting_for_previous_download` gives the previous attempt's ID. Check that ID and the MO2 queue. A failed or unresolved start stops the batch. A confirmed `no_archive` result or an explicitly approved retry follows the existing recovery rules.
 - `download_paced` gives `retry_after_seconds`. After the wait, repeat the same approved request with a current profile and revision. The bridge checks the previous transfer again before submitting.
-- `rate_limited` gives `retry_after_seconds` when the public Nexus catalog supplies a usable Retry-After. MO2's native download interface does not expose that header. The bridge schedules no automatic submission or retry.
+- `rate_limited` gives `retry_after_seconds` when the public Nexus catalog supplies a usable Retry-After. A positive delay also applies to queued public catalog requests and survives restarting MO2. MO2's native download interface does not expose that header. The bridge schedules no automatic submission or retry.
+
+When the configured Downloads folder changes, automatic starts pause until the preceding request can be verified and MO2's queue is idle. The bridge checks both locations and preserves old request IDs at their original locations. If the old request or an archive in the new folder is ambiguous, inspect the Downloads queue and the recorded location before trying again.
 
 Use the matching bridge component and client to expose these actions. Public listings use the official Nexus catalog. Account credentials and the actual transfer stay with MO2 and the browser. When the public catalog is unavailable, select the file on the Nexus site and use manual handoff. [Nexus GraphQL catalog](https://graphql.nexusmods.com/#query-modFiles)
 
@@ -89,10 +93,10 @@ Shared mod folders can affect every profile. Use fresh profile and revision chec
 
 After verified SKSE and Skyrim exits, MO2 2.5.2 can leave its unhooked Steam client and verified Steam WebHelpers running. The guard requires the registered installation path, exact process generations, and the expected launch order. Every other survivor retains its ordinary guard checks.
 
-For tools launched directly by MO2 2.5.2 on Windows with process-sequence support, the guard records the exact executable instance. It requires a verified exit and a matching MO2 finish callback, then waits for any observed descendants or unresolved process ancestry. Existing same-path processes and processes with verified unrelated ancestry are excluded. This covers command wrappers and direct tools such as DynDOLOD and TexGen. A missed root, an ambiguous launch, or a substituted executable that changes the callback path can still leave the guard active.
+For tools launched directly by MO2 2.5.2 on Windows with process-sequence support, the guard records the exact executable instance. It requires a verified exit and a matching MO2 finish callback, then waits for any observed descendants or unresolved process ancestry. A newer process that has inherited an old parent's PID cannot establish ancestry for an earlier worker. The SKSE guard also checks prelaunch links to MO2 when a current survivor depends on them. Existing same-path processes and processes with verified unrelated ancestry are excluded. This covers command wrappers and direct tools such as DynDOLOD and TexGen. For executables installed under the mods directory, the bridge also checks MO2's internal launch helper and the original tool process. If a launch stays unresolved, `missing_launch_evidence` identifies the evidence still needed.
 
 The bridge uses authenticated localhost requests. Keep session configuration, audit logs and recovery files private. See [agent guidance](AGENTS.md) for operating details.
 
-Run `python -B -m unittest discover -s tests -v` in a fixture workspace. All 813 tests passed on both Windows Python 3.13 and 3.15. Live MO2 2.5.2 checks verified Premium download pacing across four exact archives. Earlier live checks verified the three read-only actions and guard recovery after command wrappers and direct tools, including Reqtificator and SSEEdit. The free-account download flow awaits live verification.
+Run `python -B -m unittest discover -s tests -v` in a fixture workspace. Live MO2 2.5.2 tests verified the Pandora guard on normal open and close, Premium download pacing, restart and cancellation recovery, and one same-file retry. A Pandora generation run on this build and the free-account download flow await live verification.
 
 To remove the bridge, close MO2, preserve its recovery files, remove the bridge component under `plugins`, and remove the connector registration.

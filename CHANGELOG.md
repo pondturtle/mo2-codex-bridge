@@ -2,6 +2,22 @@
 
 Each entry compares a published version with the previous published version.
 
+## 0.1.3-local.9-candidate.8
+
+Changes since `0.1.3-local.9-candidate.3`.
+
+### Added
+
+- Retry a timed-out exact Nexus file lookup explicitly with `retry_lookup: true`.
+- Report missing helper, tool, or exit evidence for unresolved virtualized launches.
+
+### Fixed
+
+- Keep five-second Premium pacing through slow polling. Reuse verified completion after restart and recover from verified cancellation or a Downloads-folder move.
+- Recheck exact Nexus identity before handing a request to MO2 and before returning an archive. Honor public Nexus catalog cooldowns across queued requests and restarts.
+- Track MO2 2.5.2's launch helper for tools installed under the mods directory, including Pandora. Verify the helper and tool exits and keep the write guard active for unresolved launches and surviving workers. Check process birth order when Windows reuses a PID.
+- Verify installer rollback when staged and installed files have identical contents. Refuse implicit downgrades and report definite failures before sending a write without leaving a pending job.
+
 ## 0.1.3-local.9-candidate.3
 
 Changes since `0.1.3-local.8-candidate.7`.

@@ -38,6 +38,10 @@ class BridgePendingError(BridgeOperationError):
     """The connection failed while an accepted operation may still be running."""
 
 
+class BridgePreSendError(RuntimeError):
+    """The client failed to prepare the request before opening a connection."""
+
+
 class BridgeHTTPError(RuntimeError):
     def __init__(self, message, status):
         super().__init__(message)
@@ -64,18 +68,33 @@ class BridgeClient:
 
     def request(self, endpoint, body=None):
         if self.mo2 is None:
-            raise RuntimeError('Configure the bridge with setup.py --mo2 <MO2-folder>, or supply --mo2 / MO2_PATH')
+            raise BridgePreSendError('Configure the bridge with setup.py --mo2 <MO2-folder>, or supply --mo2 / MO2_PATH')
         session_path = self.mo2 / 'plugins/data/mo2_codex_bridge/session.json'
-        if not session_path.exists():
-            raise RuntimeError('MO2 bridge is offline. Open MO2 with the bridge plugin installed.')
-        session = json.loads(session_path.read_text(encoding='utf-8'))
-        if session.get('host') != '127.0.0.1' or type(session.get('port')) is not int or not 1 <= session['port'] <= 65535:
-            raise RuntimeError('Invalid local bridge session')
-        request = urllib.request.Request(f"http://127.0.0.1:{session['port']}{endpoint}",
-                                         data=json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None,
-                                         headers={'Authorization': 'Bearer ' + session['token'],
-                                                  'Content-Type': 'application/json'})
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            session = json.loads(session_path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            raise BridgePreSendError('MO2 bridge is offline. Open MO2 with the bridge plugin installed.') from None
+        except OSError:
+            raise BridgePreSendError('Could not read the local bridge session.') from None
+        except (ValueError, RecursionError):
+            raise BridgePreSendError('Invalid local bridge session') from None
+        if not isinstance(session, dict):
+            raise BridgePreSendError('Invalid local bridge session')
+        port, token = session.get('port'), session.get('token')
+        if (session.get('host') != '127.0.0.1' or type(port) is not int or not 1 <= port <= 65535
+                or not isinstance(token, str) or not token or not token.isascii()
+                or not token.isprintable() or ' ' in token):
+            raise BridgePreSendError('Invalid local bridge session')
+        try:
+            payload = json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None
+            request = urllib.request.Request(f"http://127.0.0.1:{port}{endpoint}", data=payload,
+                                             headers={'Authorization': 'Bearer ' + token,
+                                                      'Content-Type': 'application/json'})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        except Exception:
+            raise BridgePreSendError('Could not prepare the local bridge request.') from None
+
+        # A transport failure can happen after the request reached MO2.
         try:
             with opener.open(request, timeout=10) as response:
                 return json.load(response)
@@ -105,6 +124,10 @@ class BridgeClient:
         job_id = uuid.uuid4().hex if request_id is None else request_id
         try:
             return self.request('/rpc', {'action': action, 'params': params or {}, 'request_id': job_id})
+        except BridgePreSendError as error:
+            details = failure_details(error)
+            details.update(action=action, phase='preflight', pending=False, changes_may_have_occurred=False)
+            raise BridgeOperationError(details) from None
         except BridgeHTTPError as error:
             if error.status != 403:
                 # Other HTTP failures may occur after enqueue, or reference an existing ID.

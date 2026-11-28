@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from mo2_codex_bridge.operations import Operations
 from mo2_codex_bridge.running_apps import RunningApplications
-from test_skse_exit import FakeHandle, FakeObserver, OTHER
+from test_skse_exit import FakeHandle, FakeObserver, OTHER, TICKS
 
 CMD = r"C:\Windows\System32\cmd.exe"
 REQTIFICATOR = r"C:\fixture\Reqtificator.exe"
@@ -20,6 +20,12 @@ class CommandHandle(FakeHandle):
 
 
 class CommandObserver(FakeObserver):
+    def birth_stamp(self, pid, sequence):
+        process = self.live.get(pid)
+        if process is None or process.sequence != sequence:
+            return None
+        return 7, process.created - TICKS + 100000
+
     def pin(self, pid):
         handle = super().pin(pid)
         command_handle = CommandHandle(handle.instance, self)

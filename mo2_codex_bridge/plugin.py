@@ -66,6 +66,8 @@ class BridgePlugin(mobase.IPluginTool):
             mo2_version = None
         self.ops.running = RunningApplications(on_skse_event=self.audit_skse_event, mo2_version=mo2_version)
         self.ops.running.managed_game = lambda: organizer.managedGame()
+        self.ops.running.mods_path = lambda: organizer.modsPath()
+        self.ops.running.game_data_path = lambda: organizer.managedGame().dataDirectory().absolutePath()
         self.ops.job_retention = self.jobs.describe
         try:
             about = organizer.onAboutToRun(self.before_run)

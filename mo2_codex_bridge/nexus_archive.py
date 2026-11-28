@@ -180,7 +180,7 @@ def _directory_signature(root, identity):
     return [*identity, str(info.st_mtime_ns), str(info.st_ctime_ns)]
 
 
-def _read_meta(path, budget):
+def _read_meta(path, budget, proof=None):
     with _stable_read(path, _MAX_META_BYTES) as (stream, size):
         if budget[0] < size:
             raise RuntimeError("Download metadata scan exceeds its read budget")
@@ -188,6 +188,10 @@ def _read_meta(path, budget):
         budget[0] -= len(raw)
         if len(raw) != size:
             raise ValueError("Download metadata changed while being read")
+        if proof is not None:
+            signature = _handle_signature(stream)
+    if proof is not None:
+        proof[path.name.casefold()] = signature
     return _metadata(raw)
 
 
@@ -251,7 +255,7 @@ def _download_name(name):
     return None
 
 
-def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None):
+def _download_files(path, cancelled=None):
     files = {}
     with os.scandir(path) as entries:
         for count, entry in enumerate(entries, start=1):
@@ -265,6 +269,32 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None)
             if folded in files:
                 raise ValueError("The download directory contains ambiguous case-equivalent names")
             files[folded] = name
+    return files
+
+
+def _expected_archive_name(name):
+    if name is None:
+        return None
+    if (not isinstance(name, str) or not _plain_filename(name)
+            or Path(name).suffix.casefold() not in _ARCHIVE_EXTENSIONS):
+        raise ValueError("The exact Nexus archive filename is unsafe or unsupported")
+    return name.casefold()
+
+
+def _expected_alias(alias, expected):
+    # MO2 can add a numeric prefix when the original filename already exists.
+    number, _, tail = alias.partition("_")
+    return expected is not None and (alias == expected or
+                                     (tail == expected and number.isascii() and number.isdecimal()))
+
+
+def _sidecar_key(name):
+    return name if name.endswith(_META) else name + _META
+
+
+def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None,
+          expected_only=False, proof=None):
+    files = _download_files(path, cancelled)
     rows = {}
     if selector is None:
         return files, rows
@@ -272,8 +302,9 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None)
     if previous_names is not None:
         for name in files:
             alias = _download_name(name)
-            if alias == expected or alias not in previous_names:
-                required.add(name if name.endswith(_META) else name + _META)
+            relevant = _expected_alias(alias, expected)
+            if relevant or (not expected_only and alias not in previous_names):
+                required.add(_sidecar_key(name))
     unclassified = required.copy()
     budget = [_MAX_SCAN_META_BYTES]
     for name_key, name in files.items():
@@ -281,10 +312,13 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None)
         if not name_key.endswith(_META):
             continue
         archive_key = _download_name(name)
+        if proof is not None:
+            proof[name_key] = None
         try:
             if not _plain_filename(name):
                 raise ValueError("Unsafe MO2 download metadata name")
-            values = _read_meta(path / name, budget)
+            values = (_read_meta(path / name, budget) if proof is None
+                      else _read_meta(path / name, budget, proof))
             if name_key in required:
                 if not _has_identity(values):
                     raise ValueError("The metadata does not identify its download")
@@ -305,6 +339,26 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None)
     if unclassified:
         raise ValueError("A newer or expected download has no readable identifying metadata")
     return files, rows
+
+
+def _metadata_matches(root, files, proof, *, cancelled=None):
+    """Check the identity and change stamp of every sidecar without reading its bytes."""
+    sidecars = {key for key in files if key.endswith(_META)}
+    if sidecars != set(proof):
+        return False
+    for key in sidecars:
+        _check_cancelled(cancelled)
+        signature = None
+        name = files[key]
+        if _plain_filename(name):
+            try:
+                with _stable_read(root / name, _MAX_META_BYTES) as (stream, _):
+                    signature = _handle_signature(stream)
+            except (OSError, ValueError):
+                signature = None
+        if signature != proof[key]:
+            return False
+    return True
 
 
 def capture_archive_baseline(downloads_root, target=None):
@@ -342,12 +396,7 @@ def capture_retry_baseline(downloads_root, target, previous_baseline, *, expecte
     root, identity = _matching_root(downloads_root, previous_baseline)
     selector = _selector(target)
     previous_names = set(previous_baseline["names"])
-    expected = None
-    if expected_name is not None:
-        if (not isinstance(expected_name, str) or not _plain_filename(expected_name)
-                or Path(expected_name).suffix.casefold() not in _ARCHIVE_EXTENSIONS):
-            raise ValueError("The exact Nexus archive filename is unsafe or unsupported")
-        expected = expected_name.casefold()
+    expected = _expected_archive_name(expected_name)
     before = _directory_signature(root, identity)
     files, rows = _scan(root, selector, previous_names=previous_names, expected=expected)
     names = {_download_name(name) for name in files}
@@ -364,7 +413,7 @@ def capture_retry_baseline(downloads_root, target, previous_baseline, *, expecte
                 or values.get("paused") not in ("true", "false")):
             raise ValueError("The leftover MO2 download metadata could not be confirmed")
         names.remove(key)
-    if expected in names:
+    if any(_expected_alias(name, expected) for name in names):
         raise ValueError("The expected Nexus filename is already present in MO2 Downloads")
     if _directory_signature(root, identity) != before:
         raise ValueError("The download directory changed during retry verification")
@@ -372,57 +421,144 @@ def capture_retry_baseline(downloads_root, target, previous_baseline, *, expecte
             "_directory_proof": before}
 
 
-def observe_nexus_transfer_start(downloads_root, target, baseline, *, cancelled=None):
-    """Observe new exact MO2 transfer evidence without opening either payload."""
+def capture_nexus_submission(downloads_root, target, baseline, *, expected_name=None):
+    """Capture the absence of an exact download before an initial native request."""
+    try:
+        root, identity = _matching_root(downloads_root, baseline)
+        selector = _selector(target)
+        expected = _expected_archive_name(expected_name)
+        before = _directory_signature(root, identity)
+        proof = {}
+        files, rows = _scan(root, selector, proof=proof)
+        if (rows or any(_expected_alias(_download_name(name), expected) for name in files)
+                or _directory_signature(root, identity) != before):
+            return None
+        return {"selector": selector, "expected": expected, "root_identity": identity, "sidecars": proof}
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def revalidate_nexus_submission(downloads_root, target, baseline, *, expected_name=None, evidence=None):
+    """Verify a preflight absence proof again before handing off to MO2."""
+    if evidence is None:
+        evidence = capture_nexus_submission(downloads_root, target, baseline, expected_name=expected_name)
+        if evidence is None:
+            return False
+    try:
+        root, identity = _matching_root(downloads_root, baseline)
+        expected = _expected_archive_name(expected_name)
+        if (evidence["selector"] != _selector(target) or evidence["expected"] != expected
+                or evidence["root_identity"] != identity):
+            return False
+        before = _directory_signature(root, identity)
+        files = _download_files(root)
+        return (not any(_expected_alias(_download_name(name), expected) for name in files)
+                and _metadata_matches(root, files, evidence["sidecars"])
+                and _directory_signature(root, identity) == before)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _transfer_paths(root, files, key, ready):
+    payload_key = key if ready else key + _UNFINISHED
+    meta_key = payload_key + _META
+    if (payload_key not in files or meta_key not in files
+            or (not ready and (key in files or key + _META in files))
+            or (ready and key + _UNFINISHED in files)
+            or not _plain_filename(files[payload_key])):
+        raise ValueError("The exact transfer payload and metadata are not paired")
+    return root / files[payload_key], root / files[meta_key]
+
+
+def _transfer_size(size, target, ready):
+    expected = target.get("size_bytes")
+    return 0 < size <= _MAX_ARCHIVE_BYTES and (
+        expected is None or (size == expected if ready else size <= expected))
+
+
+def capture_nexus_transfer_start(downloads_root, target, baseline, *, expected_name=None, cancelled=None):
+    """Capture exact MO2 start evidence without opening either payload."""
     try:
         _check_cancelled(cancelled)
         selector = _selector(target)
         root, identity = _matching_root(downloads_root, baseline)
         before = _directory_signature(root, identity)
         previous = set(baseline["names"])
-        files, rows = _scan(root, selector, cancelled=cancelled, previous_names=previous)
+        expected = _expected_archive_name(expected_name)
+        files, rows = _scan(root, selector, cancelled=cancelled, previous_names=previous,
+                            expected=expected, expected_only=True)
         if len(rows) != 1:
-            return False
+            return None
         key, (_, ready) = next(iter(rows.items()))
         if key in previous:
-            return False
-
-        payload_key = key if ready else key + _UNFINISHED
-        meta_key = payload_key + _META
-        if (payload_key not in files or meta_key not in files
-                or (not ready and (key in files or key + _META in files))):
-            return False
-        name = files[payload_key]
-        if not _plain_filename(name):
-            return False
-        payload = root / name
+            return None
+        payload, meta = _transfer_paths(root, files, key, ready)
         first = _file_info(payload)
-        if not 0 < first.st_size <= _MAX_ARCHIVE_BYTES:
-            return False
-        if ready and target.get("size_bytes") not in (None, first.st_size):
-            return False
+        if not _transfer_size(first.st_size, target, ready):
+            return None
 
         # Read the sidecar briefly before and after looking for competing
         # evidence so MO2 can update its metadata while the scan runs.
-        meta = root / files[meta_key]
         values = _read_meta(meta, [_MAX_META_BYTES])
         if (not _matches(values, selector)
                 or values.get("paused") != "false" or values.get("removed") != "false"):
-            return False
-        if _scan(root, selector, cancelled=cancelled, previous_names=previous) != (files, rows):
-            return False
-        if _read_meta(meta, [_MAX_META_BYTES]) != values:
-            return False
+            return None
+        proof = {}
+        if _scan(root, selector, cancelled=cancelled, previous_names=previous, expected=expected,
+                 expected_only=True, proof=proof) != (files, rows):
+            return None
+        if _read_meta(meta, [_MAX_META_BYTES]) != values or not _metadata_matches(root, files, proof, cancelled=cancelled):
+            return None
 
         last = _file_info(payload)
         if ready:
             if _fingerprint(last) != _fingerprint(first):
-                return False
+                return None
         elif ((last.st_dev, last.st_ino) != (first.st_dev, first.st_ino)
-              or not first.st_size <= last.st_size <= _MAX_ARCHIVE_BYTES):
-            return False
+              or first.st_size > last.st_size or not _transfer_size(last.st_size, target, False)):
+            return None
         _check_cancelled(cancelled)
-        return _directory_signature(root, identity) == before
+        if _directory_signature(root, identity) != before:
+            return None
+        return {"archive_key": key, "ready": ready, "payload": _fingerprint(last), "sidecars": proof}
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def observe_nexus_transfer_start(downloads_root, target, baseline, *, expected_name=None, cancelled=None):
+    return capture_nexus_transfer_start(downloads_root, target, baseline, expected_name=expected_name,
+                                        cancelled=cancelled) is not None
+
+
+def revalidate_nexus_transfer_start(downloads_root, target, baseline, evidence, *, expected_name=None):
+    """Recheck the predecessor's live MO2 state without rehashing or reading payload bytes."""
+    try:
+        root, identity = _matching_root(downloads_root, baseline)
+        selector = _selector(target)
+        expected = _expected_archive_name(expected_name)
+        before = _directory_signature(root, identity)
+        files = _download_files(root)
+        key, ready = evidence["archive_key"], evidence["ready"]
+        sidecars = evidence["sidecars"]
+        if (key in baseline["names"]
+                or any(_expected_alias(_download_name(name), expected) and
+                       not sidecars.get(_sidecar_key(name)) for name in files)):
+            return False
+        payload, meta = _transfer_paths(root, files, key, ready)
+        if not _metadata_matches(root, files, sidecars):
+            return False
+        proof = {}
+        values = _read_meta(meta, [_MAX_META_BYTES], proof)
+        if (proof[meta.name.casefold()] != sidecars[meta.name.casefold()]
+                or not _matches(values, selector) or values.get("paused") != "false"
+                or values.get("removed") != "false"):
+            return False
+        info = _file_info(payload)
+        previous_payload = evidence["payload"]
+        stable = (_fingerprint(info) == previous_payload if ready else
+                  (info.st_dev, info.st_ino) == previous_payload[:2] and
+                  info.st_size >= previous_payload[2])
+        return stable and _transfer_size(info.st_size, target, ready) and _directory_signature(root, identity) == before
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -503,12 +639,14 @@ def _inspect_archive(downloads_root, target, baseline, cancelled):
                         raise ValueError("The matching archive grew while being hashed")
                     digest.update(chunk)
                 mark = _directory_signature(root, identity)
-                if (hashed != size or _scan(root, selector, cancelled=cancelled)[1] != rows
+                sidecars = {}
+                scanned, seen = _scan(root, selector, cancelled=cancelled, proof=sidecars)
+                if (hashed != size or seen != rows or not _metadata_matches(root, scanned, sidecars, cancelled=cancelled)
                         or _directory_signature(root, identity) != mark):
                     raise ValueError("Download evidence changed during archive verification")
                 proof = {
                     "directory": mark, "archive": _handle_signature(stream),
-                    "metadata": _handle_signature(meta_stream),
+                    "metadata": _handle_signature(meta_stream), "sidecars": sidecars,
                 }
     except (OSError, ValueError):
         return _result("unverified", "The matching archive or metadata could not be read and verified safely.")
@@ -547,6 +685,8 @@ def revalidate_verified_archive(downloads_root, target, baseline, evidence):
                         or values.get("paused") != "false" or values.get("removed") != "false"
                         or _handle_signature(stream) != proof["archive"]
                         or _handle_signature(meta_stream) != proof["metadata"]):
+                    return False
+                if not _metadata_matches(root, _download_files(root), proof["sidecars"]):
                     return False
                 try:
                     path.with_name(name + _UNFINISHED).lstat()

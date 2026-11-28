@@ -1,6 +1,7 @@
 """Offline workflow tests using a disposable MO2 model and native sidecars."""
 import hashlib
 import json
+import os
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from mo2_codex_bridge.nexus_catalog import PublicCatalogBackoff
 from mo2_codex_bridge.nexus_downloads import NexusDownloads
+from mo2_codex_bridge import nexus_downloads
 from mo2_codex_bridge.operations import Operations, READ_ACTIONS, WRITE_ACTIONS
 from client import MUTATING_ACTIONS
 from mcp_server import READ, WRITE, dispatch as mcp_dispatch
@@ -294,6 +296,19 @@ class DownloadsFixture(TestCase):
         self.assertEqual(rows[0]["download_id"], rows[1]["download_id"])
         self.assertEqual(sum(len(bridge.native.queued) for bridge in handles), 1)
 
+    def test_first_claim_resolves_receipt_path_with_a_stable_store(self):
+        real_contained = nexus_downloads.contained_path
+
+        def check(root, *args, **kwargs):
+            if root == self.bridge.store:
+                self.assertTrue(root.is_dir(), "The receipt store must exist during path resolution")
+            return real_contained(root, *args, **kwargs)
+
+        with patch.object(nexus_downloads, "contained_path", side_effect=check):
+            result = self.start(mode="premium")
+        self.assertEqual(result["status"], "tracking_native_request")
+        self.assertEqual(self.bridge._read(result["download_id"])["download_id"], result["download_id"])
+
     def test_native_exception_preserves_reservation_and_does_not_leak_error(self):
         self.native.crash = True
         first = self.start(mode="premium")
@@ -383,7 +398,7 @@ class DownloadsFixture(TestCase):
         other.mkdir()
         default_path = self.organizer.downloadsPath
         self.organizer.downloadsPath = lambda: str(other)
-        with self.assertRaisesRegex(ValueError, "another managed game"):
+        with self.assertRaisesRegex(ValueError, "original MO2 Downloads directory"):
             self.start()
         self.organizer.downloadsPath = default_path
         self.bridge._receipt_path(download_id).write_text("{", encoding="utf-8")
@@ -719,11 +734,105 @@ class DownloadsFixture(TestCase):
         self.assertEqual(len(list(self.bridge.store.glob("*.json"))), 1)
         self.assertEqual(len(self.native.queued), 1)
         self.now = 105.0
-        self.assertEqual(premium(second_client, second_url)["status"], "waiting_for_previous_download")
         self.assertEqual(premium(second_client, second_url)["status"], "tracking_native_request")
         self.assertEqual([item[2] for item in self.native.queued], [42, 43])
         self.assertTrue(part.is_file())
         self.assertFalse((self.data / "backups").exists())
+
+    def test_slow_client_polling_accepts_existing_proof_after_revalidation(self):
+        for interval in (6, 15, 30):
+            with self.subTest(interval=interval), TemporaryDirectory() as separate:
+                previous_data = self.data
+                previous_downloads = self.downloads
+                previous_native = self.native
+                root = Path(separate)
+                self.data, self.downloads, self.native = root / "data", root / "Downloads", FakeNative()
+                self.downloads.mkdir()
+                try:
+                    with patch.object(self.organizer, "downloadsPath", return_value=str(self.downloads)):
+                        engine = self.open_bridge()
+                        first = self.start(mode="premium", bridge=engine)
+                        self.make_download("first.zip")
+                        self.native.category = 3
+                        next_url = FILE_URL.replace("file_id=42", "file_id=43")
+                        wait = self.start(mode="premium", url=next_url, bridge=engine)
+                        self.assertEqual(wait["status"], "waiting_for_previous_download")
+                        self.assertEqual(wait["previous_download_id"], first["download_id"])
+                        self.now += interval
+                        accepted = self.start(mode="premium", url=next_url, bridge=engine)
+                        self.assertEqual(accepted["status"], "tracking_native_request")
+                        self.assertEqual([item[2] for item in self.native.queued], [42, 43])
+                finally:
+                    self.data, self.downloads, self.native = previous_data, previous_downloads, previous_native
+
+    def test_initial_exact_archive_appearing_during_preflight_does_not_reserve(self):
+        def revalidate():
+            self.make_download("just-finished.zip")
+
+        with self.assertRaisesRegex(ValueError, "Downloads evidence changed before reservation"):
+            self.start(mode="premium", revalidate=revalidate)
+        self.assertFalse(self.bridge.store.exists())
+        self.assertIsNone(self.bridge._pacing_marker())
+        self.assertEqual(self.native.queued, [])
+
+    def test_initial_identity_changed_in_place_after_reservation_does_not_queue(self):
+        path = self.make_download("same-filename.zip", file_id=41)
+        sidecar = Path(str(path) + ".meta")
+        reserve = self.bridge._reserve
+
+        def reserve_then_complete(record):
+            result = reserve(record)
+            sidecar.write_bytes(sidecar.read_bytes().replace(b"fileID=41", b"fileID=42"))
+            return result
+
+        with patch.object(self.bridge, "_reserve", side_effect=reserve_then_complete):
+            blocked = self.start(mode="premium")
+        self.assertEqual(blocked["status"], "submission_blocked")
+        self.assertEqual(self.start(mode="premium")["download_id"], blocked["download_id"])
+        self.assertIsNone(self.bridge._pacing_marker())
+        self.assertEqual(self.native.queued, [])
+
+    def test_existing_archive_and_status_withhold_the_path_on_late_conflicting_sidecar(self):
+        download_id = self.start(mode="premium")["download_id"]
+        self.make_download("correct.zip")
+        other = self.make_download("other.zip", file_id=41)
+        sidecar = Path(str(other) + ".meta")
+        args = {"url": FILE_URL}
+        job = {"download_id": download_id}
+        self.assertEqual(self.bridge.find_archive(args)["status"], "checking_archive")
+        self.assertEqual(self.bridge.status(job)["status"], "checking_archive")
+        stamp = sidecar.stat()
+        sidecar.write_bytes(sidecar.read_bytes().replace(b"fileID=41", b"fileID=42"))
+        os.utime(sidecar, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        for check, params in ((self.bridge.find_archive, args), (self.bridge.status, job)):
+            result = check(params)
+            self.assertEqual(result["status"], "unverified")
+            self.assertNotIn("archive", result)
+            self.assertEqual(check(params)["status"], "checking_archive")
+            self.assertEqual(check(params)["status"], "ambiguous")
+
+    def test_unrelated_zip_arriving_before_handoff_does_not_block_exact_request(self):
+        def revalidate():
+            (self.downloads / "manual import.zip").write_bytes(b"unrelated")
+
+        result = self.start(mode="premium", revalidate=revalidate)
+        self.assertEqual(result["status"], "tracking_native_request")
+        self.assertEqual([item[2] for item in self.native.queued], [42])
+
+    def test_newer_pacing_marker_is_preserved_when_readiness_check_finishes(self):
+        newer_id = "c" * 64
+        revalidate = nexus_downloads.revalidate_nexus_submission
+
+        def record_another_start(*args, **kwargs):
+            ready = revalidate(*args, **kwargs)
+            self.bridge._pacing_path().write_text(json.dumps({"download_id": newer_id}), encoding="ascii")
+            return ready
+
+        with patch.object(nexus_downloads, "revalidate_nexus_submission", side_effect=record_another_start):
+            result = self.start(mode="premium")
+        self.assertEqual(result["status"], "submission_blocked")
+        self.assertEqual(self.bridge._pacing_marker(), newer_id)
+        self.assertEqual(self.native.queued, [])
 
     def test_uncertain_start_remains_gated_past_gap_and_restart(self):
         self.native.crash = True
@@ -751,6 +860,119 @@ class DownloadsFixture(TestCase):
         self.assertEqual(self.retry(original, wait=False)["status"], "tracking_native_request")
         self.assertEqual(len(self.native.queued), 2)
 
+    def test_verified_previous_archive_satisfies_pacing_after_restart(self):
+        original = self.start(mode="premium")["download_id"]
+        archive = self.make_download("previous.zip")
+        self.bridge.close()
+        self.now += 120
+        reopened = self.open_bridge()
+        self.native.category = 3
+        url = FILE_URL.replace("file_id=42", "file_id=43")
+        verified = self.status(original, bridge=reopened)
+        self.assertEqual(verified["status"], "verified")
+        self.assertEqual(verified["archive"]["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.now += 4.75
+        self.assertEqual(self.status(original, bridge=reopened)["status"], "verified")
+        with patch.object(reopened, "_observe_preceding_start", wraps=reopened._observe_preceding_start) as probe:
+            wait = self.start(mode="premium", url=url, bridge=reopened)
+            self.assertEqual(wait["status"], "download_paced")
+            self.assertEqual(wait["retry_after_seconds"], 1)
+            self.assertEqual(wait["previous_download_id"], original)
+            self.assertEqual([item[2] for item in self.native.queued], [42])
+            self.now += 0.25
+            accepted = self.start(mode="premium", url=url, bridge=reopened)
+            self.assertEqual(accepted["status"], "tracking_native_request")
+            self.assertEqual(self.start(mode="premium", url=url, bridge=reopened)["download_id"], accepted["download_id"])
+            self.assertEqual([item[2] for item in self.native.queued], [42, 43])
+            probe.assert_not_called()
+
+    def test_slow_verified_status_poll_does_not_restart_earned_interval(self):
+        original = self.start(mode="premium")["download_id"]
+        self.make_download("previous.zip")
+        self.bridge.close()
+        self.now += 120
+        reopened = self.open_bridge()
+        status_params = {"download_id": original}
+        self.assertEqual(reopened.status(status_params)["status"], "checking_archive")
+        self.now += 15
+        self.assertEqual(reopened.status(status_params)["status"], "verified")
+        self.native.category = 3
+        url = FILE_URL.replace("file_id=42", "file_id=43")
+        with patch.object(reopened, "_observe_preceding_start", wraps=reopened._observe_preceding_start) as probe:
+            accepted = self.start(mode="premium", url=url, bridge=reopened)
+            self.assertEqual(accepted["status"], "tracking_native_request")
+            self.assertEqual([item[2] for item in self.native.queued], [42, 43])
+            probe.assert_not_called()
+
+    def test_verified_previous_archive_that_changes_before_request_does_not_release_pacing(self):
+        original = self.start(mode="premium")["download_id"]
+        archive = self.make_download("previous.zip")
+        self.assertEqual(self.status(original)["status"], "verified")
+        self.now += 10
+        sidecar = Path(str(archive) + ".meta")
+        sidecar.write_bytes(sidecar.read_bytes().replace(b"paused=false", b"paused=true"))
+        self.native.category = 3
+        url = FILE_URL.replace("file_id=42", "file_id=43")
+        for _ in range(2):
+            wait = self.start(mode="premium", url=url)
+            self.assertEqual((wait["status"], wait["previous_download_id"]), ("waiting_for_previous_download", original))
+        self.assertEqual(self.bridge._pacing_marker(), original)
+        self.assertEqual([item[2] for item in self.native.queued], [42])
+
+    def test_verified_previous_archive_rechecked_after_next_receipt_reservation(self):
+        original = self.start(mode="premium")["download_id"]
+        archive = self.make_download("previous.zip")
+        self.assertEqual(self.status(original)["status"], "verified")
+        self.now += 10
+        self.native.category = 3
+        url = FILE_URL.replace("file_id=42", "file_id=43")
+        reserve = self.bridge._reserve
+
+        def reserve_then_pause(record):
+            saved = reserve(record)
+            sidecar = Path(str(archive) + ".meta")
+            sidecar.write_bytes(sidecar.read_bytes().replace(b"paused=false", b"paused=true"))
+            return saved
+
+        with patch.object(self.bridge, "_reserve", side_effect=reserve_then_pause):
+            blocked = self.start(mode="premium", url=url)
+        self.assertEqual(blocked["status"], "submission_blocked")
+        self.assertEqual(self.bridge._pacing_marker(), original)
+        self.assertEqual([item[2] for item in self.native.queued], [42])
+
+    def test_verified_archive_does_not_admit_unclassified_expected_alias(self):
+        with patch.object(self.bridge, "_premium_info", return_value={"size_bytes": 7, "expected_name": "expected.zip"}):
+            original = self.start(mode="premium")["download_id"]
+        self.make_download("actual.zip")
+        (self.downloads / "2_expected.zip.unfinished").write_bytes(b"partial")
+        self.assertEqual(self.status(original)["status"], "verified")
+        self.now += 10
+        self.native.category = 3
+        url = FILE_URL.replace("file_id=42", "file_id=43")
+        for _ in range(2):
+            wait = self.start(mode="premium", url=url)
+            self.assertEqual((wait["status"], wait["previous_download_id"]), ("waiting_for_previous_download", original))
+        self.assertEqual([item[2] for item in self.native.queued], [42])
+
+    def test_verified_older_receipt_does_not_release_current_predecessor(self):
+        older = self.start(mode="premium")["download_id"]
+        self.make_download("older.zip")
+        self.native.category = 3
+        second_url = FILE_URL.replace("file_id=42", "file_id=43")
+        self.assertEqual(self.start(mode="premium", url=second_url)["status"], "waiting_for_previous_download")
+        self.now += 5
+        newer = self.start(mode="premium", url=second_url)
+        self.assertEqual(newer["status"], "tracking_native_request")
+        self.assertEqual(self.status(older)["status"], "verified")
+        self.now += 10
+        self.native.category = 4
+        third_url = FILE_URL.replace("file_id=42", "file_id=41")
+        for _ in range(2):
+            wait = self.start(mode="premium", url=third_url)
+            self.assertEqual((wait["status"], wait["previous_download_id"]),
+                             ("waiting_for_previous_download", newer["download_id"]))
+        self.assertEqual([item[2] for item in self.native.queued], [42, 43])
+
     def test_no_archive_status_resolves_gate_for_separately_requested_new_file(self):
         original = self.start(mode="premium")["download_id"]
         self.native.category = 3
@@ -777,6 +999,45 @@ class DownloadsFixture(TestCase):
             wait = self.start(mode="premium", url=url)
             self.assertEqual((wait["status"], wait["previous_download_id"]), ("waiting_for_previous_download", original))
         self.assertEqual(len(self.native.queued), 1)
+
+    def test_prior_proof_rechecked_when_saving_successor_marker(self):
+        first = self.start(mode="premium")
+        part = self.make_download("active.zip", incomplete=True)
+        sidecar = Path(str(part) + ".meta")
+        active = sidecar.read_bytes().replace(b"paused=true", b"paused=false")
+        sidecar.write_bytes(active)
+        self.native.category = 3
+        url = FILE_URL.replace("file_id=42", "file_id=43")
+        self.assertEqual(self.start(mode="premium", url=url)["status"], "waiting_for_previous_download")
+        self.now += 6
+        reserve = self.bridge._reserve
+
+        def reserve_then_pause(record):
+            result = reserve(record)
+            sidecar.write_bytes(active.replace(b"paused=false", b"paused=true"))
+            return result
+
+        with patch.object(self.bridge, "_reserve", side_effect=reserve_then_pause):
+            blocked = self.start(mode="premium", url=url)
+        self.assertEqual(blocked["status"], "submission_blocked")
+        self.assertEqual(self.bridge._pacing_marker(), first["download_id"])
+        self.assertEqual([item[2] for item in self.native.queued], [42])
+
+    def test_completed_predecessor_can_replace_partial_evidence_without_restarting_gap(self):
+        self.start(mode="premium")
+        partial = self.make_download("active.zip", incomplete=True)
+        sidecar = Path(str(partial) + ".meta")
+        sidecar.write_bytes(sidecar.read_bytes().replace(b"paused=true", b"paused=false"))
+        self.native.category = 3
+        url = FILE_URL.replace("file_id=42", "file_id=43")
+        self.assertEqual(self.start(mode="premium", url=url)["status"], "waiting_for_previous_download")
+        self.now += 6
+        partial.unlink()
+        sidecar.unlink()
+        self.make_download("active.zip")
+        self.assertEqual(self.start(mode="premium", url=url)["status"], "waiting_for_previous_download")
+        self.assertEqual(self.start(mode="premium", url=url)["status"], "tracking_native_request")
+        self.assertEqual([item[2] for item in self.native.queued], [42, 43])
 
     def test_manual_and_duplicates_work_while_automatic_start_waits(self):
         original = self.start(mode="premium")["download_id"]

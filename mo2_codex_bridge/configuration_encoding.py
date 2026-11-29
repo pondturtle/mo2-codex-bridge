@@ -57,9 +57,11 @@ def encode_configuration(old, text, params):
     if 'bom' in params:
         if type(params['bom']) is not bool:
             raise ValueError('BOM must be a boolean')
-        if params['bom'] is False and explicit in {'utf-8-sig', 'utf-16'}:
+        if params['bom'] is False and explicit == 'utf-8-sig':
             raise ValueError('The explicit signature encoding requires a BOM; use a fixed codec to remove it')
         bom = params['bom']
+    if codec in {'utf-16-le', 'utf-16-be'} and not bom:
+        raise ValueError('UTF-16 configuration requires a BOM. Set bom=true or choose another encoding.')
     if bom and codec not in _BOMS:
         raise ValueError('This text encoding has no supported byte order mark')
     newline = params.get('newline', 'preserve')

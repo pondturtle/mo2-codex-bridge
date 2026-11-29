@@ -307,13 +307,14 @@ class RunningApplicationTests(unittest.TestCase):
         module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
         with tempfile.TemporaryDirectory() as folder:
             namespace = {"Path": Path, "__file__": str(Path(folder) / "candidate/mo2_codex_bridge/plugin.py"),
-                         "Operations": lambda *args: types.SimpleNamespace(), "mobase": object(),
+                         "Operations": lambda *args, **kwargs: types.SimpleNamespace(), "mobase": object(),
                          "JobStore": JobStore, "RunningApplications": lambda **kwargs: self.guard}
             exec(compile(module, "<init guard>", "exec"), namespace)
             owner = types.SimpleNamespace(refresh_sync=lambda: None, select_profile=lambda name: None,
                                           wait_until=lambda *args: True, before_run=lambda *args: True,
                                           finished_run=lambda *args: None, start=lambda *args: None,
-                                          audit_skse_event=lambda event: None)
+                                          audit_skse_event=lambda event: None,
+                                          archive_before_native=lambda: None, archive_installer=lambda: None)
             organizer = types.SimpleNamespace(onAboutToRun=lambda _: False, onFinishedRun=lambda _: True,
                                               onUserInterfaceInitialized=lambda _: True)
             self.assertTrue(namespace["init"](owner, organizer))

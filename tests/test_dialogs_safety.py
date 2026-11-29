@@ -99,7 +99,7 @@ with patch.dict(sys.modules, {'PyQt6': fakeqt, 'PyQt6.QtWidgets': widgets}):
 class InstallerChoiceTests(unittest.TestCase):
     def setUp(self):
         self.profile, self.allow = 'Test Profile', True
-        self.owner = types.SimpleNamespace(busy=True, active_job={'job_id': 'fixtureinstall', 'action': 'install_archive',
+        self.owner = types.SimpleNamespace(busy=True, archive_native_active=True, active_job={'job_id': 'fixtureinstall', 'action': 'install_archive',
             'params': {'expected_profile': 'Test Profile', 'name': 'fixture AI MADE'}}, name=lambda: 'bridge',
             ops=types.SimpleNamespace(running=set()), organizer=types.SimpleNamespace(
                 profileName=lambda: self.profile, pluginSetting=lambda *_: self.allow))
@@ -219,6 +219,17 @@ class InstallerChoiceTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 dialogs.choose(self.owner, params)
             self.assertEqual(a.clicks, 0)
+    def test_matching_but_unowned_installer_during_archive_wait_is_inaccessible(self):
+        self.dialog._name = 'SimpleInstallDialog'
+        self.dialog.children = [Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')]
+        previous_request = self.request(self.dialog.children[1])
+        self.owner.archive_native_active = False
+        self.assertFalse(dialogs.state(self.owner)['installer_open'])
+        dialogs.accept_quick_install(self.owner)
+        with self.assertRaisesRegex(ValueError, 'Installer changed'):
+            dialogs.choose(self.owner, previous_request)
+        self.assertEqual(self.dialog.children[1].clicks, 0)
+
     def test_quick_install_name_remains_fixed(self):
         self.dialog._name = 'SimpleInstallDialog'
         combo = Combo('nameCombo', ('fixture AI MADE', 'unexpected'))

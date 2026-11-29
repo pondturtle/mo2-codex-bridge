@@ -2,6 +2,21 @@
 
 Each entry compares a published version with the previous published version.
 
+## 0.1.3-local.9-candidate.10
+
+Changes since `0.1.3-local.9-candidate.8`.
+
+### Changed
+
+- Read a bounded, filtered tail of the active MO2 instance's interface log.
+- Verify install and update archive checksums in the background. Recheck the archive and MO2 state at native handoff, then verify the source before placement or activation.
+
+### Fixed
+
+- Report the optional-plugin provider as unknown when MO2's resolved file and provider folder disagree.
+- Include the supported installer controls in capability discovery and restrict them to the active bridge installer.
+- Refuse UTF-16 configuration writes without a byte order mark.
+
 ## 0.1.3-local.9-candidate.8
 
 Changes since `0.1.3-local.9-candidate.3`.

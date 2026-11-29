@@ -5,6 +5,7 @@ import queue
 import secrets
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import mobase
@@ -27,6 +28,8 @@ class BridgePlugin(mobase.IPluginTool):
         self.jobs = {}
         self.pending = queue.Queue(maxsize=64)
         self.busy = False
+        self.archive_native_active = False
+        self.stopping = False
         self.server = None
         self.dialog = None
 
@@ -58,7 +61,10 @@ class BridgePlugin(mobase.IPluginTool):
         self.organizer = organizer
         self.data = Path(__file__).resolve().parents[1] / 'data' / 'mo2_codex_bridge'
         self.data.mkdir(parents=True, exist_ok=True)
-        self.ops = Operations(organizer, mobase, self.data, self.refresh_sync, self.select_profile, self.wait_until)
+        self.ops = Operations(organizer, mobase, self.data, self.refresh_sync, self.select_profile, self.wait_until,
+                              archive_wait_until=self.wait_until)
+        self.ops.archive_before_native = self.archive_before_native
+        self.ops.archive_installer = self.archive_installer
         self.jobs = JobStore(self.data)
         try:
             mo2_version = organizer.appVersion().displayString()
@@ -128,8 +134,29 @@ class BridgePlugin(mobase.IPluginTool):
             raise ValueError('MO2 profile selector does not contain this profile')
         combo.setCurrentIndex(combo.findText(name))
 
+    def archive_before_native(self):
+        if self.stopping or not self.isActive():
+            raise RuntimeError('The bridge connection stopped during archive verification')
+        if self.organizer.pluginSetting(self.name(), 'allow_changes') is False:
+            raise RuntimeError('Changes are disabled in MO2 Codex Bridge settings')
+        if QApplication.activeModalWidget() is not None:
+            raise RuntimeError('Close the current MO2 dialog before modifying mods')
+
+    @contextmanager
+    def archive_installer(self):
+        self.archive_before_native()
+        if self.archive_native_active:
+            raise RuntimeError('The bridge already owns an active installer')
+        self.archive_native_active = True
+        try:
+            yield
+        finally:
+            self.archive_native_active = False
+            self.installer_dialog = None
+            self.installer_controls = {}
+
     def wait_until(self, predicate, timeout_ms):
-        """Allow MO2's delayed writer to run while the bridge remains busy."""
+        """Pump Qt events while the current bridge operation remains busy."""
         if predicate():
             return True
         loop = QEventLoop()
@@ -334,6 +361,9 @@ class BridgePlugin(mobase.IPluginTool):
             self.audit_job(job)
 
     def stop(self):
+        self.stopping = True
+        self.archive_native_active = False
+        self.ops.archive_verifier.close()
         if self.server is not None:
             self.timer.stop()
             self.server.close()

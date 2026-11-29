@@ -124,8 +124,49 @@ class ConfigurationFormatTests(OperationFixture):
         self.assertEqual(data,b'\xef\xbb\xbfnew')
         data,_=encode_configuration(b'\xef\xbb\xbfold\r\n','new\r\n',{'bom':False,'newline':'lf'})
         self.assertEqual(data,b'new\n')
-        data,_=encode_configuration(None,'new',{'encoding':'utf-16-be'})
-        self.assertEqual(data,'new'.encode('utf-16-be'))
+        data,_=encode_configuration(None,'new',{'encoding':'utf-16-be','bom':True})
+        self.assertEqual(data,b'\xfe\xff'+'new'.encode('utf-16-be'))
+
+    def test_new_utf16_writes_require_a_bom_for_either_byte_order(self):
+        target = self.root / 'mods/A/unmarked.ini'
+        for codec in ('utf-16-le', 'utf-16-be'):
+            for options in ({}, {'bom': False}):
+                for text in ('value=new', '\u4e2d'):
+                    with self.subTest(codec=codec, options=options, text=text):
+                        with self.assertRaisesRegex(ValueError, 'UTF-16 configuration requires a BOM') as caught:
+                            self.change('write_config', mod='A', path=target.name,
+                                        expected_sha256=None, text=text, encoding=codec, **options)
+                        self.assertFalse(target.exists())
+                        self.assertFalse(caught.exception.bridge_failure['changes_may_have_occurred'])
+
+    def test_removing_utf16_bom_preserves_existing_target(self):
+        target = self.root / 'mods/A/marked.ini'
+        for codec, prefix in (('utf-16-le', b'\xff\xfe'), ('utf-16-be', b'\xfe\xff')):
+            original = prefix + 'value=old\r\n'.encode(codec)
+            target.write_bytes(original)
+            for options in ({}, {'encoding': codec}, {'encoding': 'utf-16'}):
+                with self.subTest(codec=codec, options=options):
+                    with self.assertRaisesRegex(ValueError, 'UTF-16 configuration requires a BOM') as caught:
+                        self.change('write_config', mod='A', path=target.name,
+                                    expected_sha256=digest(original), text='value=new', bom=False, **options)
+                    self.assertEqual(target.read_bytes(), original)
+                    self.assertFalse(caught.exception.bridge_failure['changes_may_have_occurred'])
+
+    def test_marked_utf16_write_read_and_restore(self):
+        target = self.root / 'mods/A/convert.ini'
+        original = b'value=old\r\n'
+        for codec, prefix in (('utf-16-le', b'\xff\xfe'), ('utf-16-be', b'\xfe\xff')):
+            for text in ('', '\U00010000=\u4e2d\r\n'):
+                with self.subTest(codec=codec, text=text):
+                    target.write_bytes(original)
+                    written = self.change('write_config', mod='A', path=target.name, expected_sha256=digest(original),
+                                          text=text, encoding=codec, bom=True)
+                    self.assertEqual(written['sha256'], digest(prefix + text.encode(codec)))
+                    self.assertEqual(target.read_bytes(), prefix + text.encode(codec))
+                    read = self.ops.read_config({'mod': 'A', 'path': target.name}, None)
+                    self.assertEqual((read['text'], read['encoding'], read['bom']), (text, codec, True))
+                    self.change('restore_config', backup_id=written['backup_id'])
+                    self.assertEqual(target.read_bytes(), original)
 
     def test_new_utf8_json_is_valid_without_implicit_bom(self):
         result=self.change('write_config',mod='A',path='new.json',expected_sha256=None,text='{"word":"caf\u00e9"}')

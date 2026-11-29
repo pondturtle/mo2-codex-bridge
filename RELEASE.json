@@ -1,5 +1,5 @@
 {
-  "version": "0.1.3-local.9-candidate.8",
+  "version": "0.1.3-local.9-candidate.10",
   "status": "Accepted on MO2 2.5.2. Free-account Nexus downloads await live verification.",
   "upstream": "https://github.com/shadowpendant69/mo2-codex-bridge",
   "upstream_base": "54f490224a1ceec53fc54e2a640ee8e8ec6cc202",
@@ -9,12 +9,12 @@
     "3.13.0",
     "3.15.2"
   ],
-  "offline_regression_tests": 921,
+  "offline_regression_tests": 962,
   "live_checks": [
     "Verified the permanent connector upgrade and rollback copies",
-    "Verified the Pandora write guard while the tool was open and clearance after a normal exit in the same MO2 session",
-    "Verified Premium pacing after slow polling, completed receipt reuse after restart, and cancellation recovery",
-    "Verified an exact same-file retry returned one successor and matched the complete archive size and SHA-256"
+    "Verified active-instance interface log discovery and filtering through the connector",
+    "Verified a disabled archive install and staged update, matching source and installed payload SHA-256, and disposable cleanup",
+    "Verified MO2 remained responsive during pre-install archive verification"
   ],
   "baseline_live_checks": [
     "Verified write guard during Skyrim and SSEEdit and clearance after each exit with MO2 still open",
@@ -37,7 +37,12 @@
     "Read-only Nexus file lookup succeeded in a resumed Work chat after migrating its launcher",
     "Disposable direct-tool process tree and command-wrapper checks passed in the same MO2 session",
     "Write guard cleared after live Reqtificator and SSEEdit runs on the accepted guard baseline",
-    "Optional-plugin preview, exact existing archive lookup and staged replacement preview verified in live MO2 and through the regular connector"
+    "Optional-plugin preview, exact existing archive lookup and staged replacement preview verified in live MO2 and through the regular connector",
+    "Verified the Pandora write guard while the tool was open and clearance after a normal exit in the same MO2 session",
+    "Verified Premium pacing after slow polling, completed receipt reuse after restart, and cancellation recovery",
+    "Verified an exact same-file retry returned one successor and matched the complete archive size and SHA-256",
+    "Verified optional-plugin providers for a managed mod, game Data, and Overwrite through the regular connector",
+    "Verified both installer controls in live capability discovery and the idle installer response"
   ],
   "changes": [
     "Verified recovery and saved-state handling",
@@ -73,6 +78,12 @@
     "Public catalog cooldown survives restart and gates each request; exact metadata timeout requires explicit lookup retry",
     "Concurrent first claims establish the receipt directory before resolving the claim path",
     "Verified completed download status supplies exact pacing evidence for the next Premium request, including after restart",
-    "Virtualized MO2 2.5.2 tool launches require matching helper and physical tool exits before clearing the write guard"
+    "Virtualized MO2 2.5.2 tool launches require matching helper and physical tool exits before clearing the write guard",
+    "Verify the optional-plugin provider against the resolved winning file and report conflicting locations as unknown",
+    "Include installer_state and installer_choose in live API capability discovery",
+    "Reject configuration writes that would produce UTF-16 without a byte order mark",
+    "Read only bounded and filtered interface diagnostics from the active MO2 instance",
+    "Move full install and update archive hashes off the GUI thread, with file and MO2 state checks before native mutation",
+    "Scope installer controls to the native installer call, including during background archive verification"
   ]
 }

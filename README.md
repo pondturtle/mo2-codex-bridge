@@ -1,6 +1,6 @@
 # MO2 Codex Bridge
 
-Independent fork of [shadowpendant69/mo2-codex-bridge](https://github.com/shadowpendant69/mo2-codex-bridge). The current version is `0.1.3-local.9-candidate.8`. The upstream project and fork changes were developed with AI assistance. [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+Independent fork of [shadowpendant69/mo2-codex-bridge](https://github.com/shadowpendant69/mo2-codex-bridge). The current version is `0.1.3-local.9-candidate.10`. The upstream project and fork changes were developed with AI assistance. [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
 ## Why this fork exists
 
@@ -9,7 +9,7 @@ This fork adds verified Nexus downloads through MO2, mod placement and renaming,
 - **Launch tracking.** Keeps writes blocked while Skyrim or a related tool may still be running. After verified exits, waits for processes linked to the launch. Steam can stay open. The guard also tracks MO2-launched wrappers and tools by process identity. In MO2 2.5.2, it can verify the internal launch helper used for tools installed under `mods`, including Pandora. If the launch cannot be verified, status reports the missing evidence and writes stay blocked.
 - **Download recovery.** Reports when a canceled download leaves no archive, allows one explicitly approved retry, and rejects a retry if the original archive is still present. Automatic Premium starts and retries share a five-second minimum. A verified previous archive can satisfy pacing after restart.
 - **Interrupted requests.** Keeps job records across restarts. If an install or write may have reached MO2, look up the original job without running the operation again. A local failure before sending the request reports no submission.
-- **Configuration and load-order recovery.** Checks the target profile, backup integrity, and dependency order before restoring. Preserves configuration file encoding and saves a recovery copy before applying a restore.
+- **Configuration and load-order recovery.** Checks the target profile, backup integrity, and dependency order before restoring. Preserves supported configuration encodings and saves a recovery copy before applying a restore. UTF-16 configuration writes require a byte order mark (BOM).
 - **Mod installs, updates, and removals.** Preserves the relative order of existing plugins in supported installs and keeps optional plugins disabled during supported updates. Checks that MO2 saved the expected lists after a removal.
 - **Bridge upgrades.** Detects running MO2 on localized Windows, upgrades the connector in place, and verifies rollback copies of the connector and MO2 component. Recovery distinguishes the original directory from a staged copy with identical contents.
 
@@ -41,11 +41,11 @@ Setup checks the full installed version of the MO2 component and the permanent c
 
 `--component-only` updates only the MO2 plugin for a separately managed connector. Existing registrations that point to a versioned release are preserved. Migrate versioned registrations explicitly. Keep any older launcher that resumed chats still call and verify that it forwards to the permanent path before relying on it.
 
-An existing chat can retain an older tool list after its connector is updated. Call `mo2_inspect` with action `api_capabilities` to discover the current actions. Reuse that list until the bridge version changes or a needed action is unavailable. Verify the connection with a read-only action.
+An existing chat can retain an older tool list after its connector is updated. Call `mo2_inspect` with action `api_capabilities` to discover the current actions. Reuse that list until the bridge version changes or a needed action is unavailable. It includes `installer_state` and `installer_choose` for supported installer dialogs. Verify the connection with a read-only action.
 
 ## What it does
 
-- Inspect profiles, mod and plugin state, dependencies, loose-file winners, downloads and recovery records.
+- Inspect profiles, mod and plugin state, dependencies, loose-file winners, downloads and recovery records. `logs` returns a bounded, filtered view of the current MO2 instance's interface log.
 - List MO2-native mod backups and likely originals with `native_mod_backups`. Report a mod's saved cross-profile usage and current plugin relationships with `mod_profile_usage`.
 - Find Nexus file versions, start or track one exact MO2-owned download, and verify the finished archive.
 - Preview and place a mod relative to another mod, or preview a rename and verify it across affected profiles.
@@ -55,7 +55,7 @@ Native backup creation and restore, archive-content and plugin-record conflict a
 
 ## Read-only previews and archive lookup
 
-- `preview_optional_plugin` accepts `plugin`, the exact visible filename. It reports the current provider, same-name indexed alternatives, masters, active dependents, and game-forced activation. The report covers the current profile's plugin evidence.
+- `preview_optional_plugin` accepts `plugin`, the exact visible filename. It reports the current provider, same-name indexed alternatives, masters, active dependents, and game-forced activation. The report marks the provider `unknown` if the resolved file and provider folder disagree.
 - `nexus_find_archive` accepts an exact Nexus file `url` or a mod URL with `file_id`. When it reports `checking_archive`, repeat the same request for the result. A verified match pairs readable local MO2 metadata with the archive's local SHA-256. Ambiguous, incomplete, and unidentified files yield no archive path.
 - `preview_mod_replacement` accepts the exact active `mod` and exact disabled `replacement` already staged in MO2. It models placing the replacement immediately before the active mod and switching between them. The report covers projected plugin providers, masters, flags, and enabled states. New plugin defaults remain unknown. Conflicting evidence blocks the forecast.
 
@@ -95,8 +95,10 @@ After verified SKSE and Skyrim exits, MO2 2.5.2 can leave its unhooked Steam cli
 
 For tools launched directly by MO2 2.5.2 on Windows with process-sequence support, the guard records the exact executable instance. It requires a verified exit and a matching MO2 finish callback, then waits for any observed descendants or unresolved process ancestry. A newer process that has inherited an old parent's PID cannot establish ancestry for an earlier worker. The SKSE guard also checks prelaunch links to MO2 when a current survivor depends on them. Existing same-path processes and processes with verified unrelated ancestry are excluded. This covers command wrappers and direct tools such as DynDOLOD and TexGen. For executables installed under the mods directory, the bridge also checks MO2's internal launch helper and the original tool process. If a launch stays unresolved, `missing_launch_evidence` identifies the evidence still needed.
 
+Archive install and update checks hash source archives in a background worker. The bridge rechecks the archive, profile, and running-app guard before native installation, and confirms the source again before applying later changes. Use an ordinary local archive path. Linked and remote paths are refused.
+
 The bridge uses authenticated localhost requests. Keep session configuration, audit logs and recovery files private. See [agent guidance](AGENTS.md) for operating details.
 
-Run `python -B -m unittest discover -s tests -v` in a fixture workspace. Live MO2 2.5.2 tests verified the Pandora guard on normal open and close, Premium download pacing, restart and cancellation recovery, and one same-file retry. A Pandora generation run on this build and the free-account download flow await live verification.
+Run `python -B -m unittest discover -s tests -v` in a fixture workspace. MO2 2.5.2 live checks verified active-instance log filtering and a disposable archive install and staged update. Prior live checks covered the Pandora guard on normal open and close, Premium download pacing, and restart, cancellation and retry recovery. Pandora generation and the free-account download flow await live verification.
 
 To remove the bridge, close MO2, preserve its recovery files, remove the bridge component under `plugins`, and remove the connector registration.

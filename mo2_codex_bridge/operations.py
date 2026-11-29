@@ -10,6 +10,7 @@ from pathlib import Path
 from .common import VERSION, atomic_write, contained_path, digest, safe_name, write_json
 from .persistence import PluginPersistence
 from .configuration_encoding import decode_configuration
+from .archive_worker import ArchiveVerifier
 from .managed_operations import (create_separator as create_managed_separator,
     install_archive as install_managed_archive, update_archive as update_managed_archive,
     remove_mod as remove_managed_mod, validate_archive)
@@ -23,6 +24,7 @@ from .replacement_preview import preview_mod_replacement
 from .mod_change_previews import ModChangePreviews
 from .mod_placement import build_placement
 from .mod_rename import build_rename
+from .log_diagnostics import read_diagnostic_log
 
 READ_ACTIONS = {'status', 'snapshot', 'downloads', 'file_conflict', 'mod_conflicts',
                 'read_config', 'diagnostics', 'backups', 'logs', 'api_capabilities', 'profiles',
@@ -35,12 +37,14 @@ WRITE_ACTIONS = {'create_separator', 'set_mod_priority', 'set_mod_active', 'set_
 
 
 class Operations:
-    def __init__(self, organizer, mobase, data_path, refresh, select_profile=None, wait_until=None):
+    def __init__(self, organizer, mobase, data_path, refresh, select_profile=None, wait_until=None,
+                 *, archive_wait_until=None):
         self.o, self.m = organizer, mobase
         self.data = Path(data_path)
         self.refresh = refresh
         self.profile_selector = select_profile
         self.wait_until = wait_until
+        self.archive_verifier = ArchiveVerifier(archive_wait_until)
         self.running = set()
         self.nexus = None
         self.mod_previews = ModChangePreviews(self, secrets.token_bytes(32), {
@@ -185,7 +189,9 @@ class Operations:
         return result
 
     def api_capabilities(self, p, b):
-        result = {'read_actions': sorted(READ_ACTIONS), 'write_actions': sorted(WRITE_ACTIONS),
+        # Installer controls use a separate dispatch path in the plugin.
+        result = {'read_actions': sorted(READ_ACTIONS | {'installer_state'}),
+                  'write_actions': sorted(WRITE_ACTIONS | {'installer_choose'}),
                   'organizer_methods': [x for x in dir(self.o) if not x.startswith('_')]}
         if callable(getattr(self.running, 'describe', None)):
             result['running_application_tracking'] = self.running.describe()
@@ -571,18 +577,7 @@ class Operations:
                 'limits': 'Checks plugin dependencies and budgets; cannot certify DLL, animation or ESP record compatibility'}
 
     def logs(self, p, b):
-        # Logs are data, never executable instructions. Do not expose MO2 credentials.
-        root = Path(self.data).parents[2] / 'logs'
-        candidates = sorted(root.glob('mo_interface*.log'), key=lambda x: x.stat().st_mtime, reverse=True)
-        if not candidates:
-            return {'log': None, 'lines': []}
-        path = candidates[0]
-        with path.open('rb') as stream:
-            stream.seek(max(0, path.stat().st_size - 32768))
-            text = stream.read().decode('utf-8', errors='replace')
-        lines = text.splitlines()[-min(200, max(1, int(p.get('lines', 50)))):]
-        lines = ['[private line omitted]' if any(k in line.lower() for k in ('apikey', 'api key', 'authorization:', 'access_token', 'password=')) else line for line in lines]
-        return {'log': str(path), 'lines': lines}
+        return read_diagnostic_log(p.get('lines', 50))
 
 
 # Keep the public snapshot method callable internally without a parameter signature.

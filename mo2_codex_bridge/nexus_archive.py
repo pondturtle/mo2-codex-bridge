@@ -105,16 +105,17 @@ def _check_cancelled(cancelled):
         raise _VerificationCancelled
 
 
-def _read_handle(path):
+def _read_handle(path, *, share_write=False):
     if os.name != "nt":
         return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     import msvcrt
 
     kernel = _windows_files()
-    # Existing file, no reparse traversal on the leaf, and compatible with
-    # readers only. Reject an open writer rather than hashing live bytes.
+    # Open an existing file without traversing reparse points on the leaf.
+    # Archive verification refuses writers. Log tails explicitly allow appends.
     name = "\\\\?\\" + str(path)
-    handle = kernel.CreateFileW(name, 0x80000000, 1, None, 3, 0x00200000, None)
+    sharing = 1 | (2 if share_write else 0)
+    handle = kernel.CreateFileW(name, 0x80000000, sharing, None, 3, 0x00200000, None)
     if handle in (None, ctypes.c_void_p(-1).value):
         raise ctypes.WinError(ctypes.get_last_error())
     try:

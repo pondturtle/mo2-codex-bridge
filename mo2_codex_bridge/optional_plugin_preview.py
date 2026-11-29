@@ -2,7 +2,9 @@
 from pathlib import Path
 
 from .common import safe_name
-from .profile_usage import MAX_DEPENDENTS, MAX_PLUGINS, _bounded, _plain_name
+from .profile_usage import (
+    MAX_DEPENDENTS, MAX_MODS, MAX_PLUGINS, _bounded, _lexical, _plain_name, _safe_stat,
+)
 
 _PLUGIN_SUFFIXES = {".esp", ".esm", ".esl"}
 _MAX_MASTERS = 512
@@ -20,9 +22,68 @@ def _names(values, limit, label):
     return names
 
 
-def _provider(organizer, plugins, name):
+def _same_path_identity(first, second, *, directory=False):
+    # Normalized spelling is not enough if a filesystem allows distinct
+    # case variants. Require aliases to refer to the same ordinary entry.
+    first_info = _safe_stat(first, directory=directory)
+    second_info = _safe_stat(second, directory=directory)
+    return (first_info.st_ino and (first_info.st_dev, first_info.st_ino)
+            == (second_info.st_dev, second_info.st_ino))
+
+
+def _provider_folder(organizer, winner):
+    # MO2's indexed origins name the game Data origin and Overwrite separately
+    # from the internal mod names used by ModList.getMod().
+    key = winner.casefold()
+    mod_list = organizer.modList()
+    names = _bounded(mod_list.allMods(), MAX_MODS, "MO2 mod inventory")
+    matches = [name for name in names if isinstance(name, str) and name.casefold() == key]
+    if key == "data":
+        if matches:
+            raise ValueError("A mod name collides with the game Data origin")
+        return Path(organizer.managedGame().dataDirectory().absolutePath())
+
+    if len(matches) != 1:
+        raise ValueError("The indexed provider does not identify one mod")
+    name = matches[0]
+    mod = mod_list.getMod(name)
+    if mod is None or mod.name() != name:
+        raise ValueError("The mod record does not identify the indexed provider")
+    folder = Path(mod.absolutePath())
+    if key == "overwrite" and mod.isOverwrite():
+        expected = Path(organizer.overwritePath())
+    elif key != "overwrite" and not any((mod.isOverwrite(), mod.isForeign(),
+                                        mod.isBackup(), mod.isSeparator())):
+        root = Path(organizer.modsPath())
+        if not root.is_absolute():
+            raise ValueError("The Mods folder is not absolute")
+        expected = root / name
+    else:
+        raise ValueError("The mod record is not a supported physical provider")
+
+    if not folder.is_absolute() or not expected.is_absolute() or _lexical(folder) != _lexical(expected):
+        raise ValueError("The provider folder does not match MO2's configured location")
+    if str(folder) != str(expected) and not _same_path_identity(folder, expected, directory=True):
+        raise ValueError("The provider folder alias cannot be verified")
+    return expected
+
+
+def _verify_provider_file(organizer, name, winner, resolved):
+    folder = _provider_folder(organizer, winner)
+    expected = folder / name
+    actual = Path(resolved)
+    if not folder.is_absolute() or _lexical(actual) != _lexical(expected):
+        raise ValueError("The resolved plugin path is outside the indexed provider folder")
+    if str(actual) == str(expected):
+        _safe_stat(expected)
+    elif not _same_path_identity(actual, expected):
+        raise ValueError("The plugin path alias cannot be verified")
+
+
+def _provider(organizer, plugins, name, *, verify_folder=False):
     facts = {"status": "unknown", "plugin_origin": None, "reported_winner": None,
              "resolved_path": None, "same_name_alternatives": None}
+    reason = "MO2 did not provide consistent current provider evidence"
     try:
         origin = plugins.origin(name)
         if _plain_name(origin):
@@ -40,9 +101,12 @@ def _provider(organizer, plugins, name):
             raise ValueError("The plugin list origin and indexed winner do not agree")
         if len({row.casefold() for row in origins}) != len(origins):
             raise ValueError("The indexed origin list is ambiguous")
+        if verify_folder:
+            reason = "MO2 could not verify the resolved plugin in the reported provider's folder"
+            _verify_provider_file(organizer, name, origins[0], resolved)
         facts.update(status="observed", same_name_alternatives=origins[1:])
     except Exception:
-        facts["reason"] = "MO2 did not provide consistent current provider evidence"
+        facts["reason"] = reason
     return facts
 
 
@@ -116,7 +180,7 @@ def preview_optional_plugin(ops, params):
         raise ValueError("Plugin is not present under that exact name in the current profile")
     states = _activation(plugins, ops.m.PluginState, names)
     dependencies = _dependency_evidence(plugins, name, names, states)
-    provider = _provider(organizer, plugins, name)
+    provider = _provider(organizer, plugins, name, verify_folder=True)
 
     game = organizer.managedGame()
     primary = _game_membership(game, "primaryPlugins", name)

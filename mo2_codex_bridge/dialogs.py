@@ -10,7 +10,8 @@ from .common import digest
 
 def installer_widget(owner):
     active = getattr(owner, 'active_job', None)
-    if not owner.busy or not active or active['action'] not in {'install_archive', 'update_archive'}:
+    if (not owner.busy or not getattr(owner, 'archive_native_active', False)
+            or not active or active['action'] not in {'install_archive', 'update_archive'}):
         return None
     dialog = QApplication.activeModalWidget()
     # A tool may not interact with unrelated MO2 settings, authentication or file pickers.

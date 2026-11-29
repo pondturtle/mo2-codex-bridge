@@ -1,17 +1,18 @@
 """Validated native mod operations with verified saved state and recovery evidence."""
+from contextlib import nullcontext
 import hashlib
 import json
 import os
 import shutil
 from pathlib import Path
 
+from .archive_worker import archive_identity, archive_path, validate_archive, verify_archive_identity
 from .common import contained_path, digest, safe_name, write_json
 from .mod_persistence import ModListPersistence
 from .persistence import PluginPersistence
 from .order_recovery import recovery_context, validate_plugin_state
 from .prospective_plugins import read_headers, plan_activation, verify_activation, provider_identity, comparison_mods, native_relationship_order
 
-_ARCHIVES = {'.zip', '.7z', '.rar', '.omod', '.fomod'}
 _GENERIC = {'expected_profile', 'expected_revision'}
 
 
@@ -115,31 +116,27 @@ def _hash_file(path):
     return value.hexdigest()
 
 
-def validate_archive(value):
-    if not isinstance(value, str) or not value or '\x00' in value:
-        raise ValueError('Specify an absolute local mod archive path')
-    path = Path(value)
-    if not path.is_absolute():
-        raise ValueError('Specify an absolute local mod archive path')
-    path = path.resolve()
-    if not path.is_file() or path.suffix.casefold() not in _ARCHIVES:
-        raise ValueError('Specify an existing local mod archive')
-    return path
+def _archive_hash(ops, path):
+    verifier = getattr(ops, 'archive_verifier', None)
+    return archive_identity(path) if verifier is None else verifier.hash(path)
 
 
-def _archive_identity(path):
-    before = path.stat()
-    value = {'path':str(path), 'bytes':before.st_size, 'mtime_ns':before.st_mtime_ns,
-             'sha256':_hash_file(path)}
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise ValueError('Archive changed during preflight')
-    return value
+def _same_archive(ops, path, expected):
+    if _archive_hash(ops, path) != expected:
+        raise ValueError('Archive changed since preflight; inspect before retrying')
 
 
-def _same_archive(path, expected):
-    if _archive_identity(path) != expected:
-        raise ValueError('Archive changed since preflight; installed outcome needs inspection')
+def _archive_policy(ops):
+    check = getattr(ops, 'archive_before_native', None)
+    if check is not None:
+        check()
+
+
+def _approved_archive_state(change, params):
+    if any(key in params and params[key] != change.before[field]
+           for key, field in (('expected_profile', 'profile'), ('expected_revision', 'revision'))):
+        raise ValueError('Profile or state changed; read snapshot again before installing an archive')
+    _archive_policy(change.ops)
 
 
 def _install_plan(ops, params):
@@ -147,8 +144,8 @@ def _install_plan(ops, params):
     _boolean(params, 'active')
     name = _new_name(ops, params['name'])
     priority = _priority(ops, params['priority'], creating=True) if 'priority' in params else None
-    archive = validate_archive(params['archive'])
-    return {'name':name, 'archive':archive, 'archive_identity':_archive_identity(archive),
+    archive = archive_path(params['archive'])
+    return {'name':name, 'archive':archive, 'archive_identity':_archive_hash(ops, archive),
             'active':params.get('active'), 'priority':priority}
 
 
@@ -296,13 +293,20 @@ def _install(change, plan):
     saved = ModListPersistence(ops.o, ops.wait_until)
     PluginPersistence(ops.o, ops.m, ops.wait_until)
     change.guard(unchanged=True)
-    _same_archive(plan['archive'], plan['archive_identity'])
+    _archive_policy(ops)
+    archive, proof = plan['archive'], plan['archive_identity']
+    _same_archive(ops, archive, proof)
+    change.guard(unchanged=True)
     _new_name(ops, plan['name'])
     write_json(change.backup / 'archive-install-plan.json', {
-        **{key:value for key,value in plan.items() if key!='archive'}, 'archive':str(plan['archive'])})
+        **{key:value for key,value in plan.items() if key!='archive'}, 'archive':str(archive)})
     change.guard(unchanged=True)
-    change.step('native-install', mutating=True)
-    created = ops.o.installMod(str(plan['archive']), plan['name'])
+    installer = getattr(ops, 'archive_installer', nullcontext)
+    with installer():
+        _archive_policy(ops)
+        verify_archive_identity(archive, proof)
+        change.step('native-install', mutating=True)
+        created = ops.o.installMod(str(archive), plan['name'])
     if created is None:
         current = change.guard()
         if current['revision'] != change.before['revision']:
@@ -322,7 +326,13 @@ def _install(change, plan):
     if _mod_snapshot(current,installed_name)['active']:
         raise RuntimeError('Native installer unexpectedly enabled the new mod before activation preflight')
     _unchanged_plugins(change,current)
-    _same_archive(plan['archive'],plan['archive_identity'])
+    _archive_policy(ops)
+    change.step('verify-installed-archive')
+    _same_archive(ops, archive, proof)
+    if change.guard()['revision'] != current['revision']:
+        raise RuntimeError('MO2 state changed during archive verification; inspect installed outcome')
+    _archive_policy(ops)
+    verify_archive_identity(archive, proof)
     activation = None
     if plan['active'] is True:
         headers = read_headers(ops,installed_name)
@@ -368,11 +378,13 @@ def _install(change, plan):
 
 def install_archive(ops, params, backup):
     with _Change(ops, backup, 'install_archive') as change:
+        _approved_archive_state(change, params)
         return _install(change, _install_plan(ops, params))
 
 
 def update_archive(ops,params,backup):
     with _Change(ops,backup,'update_archive') as change:
+        _approved_archive_state(change, params)
         _fields(params,{'mod','archive','name','activate_update','priority'})
         _boolean(params,'activate_update')
         old = ops.mod(params['mod'],writable=True)
@@ -381,11 +393,11 @@ def update_archive(ops,params,backup):
         activate = params.get('activate_update',False)
         if activate and 'priority' in params:
             raise ValueError('An activated update retains the previous mod priority; omit priority')
+        old_name=old.name()
+        old_record=_mod_snapshot(change.before,old_name)
         options = {key:params[key] for key in ('archive','name','priority') if key in params}
         options['active']=False
         plan = _install_plan(ops,options)
-        old_name=old.name()
-        old_record=_mod_snapshot(change.before,old_name)
         result=_install(change,plan)
         if not result['installed']:
             return result

@@ -1,8 +1,16 @@
 # MO2 Codex Bridge
 
-A local bridge for inspecting and managing Mod Organizer 2 through Codex. Version `0.2.0` supports MO2 2.5.2 on Windows. The bridge adds exact Nexus downloads, state-bound mod previews, and recovery records for approved changes.
+An independent fork of the local bridge for inspecting and managing Mod Organizer 2 through Codex. Version `0.2.0` supports MO2 2.5.2 on Windows.
 
 [Upstream project](https://github.com/shadowpendant69/mo2-codex-bridge) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+
+## What this fork adds
+
+- **Nexus downloads through MO2.** Find exact files, queue Premium downloads through MO2’s account, verify archive hashes, and track or retry a transfer after restart.
+- **Mod change previews.** Preview placement, renames, optional-plugin impact and staged replacements. Inspect cross-profile mod usage and MO2’s native backup inventory.
+- **Launch tracking fixes.** Fix several cases where writes stayed blocked after Skyrim or an MO2-launched tool exited. Keep the guard active for running tools and unresolved exits.
+- **Safer writes and recovery.** Recheck permissions, approved archive hashes and saved profile state. Link interrupted jobs to their backups and inspect staged ZIP updates before recovery.
+- **In-place upgrades.** Keep a permanent connector path for existing chats and verify rollback copies of both components.
 
 ## Install and upgrade
 

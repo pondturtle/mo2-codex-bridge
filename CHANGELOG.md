@@ -2,6 +2,24 @@
 
 Each entry compares a published version with the previous published version.
 
+## 0.2.0
+
+Changes since the published `0.1.3-local.9-candidate.10`.
+
+### Added
+
+- Inspect saved recovery checkpoints for staged direct-layout ZIP updates by the original job ID.
+- Accept an approved source SHA-256 for archive installs and updates, with verification before the native installer opens.
+
+### Fixed
+
+- Link interrupted write receipts to their recovery backups, preserve definite pre-send refusals, and distinguish full queues from jobs that may have started.
+- Recheck write permission before follow-up changes. Refuse routine writes when live and saved profile lists disagree, and verify saved activation and order afterward.
+- Check full-plugin limits, Windows master-name identity and the forced core-plugin prefix. Refuse generic plugin unhide in shared mod folders and require consistent evidence for provider forecasts.
+- Preserve write protection after an early SKSE finish callback. Verify late exits and related descendants, including direct tools, command wrappers and MO2’s internal helpers.
+- Report disabled-mod overlaps and skipped filesystem paths accurately, and accept valid long filenames in read-only scans and previews.
+- Keep completed Nexus results available for collection, refresh stale progress, share public catalog cooldowns and distinguish provisional IDs from tracked requests. Recheck exact archive and sidecar identities at final handoff.
+
 ## 0.1.3-local.9-candidate.10
 
 Changes since `0.1.3-local.9-candidate.8`.

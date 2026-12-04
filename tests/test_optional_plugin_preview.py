@@ -52,6 +52,7 @@ class OptionalPluginTests(unittest.TestCase):
         self.organizer.overwritePath.return_value = str(self.root / "overwrite")
         self.mod_list = self.organizer.modList.return_value
         self.mod_list.allMods.return_value = ["Main Mod", "Older Variant", "Overwrite"]
+        self.mod_list.state.return_value = 1
         self.mod = self.mod_list.getMod.return_value
         self.mod.name.return_value = "Main Mod"
         self.mod.absolutePath.return_value = str(self.root / "mods/Main Mod")
@@ -59,7 +60,8 @@ class OptionalPluginTests(unittest.TestCase):
             getattr(self.mod, flag).return_value = False
         self.organizer.resolvePath.return_value = str(self.put("mods/Main Mod"))
         self.organizer.getFileOrigins.return_value = ["Main Mod", "Older Variant"]
-        self.ops = Operations(self.organizer, SimpleNamespace(PluginState=PluginState),
+        self.ops = Operations(self.organizer, SimpleNamespace(PluginState=PluginState,
+                                                              ModState=SimpleNamespace(ACTIVE=1)),
                               self.data, Mock(side_effect=AssertionError("Read invoked a refresh")))
 
     def put(self, relative_folder):
@@ -116,6 +118,40 @@ class OptionalPluginTests(unittest.TestCase):
         self.assertEqual(self.preview()["deactivation"]["status"], "no_known_plugin_list_blocker")
         self.states[self.plugin] = PluginState.INACTIVE
         self.assertEqual(self.preview()["deactivation"]["status"], "already_inactive")
+
+    def test_existing_long_filename_is_accepted_by_exact_visible_spelling(self):
+        long_name = "long" * 38 + ".esp"
+        self.names = [long_name]
+        self.plugin = long_name
+        self.states[long_name] = PluginState.ACTIVE
+        self.masters[long_name] = []
+        self.organizer.resolvePath.return_value = str(self.put("mods/Main Mod"))
+        row = self.preview()
+        self.assertEqual(row["plugin"], long_name)
+        self.assertEqual(row["provider"]["status"], "observed")
+
+    def test_disabled_native_winner_is_not_verified_by_matching_disk_path(self):
+        self.mod_list.state.return_value = 2
+        row = self.preview()
+        self.assertTrue(row["active"])
+        self.assertEqual(row["provider"]["status"], "unknown")
+        self.assertEqual(row["provider"]["reported_winner"], "Main Mod")
+        self.assertIsNone(row["provider"]["same_name_alternatives"])
+        self.assertIn("active provider", row["provider"]["reason"])
+        self.mod_list.state.assert_called_once_with("Main Mod")
+
+    def test_unicode_expansion_does_not_supply_an_absent_required_master(self):
+        self.names.append("Strasse.esm")
+        self.states["Strasse.esm"] = PluginState.ACTIVE
+        self.masters["Strasse.esm"] = []
+        self.masters[self.plugin] = ["Stra\u00dfe.esm"]
+        self.assertEqual(self.preview()["masters"],
+                         [{"name": "Stra\u00dfe.esm", "state": "absent"}])
+        self.names.append("Stra\u00dfe.ESM")
+        self.states["Stra\u00dfe.ESM"] = PluginState.INACTIVE
+        self.masters["Stra\u00dfe.ESM"] = []
+        self.assertEqual(self.preview()["masters"],
+                         [{"name": "Stra\u00dfe.esm", "state": "inactive"}])
 
     def test_unknown_active_dependent_prevents_clear_assessment(self):
         self.states[self.live_child] = PluginState.MISSING
@@ -223,7 +259,8 @@ class OptionalPluginTests(unittest.TestCase):
         self.organizer.getFileOrigins.assert_not_called()
 
     def test_invalid_hidden_unknown_or_wrong_case_target_refused(self):
-        for name in ("../Extra.esp", "Extra.esp.mohidden", "extra.esp", "Absent.esp", "CON.esp", None):
+        for name in ("../Extra.esp", "Extra.esp.mohidden", "extra.esp", "Absent.esp", "CON.esp",
+                     "LPT\u00b2.esp", "x" * 252 + ".esp", "\U0001f600" * 126 + ".esm", None):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 self.ops.dispatch("preview_optional_plugin", {"plugin": name})
         self.organizer.resolvePath.assert_not_called()

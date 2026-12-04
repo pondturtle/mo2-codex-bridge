@@ -1,13 +1,15 @@
 """Verify an MO2 2.5.2 Nexus download without installing or modifying it."""
-import ctypes
 from contextlib import contextmanager
-from ctypes import wintypes
-from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
 import re
 import stat
+import unicodedata
+
+from .nexus_file_identity import (
+    file_handle_signature, open_windows_file, path_change_signature, windows_files as _windows_files,
+)
 
 
 _ARCHIVE_EXTENSIONS = {".zip", ".7z", ".rar", ".omod", ".fomod"}
@@ -18,6 +20,7 @@ _MAX_META_BYTES = 1024 * 1024
 _MAX_SCAN_META_BYTES = 64 * 1024 * 1024
 _MAX_ARCHIVE_BYTES = 128 * 1024 ** 3
 _ARCHIVE_CHUNK = 1024 * 1024
+_MAX_BLOCKERS = 8
 _REPARSE_POINT = 0x400
 _FIELDS = {"gamename", "modid", "fileid", "repository", "paused", "removed"}
 _WINDOWS_DEVICE = re.compile(r"(?i)^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])$")
@@ -67,37 +70,23 @@ def _fingerprint(info):
     return signature if os.name == "nt" else (*signature, info.st_ctime_ns)
 
 
-@lru_cache(maxsize=1)
-def _windows_files():
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
-    kernel.GetDriveTypeW.restype = wintypes.UINT
-    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                                   wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    kernel.CreateFileW.restype = wintypes.HANDLE
-    kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int,
-                                                    wintypes.LPVOID, wintypes.DWORD]
-    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
-    kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
-                                                 wintypes.DWORD, wintypes.DWORD]
-    kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-    return kernel
-
-
-class _FileAttributeTag(ctypes.Structure):
-    _fields_ = [("attributes", wintypes.DWORD), ("reparse_tag", wintypes.DWORD)]
-
-
-class _FileBasicInfo(ctypes.Structure):
-    _fields_ = [("creation", ctypes.c_int64), ("access", ctypes.c_int64),
-                ("write", ctypes.c_int64), ("change", ctypes.c_int64),
-                ("attributes", wintypes.DWORD)]
-
-
 class _VerificationCancelled(RuntimeError):
     pass
+
+
+class NexusArchiveBlocker(ValueError):
+    """An exact absence check stopped on identifiable local entries."""
+
+    def __init__(self, message, entries):
+        super().__init__(message)
+        self.blockers_truncated = len(entries) > _MAX_BLOCKERS
+        self.blockers = []
+        for name, reason in entries[:_MAX_BLOCKERS]:
+            if _plain_filename(name) and not any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+                                                 for char in name):
+                self.blockers.append({"name": name, "reason": reason})
+            else:
+                self.blockers.append({"reason": "unsafe_filename"})
 
 
 def _check_cancelled(cancelled):
@@ -108,32 +97,8 @@ def _check_cancelled(cancelled):
 def _read_handle(path, *, share_write=False):
     if os.name != "nt":
         return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    import msvcrt
-
-    kernel = _windows_files()
-    # Open an existing file without traversing reparse points on the leaf.
     # Archive verification refuses writers. Log tails explicitly allow appends.
-    name = "\\\\?\\" + str(path)
-    sharing = 1 | (2 if share_write else 0)
-    handle = kernel.CreateFileW(name, 0x80000000, sharing, None, 3, 0x00200000, None)
-    if handle in (None, ctypes.c_void_p(-1).value):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        tag = _FileAttributeTag()
-        if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if tag.attributes & _REPARSE_POINT:
-            raise ValueError("A reparse point cannot be verified as an archive")
-        final = ctypes.create_unicode_buffer(32768)
-        length = kernel.GetFinalPathNameByHandleW(handle, final, len(final), 0)
-        if not 0 < length < len(final) or _lexical(final.value) != _lexical(name):
-            raise ValueError("The download handle did not resolve to its expected local path")
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-    except BaseException:
-        kernel.CloseHandle(handle)
-        raise
-    return fd
-
+    return open_windows_file(path, access=0x80000000, sharing=1 | (2 if share_write else 0))
 
 @contextmanager
 def _stable_read(path, limit):
@@ -157,20 +122,7 @@ def _stable_read(path, limit):
 
 
 def _handle_signature(stream):
-    fd = stream.fileno()
-    signature = _fingerprint(os.fstat(fd))
-    if os.name == "nt":
-        import msvcrt
-
-        info = _FileBasicInfo()
-        if not _windows_files().GetFileInformationByHandleEx(
-                msvcrt.get_osfhandle(fd), 0, ctypes.byref(info), ctypes.sizeof(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if not info.change:
-            raise ValueError("The download file does not expose a stable change timestamp")
-        signature = (*signature, info.change)
-    return [str(value) for value in signature]
-
+    return file_handle_signature(stream.fileno())
 
 def _directory_signature(root, identity):
     if _root(root)[1] != identity:
@@ -181,18 +133,27 @@ def _directory_signature(root, identity):
     return [*identity, str(info.st_mtime_ns), str(info.st_ctime_ns)]
 
 
+def _metadata_bytes(stream, size, budget):
+    if budget[0] < size:
+        raise RuntimeError("Download metadata scan exceeds its read budget")
+    raw = stream.read(size + 1)
+    budget[0] -= len(raw)
+    if len(raw) != size:
+        raise ValueError("Download metadata changed while being read")
+    return raw
+
+
+def _metadata_proof(stream, raw):
+    # A same-size in-place rewrite can retain both Windows timestamps.
+    return {"file": _handle_signature(stream), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def _read_meta(path, budget, proof=None):
     with _stable_read(path, _MAX_META_BYTES) as (stream, size):
-        if budget[0] < size:
-            raise RuntimeError("Download metadata scan exceeds its read budget")
-        raw = stream.read(size + 1)
-        budget[0] -= len(raw)
-        if len(raw) != size:
-            raise ValueError("Download metadata changed while being read")
-        if proof is not None:
-            signature = _handle_signature(stream)
+        raw = _metadata_bytes(stream, size, budget)
+        evidence = _metadata_proof(stream, raw) if proof is not None else None
     if proof is not None:
-        proof[path.name.casefold()] = signature
+        proof[path.name.casefold()] = evidence
     return _metadata(raw)
 
 
@@ -293,6 +254,10 @@ def _sidecar_key(name):
     return name if name.endswith(_META) else name + _META
 
 
+def _sidecar_blockers(files, keys, reason):
+    return [(files.get(key.removesuffix(_META), files.get(key, key)), reason) for key in sorted(keys)]
+
+
 def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None,
           expected_only=False, proof=None):
     files = _download_files(path, cancelled)
@@ -307,6 +272,7 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None,
             if relevant or (not expected_only and alias not in previous_names):
                 required.add(_sidecar_key(name))
     unclassified = required.copy()
+    unreadable = set()
     budget = [_MAX_SCAN_META_BYTES]
     for name_key, name in files.items():
         _check_cancelled(cancelled)
@@ -326,7 +292,7 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None,
                 unclassified.discard(name_key)
         except (OSError, ValueError):
             if name_key in required:
-                raise ValueError("Relevant MO2 download metadata could not be identified safely") from None
+                unreadable.add(name_key)
             continue
         if not _matches(values, selector):
             continue
@@ -337,27 +303,33 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None,
             # MO2 can leave the old .unfinished.meta after renaming its
             # payload. A finished sidecar plus no unfinished payload wins.
             rows[archive_key] = (files.get(archive_key, name[:-len(_META)]), ready)
+    if unreadable:
+        raise NexusArchiveBlocker("Relevant MO2 download metadata could not be identified safely",
+                                  _sidecar_blockers(files, unreadable, "unverified_metadata")
+                                  + _sidecar_blockers(files, unclassified - unreadable, "missing_metadata"))
     if unclassified:
-        raise ValueError("A newer or expected download has no readable identifying metadata")
+        raise NexusArchiveBlocker("A newer or expected download has no readable identifying metadata",
+                                  _sidecar_blockers(files, unclassified, "missing_metadata"))
     return files, rows
 
 
 def _metadata_matches(root, files, proof, *, cancelled=None):
-    """Check the identity and change stamp of every sidecar without reading its bytes."""
+    """Check bounded sidecar bytes without reparsing metadata or opening payloads."""
     sidecars = {key for key in files if key.endswith(_META)}
     if sidecars != set(proof):
         return False
-    for key in sidecars:
+    budget = [_MAX_SCAN_META_BYTES]
+    for key in sorted(sidecars):
         _check_cancelled(cancelled)
-        signature = None
+        actual = None
         name = files[key]
         if _plain_filename(name):
             try:
-                with _stable_read(root / name, _MAX_META_BYTES) as (stream, _):
-                    signature = _handle_signature(stream)
+                with _stable_read(root / name, _MAX_META_BYTES) as (stream, size):
+                    actual = _metadata_proof(stream, _metadata_bytes(stream, size, budget))
             except (OSError, ValueError):
-                signature = None
-        if signature != proof[key]:
+                actual = None
+        if actual != proof[key]:
             return False
     return True
 
@@ -368,6 +340,10 @@ def capture_archive_baseline(downloads_root, target=None):
     files, rows = _scan(root, _selector(target) if target is not None else None)
     if _root(root)[1] != identity:
         raise ValueError("The MO2 download directory changed during baseline capture")
+    return _baseline(root, identity, files, rows)
+
+
+def _baseline(root, identity, files, rows):
     # An existing archive or either sidecar reserves the base name. Neither
     # adding an exact metadata file to an old archive nor finishing a
     # pre-request partial should make it a new, attributable result.
@@ -392,14 +368,111 @@ def _matching_root(downloads_root, baseline):
     return root, identity
 
 
-def capture_retry_baseline(downloads_root, target, previous_baseline, *, expected_name=None):
+def _classification_proof(files, sidecars, directory):
+    return {"directory": directory, "files": files, "sidecars": sidecars}
+
+
+def _excluded_sidecar(path):
+    info = path.lstat()
+    if (_linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not 0 < info.st_size <= _MAX_META_BYTES):
+        return (*_fingerprint(info), info.st_mode, getattr(info, "st_file_attributes", 0))
+    return None
+
+
+def _finish_inventory_check(root, identity, directory, files, *, cancelled=None, handoff=None,
+                            sidecars=None, archive=None, partial=None):
+    _check_cancelled(cancelled)
+    if _directory_signature(root, identity) != directory or _download_files(root, cancelled) != files:
+        return False
+    if handoff is not None:
+        signatures, excluded = {}, {}
+        for key, proof in sidecars.items():
+            name = files[key]
+            # A name the parser always excludes cannot become a candidate
+            # without changing the inventory. An ordinary unreadable file
+            # can only be excluded when its file attributes prove why.
+            if not _plain_filename(name):
+                continue
+            if proof is None:
+                stamp = _excluded_sidecar(root / name)
+                if stamp is None:
+                    return False
+                excluded[name] = stamp
+            else:
+                signatures[name] = proof["file"]
+        if archive is not None:
+            name, signature = archive
+            signatures[name] = signature
+        handoff.update(directory=directory, files=files, signatures=signatures, excluded=excluded, partial=partial)
+    return True
+
+
+def _classification_matches(root, identity, proof, *, cancelled=None, handoff=None):
+    _check_cancelled(cancelled)
+    before = _directory_signature(root, identity)
+    files = _download_files(root, cancelled)
+    return (before == proof["directory"] and files == proof["files"]
+            and _metadata_matches(root, files, proof["sidecars"], cancelled=cancelled)
+            and _finish_inventory_check(root, identity, before, files, cancelled=cancelled,
+                                        handoff=handoff, sidecars=proof["sidecars"]))
+
+
+def current_nexus_start_root(downloads_root, baseline):
+    """Check the exact Downloads root without opening any archive or sidecar."""
+    try:
+        _matching_root(downloads_root, baseline)
+        return True
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def current_nexus_handoffs(witnesses):
+    # The target and predecessor normally use one Downloads directory.
+    # Sample shared files once in this synchronous handoff check.
+    sampled = {}
+    return all(current_nexus_handoff(*witness, sampled=sampled) for witness in witnesses)
+
+
+def current_nexus_handoff(downloads_root, baseline, handoff, *, sampled=None):
+    """Check the worker's file observations at handoff without reading contents."""
+    try:
+        root, identity = _matching_root(downloads_root, baseline)
+        directory = handoff["directory"]
+        if _directory_signature(root, identity) != directory:
+            return False
+        if sampled is None:
+            sampled = {}
+        for name, signature in handoff["signatures"].items():
+            path = root / name
+            if path not in sampled:
+                sampled[path] = path_change_signature(path, deny_writers=True)
+            if sampled[path] != signature:
+                return False
+        if any(_excluded_sidecar(root / name) != stamp for name, stamp in handoff["excluded"].items()):
+            return False
+        partial = handoff["partial"]
+        if partial is not None:
+            name, known_identity, minimum, limit = partial
+            info = _file_info(root / name)
+            if (info.st_dev, info.st_ino) != known_identity or not minimum <= info.st_size <= limit:
+                return False
+        return _finish_inventory_check(root, identity, directory, handoff["files"])
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def capture_retry_baseline(downloads_root, target, previous_baseline, *, expected_name=None, cancelled=None):
     """Exclude only an exact leftover temporary sidecar from a fresh attempt's baseline."""
+    _check_cancelled(cancelled)
     root, identity = _matching_root(downloads_root, previous_baseline)
     selector = _selector(target)
     previous_names = set(previous_baseline["names"])
     expected = _expected_archive_name(expected_name)
     before = _directory_signature(root, identity)
-    files, rows = _scan(root, selector, previous_names=previous_names, expected=expected)
+    sidecars = {}
+    files, rows = _scan(root, selector, previous_names=previous_names, expected=expected, proof=sidecars,
+                        cancelled=cancelled)
     names = {_download_name(name) for name in files}
     if len(rows) > 1:
         raise ValueError("Multiple downloads have the requested Nexus file identity")
@@ -414,23 +487,84 @@ def capture_retry_baseline(downloads_root, target, previous_baseline, *, expecte
                 or values.get("paused") not in ("true", "false")):
             raise ValueError("The leftover MO2 download metadata could not be confirmed")
         names.remove(key)
-    if any(_expected_alias(name, expected) for name in names):
-        raise ValueError("The expected Nexus filename is already present in MO2 Downloads")
-    if _directory_signature(root, identity) != before:
+    aliases = [(name, "expected_filename") for key, name in sorted(files.items())
+               if _download_name(key) in names and _expected_alias(_download_name(key), expected)]
+    if aliases:
+        raise NexusArchiveBlocker("The expected Nexus filename is already present in MO2 Downloads", aliases)
+    proof = _classification_proof(files, sidecars, before)
+    if not _classification_matches(root, identity, proof, cancelled=cancelled):
         raise ValueError("The download directory changed during retry verification")
+    proof.update(selector=[sorted(selector[0]), *selector[1:]], expected=expected,
+                 previous_names=sorted(previous_names))
     return {"root": str(root), "root_identity": identity, "names": sorted(names), "existing": [],
-            "_directory_proof": before}
+            "_directory_proof": before, "_classification_proof": proof}
 
 
-def capture_nexus_submission(downloads_root, target, baseline, *, expected_name=None):
+def revalidate_retry_baseline(downloads_root, target, previous_baseline, absence, *, expected_name=None,
+                              cancelled=None, handoff=None):
+    """Check that a worker's canceled-transfer absence evidence still holds."""
+    try:
+        if handoff is not None:
+            handoff.clear()
+        root, identity = _matching_root(downloads_root, previous_baseline)
+        selector = _selector(target)
+        proof = absence["_classification_proof"]
+        return (absence["root_identity"] == identity and _lexical(absence["root"]) == _lexical(root)
+                and proof["selector"] == [sorted(selector[0]), *selector[1:]]
+                and proof["previous_names"] == sorted(set(previous_baseline["names"]))
+                and proof["expected"] == _expected_archive_name(expected_name)
+                and _classification_matches(root, identity, proof, cancelled=cancelled, handoff=handoff))
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def inspect_nexus_submission(downloads_root, target, *, expected_name=None, cancelled=None):
+    """Collect a baseline and private evidence in one worker scan."""
+    _check_cancelled(cancelled)
+    root, identity = _root(downloads_root)
+    selector = _selector(target)
+    expected = _expected_archive_name(expected_name)
+    before = _directory_signature(root, identity)
+    sidecars = {}
+    files, rows = _scan(root, selector, cancelled=cancelled, proof=sidecars)
+    if _directory_signature(root, identity) != before:
+        raise ValueError("The download directory changed during preflight")
+    baseline = _baseline(root, identity, files, rows)
+    proof = _classification_proof(files, sidecars, before)
+    proof.update(selector=selector, expected=expected, root_identity=identity,
+                 existing=baseline["existing"])
+    return baseline, proof
+
+
+def revalidate_nexus_start_baseline(downloads_root, target, baseline, evidence, *, expected_name=None,
+                                    cancelled=None, handoff=None):
+    """Confirm both existing-file and absence handoff paths without reparsing sidecars."""
+    try:
+        if handoff is not None:
+            handoff.clear()
+        if evidence["existing"] != baseline["existing"]:
+            return False
+        if not evidence["existing"]:
+            return revalidate_nexus_submission(downloads_root, target, baseline, expected_name=expected_name,
+                                               evidence=evidence, cancelled=cancelled, handoff=handoff)
+        root, identity = _matching_root(downloads_root, baseline)
+        return (evidence["selector"] == _selector(target) and evidence["root_identity"] == identity
+                and evidence["expected"] == _expected_archive_name(expected_name)
+                and _classification_matches(root, identity, evidence, cancelled=cancelled, handoff=handoff))
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def capture_nexus_submission(downloads_root, target, baseline, *, expected_name=None, cancelled=None):
     """Capture the absence of an exact download before an initial native request."""
     try:
+        _check_cancelled(cancelled)
         root, identity = _matching_root(downloads_root, baseline)
         selector = _selector(target)
         expected = _expected_archive_name(expected_name)
         before = _directory_signature(root, identity)
         proof = {}
-        files, rows = _scan(root, selector, proof=proof)
+        files, rows = _scan(root, selector, proof=proof, cancelled=cancelled)
         if (rows or any(_expected_alias(_download_name(name), expected) for name in files)
                 or _directory_signature(root, identity) != before):
             return None
@@ -439,23 +573,29 @@ def capture_nexus_submission(downloads_root, target, baseline, *, expected_name=
         return None
 
 
-def revalidate_nexus_submission(downloads_root, target, baseline, *, expected_name=None, evidence=None):
+def revalidate_nexus_submission(downloads_root, target, baseline, *, expected_name=None, evidence=None,
+                                cancelled=None, handoff=None):
     """Verify a preflight absence proof again before handing off to MO2."""
+    if handoff is not None:
+        handoff.clear()
     if evidence is None:
-        evidence = capture_nexus_submission(downloads_root, target, baseline, expected_name=expected_name)
+        evidence = capture_nexus_submission(downloads_root, target, baseline, expected_name=expected_name,
+                                            cancelled=cancelled)
         if evidence is None:
             return False
     try:
         root, identity = _matching_root(downloads_root, baseline)
         expected = _expected_archive_name(expected_name)
+        _check_cancelled(cancelled)
         if (evidence["selector"] != _selector(target) or evidence["expected"] != expected
                 or evidence["root_identity"] != identity):
             return False
         before = _directory_signature(root, identity)
-        files = _download_files(root)
+        files = _download_files(root, cancelled)
         return (not any(_expected_alias(_download_name(name), expected) for name in files)
-                and _metadata_matches(root, files, evidence["sidecars"])
-                and _directory_signature(root, identity) == before)
+                and _metadata_matches(root, files, evidence["sidecars"], cancelled=cancelled)
+                and _finish_inventory_check(root, identity, before, files, cancelled=cancelled,
+                                            handoff=handoff, sidecars=evidence["sidecars"]))
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -519,7 +659,7 @@ def capture_nexus_transfer_start(downloads_root, target, baseline, *, expected_n
               or first.st_size > last.st_size or not _transfer_size(last.st_size, target, False)):
             return None
         _check_cancelled(cancelled)
-        if _directory_signature(root, identity) != before:
+        if not _finish_inventory_check(root, identity, before, files, cancelled=cancelled):
             return None
         return {"archive_key": key, "ready": ready, "payload": _fingerprint(last), "sidecars": proof}
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
@@ -531,14 +671,18 @@ def observe_nexus_transfer_start(downloads_root, target, baseline, *, expected_n
                                         cancelled=cancelled) is not None
 
 
-def revalidate_nexus_transfer_start(downloads_root, target, baseline, evidence, *, expected_name=None):
+def revalidate_nexus_transfer_start(downloads_root, target, baseline, evidence, *, expected_name=None,
+                                    cancelled=None, handoff=None):
     """Recheck the predecessor's live MO2 state without rehashing or reading payload bytes."""
     try:
+        if handoff is not None:
+            handoff.clear()
+        _check_cancelled(cancelled)
         root, identity = _matching_root(downloads_root, baseline)
         selector = _selector(target)
         expected = _expected_archive_name(expected_name)
         before = _directory_signature(root, identity)
-        files = _download_files(root)
+        files = _download_files(root, cancelled)
         key, ready = evidence["archive_key"], evidence["ready"]
         sidecars = evidence["sidecars"]
         if (key in baseline["names"]
@@ -546,7 +690,7 @@ def revalidate_nexus_transfer_start(downloads_root, target, baseline, evidence, 
                        not sidecars.get(_sidecar_key(name)) for name in files)):
             return False
         payload, meta = _transfer_paths(root, files, key, ready)
-        if not _metadata_matches(root, files, sidecars):
+        if not _metadata_matches(root, files, sidecars, cancelled=cancelled):
             return False
         proof = {}
         values = _read_meta(meta, [_MAX_META_BYTES], proof)
@@ -559,7 +703,22 @@ def revalidate_nexus_transfer_start(downloads_root, target, baseline, evidence, 
         stable = (_fingerprint(info) == previous_payload if ready else
                   (info.st_dev, info.st_ino) == previous_payload[:2] and
                   info.st_size >= previous_payload[2])
-        return stable and _transfer_size(info.st_size, target, ready) and _directory_signature(root, identity) == before
+        if not stable or not _transfer_size(info.st_size, target, ready):
+            return False
+        final_archive = partial = None
+        if handoff is not None:
+            if ready:
+                signature = path_change_signature(payload)
+                if tuple(signature[:5]) != tuple(map(str, _fingerprint(info)[:5])):
+                    return False
+                final_archive = (payload.name, signature)
+            else:
+                # MO2 may keep writing this exact partial while other files
+                # are being checked. Permit growth within the known bound.
+                partial = (payload.name, (info.st_dev, info.st_ino), info.st_size,
+                           target.get("size_bytes") or _MAX_ARCHIVE_BYTES)
+        return _finish_inventory_check(root, identity, before, files, cancelled=cancelled,
+                                       handoff=handoff, sidecars=sidecars, archive=final_archive, partial=partial)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -582,12 +741,30 @@ def inspect_existing_nexus_archive(downloads_root, target, *, cancelled=None):
         baseline = {"root": str(root), "root_identity": identity, "names": []}
         result = _inspect_archive(root, target, baseline, cancelled)
         if result["status"] == "waiting":
-            result = _result("not_found", "No local archive with matching readable MO2 Nexus metadata was found.")
+            result.update(_result("not_found", "No local archive with matching readable MO2 Nexus metadata was found."))
+            result["_classification_proof"]["status"] = "not_found"
         return baseline, result
     except _VerificationCancelled:
         return None, _result("cancelled", "Archive verification was interrupted while the bridge closed.")
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None, _result("unverified", "MO2's Downloads directory could not be checked safely.")
+
+
+def revalidate_existing_archive(downloads_root, target, baseline, evidence, *, cancelled=None, handoff=None):
+    """Recheck a read-only archive observation before delivering it."""
+    try:
+        if handoff is not None:
+            handoff.clear()
+        _check_cancelled(cancelled)
+        if evidence["status"] == "verified":
+            return revalidate_verified_archive(downloads_root, target, baseline, evidence,
+                                              cancelled=cancelled, handoff=handoff)
+        root, identity = _matching_root(downloads_root, baseline)
+        proof = evidence["_classification_proof"]
+        return (proof["status"] == evidence["status"] and proof["target"] == target
+                and _classification_matches(root, identity, proof, cancelled=cancelled, handoff=handoff))
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def _inspect_archive(downloads_root, target, baseline, cancelled):
@@ -595,20 +772,25 @@ def _inspect_archive(downloads_root, target, baseline, cancelled):
     selector = _selector(target)
     root, identity = _matching_root(downloads_root, baseline)
     before = _directory_signature(root, identity)
-    files, rows = _scan(root, selector, cancelled=cancelled)
+    sidecars = {}
+    files, rows = _scan(root, selector, cancelled=cancelled, proof=sidecars)
+    classification = _classification_proof(files, sidecars, before)
+
+    def classified(status, message):
+        return {**_result(status, message), "_directory_proof": before,
+                "_classification_proof": {**classification, "status": status, "target": dict(target)}}
+
     if not rows:
-        return {**_result("waiting", "No download with the requested Nexus file identity is visible yet."),
-                "_directory_proof": before}
+        return classified("waiting", "No download with the requested Nexus file identity is visible yet.")
     if len(rows) != 1:
-        return _result("ambiguous", "Multiple downloads have the requested Nexus file identity.")
+        return classified("ambiguous", "Multiple downloads have the requested Nexus file identity.")
     archive_key, (name, ready) = next(iter(rows.items()))
     if archive_key in baseline["names"]:
         return _result("preexisting", "This download name was already present before the request.")
     if not ready:
         if archive_key not in files and archive_key + _UNFINISHED not in files:
-            return {**_result("metadata_only", "MO2 has identifying metadata but no archive or partial file for this request."),
-                    "_directory_proof": before}
-        return _result("incomplete", "MO2 has no ready archive for this Nexus file yet.")
+            return classified("metadata_only", "MO2 has identifying metadata but no archive or partial file for this request.")
+        return classified("incomplete", "MO2 has no ready archive for this Nexus file yet.")
     if not _plain_filename(name):
         return _result("unverified", "The matching download has an unsafe filename.")
     path = root / name
@@ -643,11 +825,11 @@ def _inspect_archive(downloads_root, target, baseline, cancelled):
                 sidecars = {}
                 scanned, seen = _scan(root, selector, cancelled=cancelled, proof=sidecars)
                 if (hashed != size or seen != rows or not _metadata_matches(root, scanned, sidecars, cancelled=cancelled)
-                        or _directory_signature(root, identity) != mark):
+                        or not _finish_inventory_check(root, identity, mark, scanned, cancelled=cancelled)):
                     raise ValueError("Download evidence changed during archive verification")
                 proof = {
                     "directory": mark, "archive": _handle_signature(stream),
-                    "metadata": _handle_signature(meta_stream), "sidecars": sidecars,
+                    "metadata": _metadata_proof(meta_stream, raw), "sidecars": sidecars,
                 }
     except (OSError, ValueError):
         return _result("unverified", "The matching archive or metadata could not be read and verified safely.")
@@ -660,9 +842,12 @@ def _inspect_archive(downloads_root, target, baseline, cancelled):
     }
 
 
-def revalidate_verified_archive(downloads_root, target, baseline, evidence):
-    """Repin worker-verified evidence on MO2's GUI thread before publication."""
+def revalidate_verified_archive(downloads_root, target, baseline, evidence, *, cancelled=None, handoff=None):
+    """Repin worker-verified evidence before publication."""
     try:
+        if handoff is not None:
+            handoff.clear()
+        _check_cancelled(cancelled)
         selector = _selector(target)
         root, identity = _matching_root(downloads_root, baseline)
         candidate, proof = evidence["archive"], evidence["_proof"]
@@ -685,9 +870,10 @@ def revalidate_verified_archive(downloads_root, target, baseline, evidence):
                         or len(raw) != meta_size or not _matches(values, selector)
                         or values.get("paused") != "false" or values.get("removed") != "false"
                         or _handle_signature(stream) != proof["archive"]
-                        or _handle_signature(meta_stream) != proof["metadata"]):
+                        or _metadata_proof(meta_stream, raw) != proof["metadata"]):
                     return False
-                if not _metadata_matches(root, _download_files(root), proof["sidecars"]):
+                files = _download_files(root, cancelled)
+                if not _metadata_matches(root, files, proof["sidecars"], cancelled=cancelled):
                     return False
                 try:
                     path.with_name(name + _UNFINISHED).lstat()
@@ -695,6 +881,8 @@ def revalidate_verified_archive(downloads_root, target, baseline, evidence):
                     pass
                 else:
                     return False
-                return _directory_signature(root, identity) == proof["directory"]
-    except (KeyError, OSError, TypeError, ValueError):
+                return _finish_inventory_check(root, identity, proof["directory"], files,
+                                               cancelled=cancelled, handoff=handoff,
+                                               sidecars=proof["sidecars"], archive=(name, proof["archive"]))
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False

@@ -207,9 +207,13 @@ class DownloadsFixture(TestCase):
         self.make_download("Exact.7z")
         params = {"url": FILE_URL}
         self.bridge.clock = lambda: 1
-        self.assertEqual(self.bridge.find_archive(params)["status"], "checking_archive")
-        self.bridge.clock = lambda: 90
-        self.assertEqual(self.bridge.find_archive(params)["status"], "unverified")
+        pending = self.bridge.find_archive(params)
+        self.assertEqual(pending["status"], "checking_archive")
+        self.bridge.clock = lambda: 1 + pending["result_retention_seconds"]
+        expired = self.bridge.find_archive(params)
+        self.assertEqual((expired["status"], expired["reason"]), ("unverified", "result_expired"))
+        self.assertEqual(expired["next_read_only_check"], pending["next_read_only_check"])
+        self.assertNotIn("archive", expired)
         self.assertFalse(self.bridge.existing_checks)
 
     def test_find_bounded_pending_checks_use_one_job_per_exact_file(self):
@@ -286,13 +290,20 @@ class DownloadsFixture(TestCase):
         self.assertEqual(self.native.requests, self.native.queued)
 
     def test_same_file_is_reserved_once_across_competing_instances(self):
+        # MO2 creates the shared data directory before opening its bridge.
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.assertFalse(self.bridge.store.exists())
         handles = [self.open_bridge(native=FakeNative()) for _ in range(2)]
         both = Barrier(2)
+
+        def start_together(bridge):
+            # Both callers must reach the native claim boundary before either
+            # can publish a receipt or a pacing marker.
+            return bridge.start({"url": FILE_URL, "mode": "premium"},
+                                revalidate=lambda: None, before_claim=lambda: both.wait(5))
+
         with ThreadPoolExecutor(max_workers=2) as parallel:
-            rows = list(parallel.map(
-                lambda bridge: self.start(mode="premium", bridge=bridge, revalidate=lambda: both.wait(5)),
-                handles,
-            ))
+            rows = list(parallel.map(start_together, handles))
         self.assertEqual(rows[0]["download_id"], rows[1]["download_id"])
         self.assertEqual(sum(len(bridge.native.queued) for bridge in handles), 1)
 
@@ -355,8 +366,35 @@ class DownloadsFixture(TestCase):
         self.native.delayed.pop()()
         self.assertEqual(self.native.queued, [])
         result = self.start(mode="premium")
-        self.assertEqual(result["download_id"], first["download_id"])
+        self.assertNotIn("download_id", first)
+        self.assertFalse(first["new_download_submitted"])
+        self.assertEqual(result["download_id"], first["provisional_download_id"])
+        self.assertEqual(result["next_read_only_check"], {
+            "action": "nexus_download_status", "params": {"download_id": result["download_id"]},
+        })
         self.assertEqual(len(self.native.queued), 1)
+
+    def test_pending_public_catalog_suggests_mod_lookup_without_reserving(self):
+        catalog = Future()
+        with patch.object(self.bridge.executor, "submit", return_value=catalog) as submit:
+            pending = self.start(mode="premium")
+            self.assertEqual(pending["status"], "file_lookup_pending")
+            self.assertNotIn("download_id", pending)
+            self.assertFalse(pending["new_download_submitted"])
+            check = pending["next_read_only_check"]
+            self.assertEqual(check, {"action": "nexus_files", "params": {"url": MOD_URL + "?tab=files"}})
+            self.assertEqual(self.bridge.files(check["params"])["status"], "pending")
+            self.assertFalse(self.bridge.store.exists())
+            self.assertEqual(self.native.requests + self.native.queued, [])
+            catalog.set_result(CATALOG)
+            found = self.bridge.files(check["params"])
+            self.assertEqual(found["status"], "available")
+            self.assertEqual([row["file_id"] for row in found["files"]], [41, 42, 43])
+            submit.assert_called_once_with(self.bridge._fetch_catalog, "skyrimspecialedition", 91)
+
+        accepted = self.start(mode="premium")
+        self.assertEqual(accepted["download_id"], pending["provisional_download_id"])
+        self.assertEqual([row[2] for row in self.native.queued], [42])
 
     def test_existing_exact_transfer_is_reported_without_submission(self):
         self.make_download("some-existing.zip", incomplete=True)
@@ -474,6 +512,9 @@ class DownloadsFixture(TestCase):
         self.assertEqual(len(self.native.queued), 2)
         stale = self.bridge.status({"download_id": download_id})
         self.assertEqual((stale["status"], stale["next_download_id"]), ("superseded", child_id))
+        self.assertEqual(stale["next_read_only_check"], {
+            "action": "nexus_download_status", "params": {"download_id": child_id},
+        })
         self.make_download("fixture.zip")
         final = self.status(child_id, bridge=self.open_bridge())
         self.assertEqual(final["status"], "verified")
@@ -557,11 +598,20 @@ class DownloadsFixture(TestCase):
         download_id = original["download_id"]
         engines = [self.open_bridge(native=FakeNative()) for _ in range(2)]
         both = Barrier(2)
+
+        def retry_together(engine):
+            waiting = True
+
+            def revalidate():
+                nonlocal waiting
+                if waiting:
+                    waiting = False
+                    both.wait(5)
+
+            return self.retry(download_id, engine=engine, revalidate=revalidate)
+
         with ThreadPoolExecutor(max_workers=2) as task:
-            results = list(task.map(
-                lambda engine: self.retry(download_id, engine=engine, revalidate=lambda: both.wait(5)),
-                engines,
-            ))
+            results = list(task.map(retry_together, engines))
         self.assertEqual(results[0]["download_id"], results[1]["download_id"])
         self.assertEqual(sum(len(conn.native.queued) for conn in engines), 1)
 
@@ -821,14 +871,15 @@ class DownloadsFixture(TestCase):
 
     def test_newer_pacing_marker_is_preserved_when_readiness_check_finishes(self):
         newer_id = "c" * 64
-        revalidate = nexus_downloads.revalidate_nexus_submission
+        revalidate = nexus_downloads.revalidate_nexus_start_baseline
 
         def record_another_start(*args, **kwargs):
             ready = revalidate(*args, **kwargs)
-            self.bridge._pacing_path().write_text(json.dumps({"download_id": newer_id}), encoding="ascii")
+            if self.bridge.store.exists():
+                self.bridge._pacing_path().write_text(json.dumps({"download_id": newer_id}), encoding="ascii")
             return ready
 
-        with patch.object(nexus_downloads, "revalidate_nexus_submission", side_effect=record_another_start):
+        with patch.object(nexus_downloads, "revalidate_nexus_start_baseline", side_effect=record_another_start):
             result = self.start(mode="premium")
         self.assertEqual(result["status"], "submission_blocked")
         self.assertEqual(self.bridge._pacing_marker(), newer_id)
@@ -859,6 +910,56 @@ class DownloadsFixture(TestCase):
         self.now += 5
         self.assertEqual(self.retry(original, wait=False)["status"], "tracking_native_request")
         self.assertEqual(len(self.native.queued), 2)
+
+    def test_pending_retry_distinguishes_original_from_different_pacing_blocker(self):
+        original = self.start(mode="premium")["download_id"]
+        self.assertEqual(self.status(original)["status"], "no_archive")
+        self.now += 5
+        self.native.category = 3
+        newer_url = FILE_URL.replace("file_id=42", "file_id=43")
+        newer = self.start(mode="premium", url=newer_url)["download_id"]
+
+        self.native.category = 1
+        self.native.delayed = []
+        reopened = self.open_bridge()
+        pending = self.retry(original, engine=reopened, wait=False)
+        self.assertEqual(pending["status"], "file_lookup_pending")
+        self.assertEqual(pending["previous_download_id"], original)
+        self.assertNotIn("download_id", pending)
+        self.assertFalse(pending["new_download_submitted"])
+        provisional_id = pending["provisional_download_id"]
+        self.assertNotIn(provisional_id, (original, newer))
+        self.assertIsNone(reopened._read(provisional_id))
+        self.assertEqual(pending["next_read_only_check"], {
+            "action": "nexus_files", "params": {"url": FILE_URL, "file_id": 42},
+        })
+        self.assertEqual(len(self.native.delayed), 1)
+        self.native.delayed.pop()()
+        self.assertEqual(reopened.files(pending["next_read_only_check"]["params"])["status"], "available")
+
+        waiting = self.retry(original, engine=reopened, wait=False)
+        self.assertEqual(waiting["status"], "waiting_for_previous_download")
+        self.assertEqual(waiting["retry_of_download_id"], original)
+        self.assertEqual(waiting["previous_download_id"], newer)
+        self.assertEqual(waiting["provisional_download_id"], provisional_id)
+        self.assertFalse(waiting["new_download_submitted"])
+        self.assertEqual(waiting["next_read_only_check"], {
+            "action": "nexus_download_status", "params": {"download_id": newer},
+        })
+        self.assertIsNone(reopened._read(provisional_id))
+        self.assertEqual(self.status(newer, bridge=reopened)["status"], "no_archive")
+        paced = self.retry(original, engine=reopened, wait=False)
+        self.assertEqual((paced["status"], paced["retry_after_seconds"]), ("download_paced", 5))
+        self.assertEqual(paced["retry_of_download_id"], original)
+        self.assertEqual(paced["previous_download_id"], newer)
+
+        self.now += 5
+        accepted = self.retry(original, engine=reopened, wait=False)
+        self.assertEqual(accepted["status"], "tracking_native_request")
+        self.assertEqual(accepted["download_id"], provisional_id)
+        self.assertEqual(accepted["previous_download_id"], original)
+        self.assertEqual(self.retry(original, engine=reopened, wait=False)["download_id"], provisional_id)
+        self.assertEqual([row[2] for row in self.native.queued], [42, 43, 42])
 
     def test_verified_previous_archive_satisfies_pacing_after_restart(self):
         original = self.start(mode="premium")["download_id"]
@@ -982,6 +1083,97 @@ class DownloadsFixture(TestCase):
         self.assertEqual(self.status(original)["status"], "no_archive")
         self.assertEqual(self.start(mode="premium", url=url)["status"], "tracking_native_request")
         self.assertEqual([item[2] for item in self.native.queued], [42, 43])
+
+    def test_mcp_download_guidance_tracks_lookup_predecessor_and_new_file_separately(self):
+        ops = Operations(self.organizer, SimpleNamespace(ModState=ModState, PluginState=PluginState),
+                         self.data, lambda: None)
+        ops.nexus = self.bridge
+        client = SimpleNamespace(call=lambda action, params, timeout: ops.dispatch(action, params))
+
+        def invoke(tool, arguments):
+            result = mcp_dispatch({"method": "tools/call", "params": {
+                "name": tool, "arguments": arguments,
+            }}, client)
+            self.assertFalse(result["isError"], result)
+            return json.loads(result["content"][0]["text"])
+
+        def premium(url):
+            snapshot = ops.snapshot()
+            return invoke("mo2_change", {"action": "nexus_download", "params": {
+                "url": url, "mode": "premium", "expected_profile": snapshot["profile"],
+                "expected_revision": snapshot["revision"],
+            }})
+
+        previous = premium(FILE_URL)["download_id"]
+        self.native.category = 3
+        self.native.delayed = []
+        file_url = FILE_URL.replace("file_id=42", "file_id=43")
+        original_url = file_url + "&utm_source=fixture"
+        pending = premium(original_url)
+        self.assertEqual(pending["status"], "file_lookup_pending")
+        self.assertNotIn("download_id", pending)
+        self.assertFalse(pending["new_download_submitted"])
+        provisional_id = pending["provisional_download_id"]
+        self.assertNotEqual(provisional_id, previous)
+        self.assertIsNone(self.bridge._read(provisional_id))
+        check = pending["next_read_only_check"]
+        self.assertEqual(check, {"action": "nexus_files", "params": {"url": file_url, "file_id": 43}})
+        self.assertEqual(invoke("mo2_inspect", check)["status"], "pending")
+        self.assertEqual(len(self.native.delayed), 1)
+        self.native.delayed.pop()()
+        metadata = invoke("mo2_inspect", check)
+        self.assertEqual((metadata["status"], metadata["file_id"]), ("available", 43))
+        self.assertEqual([row[2] for row in self.native.queued], [42])
+
+        waiting = premium(original_url)
+        self.assertEqual(waiting["status"], "waiting_for_previous_download")
+        self.assertEqual(waiting["provisional_download_id"], provisional_id)
+        self.assertEqual(waiting["previous_download_id"], previous)
+        self.assertNotIn("download_id", waiting)
+        self.assertFalse(waiting["new_download_submitted"])
+        check = waiting["next_read_only_check"]
+        self.assertEqual(check, {"action": "nexus_download_status", "params": {"download_id": previous}})
+        self.assertEqual(invoke("mo2_inspect", check)["status"], "checking_archive")
+        absent = invoke("mo2_inspect", check)
+        self.assertEqual((absent["status"], absent["download_id"]), ("no_archive", previous))
+        self.assertTrue(absent["queue_idle"])
+        self.assertNotIn("archive", absent)
+        self.assertEqual(absent["next_read_only_check"], {"action": "snapshot", "params": {}})
+        self.assertEqual([row[2] for row in self.native.queued], [42])
+
+        paced = premium(original_url)
+        self.assertEqual((paced["status"], paced["retry_after_seconds"]), ("download_paced", 5))
+        self.assertEqual(paced["provisional_download_id"], provisional_id)
+        self.assertEqual(paced["previous_download_id"], previous)
+        self.assertFalse(paced["new_download_submitted"])
+        self.assertEqual(paced["next_read_only_check"], {"action": "snapshot", "params": {}})
+        self.now += 4.999
+        last_wait = premium(original_url)
+        self.assertEqual((last_wait["status"], last_wait["retry_after_seconds"]), ("download_paced", 1))
+        self.assertIsNone(self.bridge._read(provisional_id))
+        self.assertEqual([row[2] for row in self.native.queued], [42])
+
+        self.now = 105.0
+        accepted = premium(original_url)
+        self.assertEqual((accepted["status"], accepted["download_id"]),
+                         ("tracking_native_request", provisional_id))
+        self.assertNotIn("provisional_download_id", accepted)
+        self.assertEqual(premium(original_url)["download_id"], provisional_id)
+        self.assertEqual([row[2] for row in self.native.queued], [42, 43])
+        check = accepted["next_read_only_check"]
+        self.assertEqual(check, {"action": "nexus_download_status", "params": {"download_id": provisional_id}})
+
+        archive = self.make_download("intended.zip", file_id=43)
+        self.assertEqual(invoke("mo2_inspect", check)["status"], "checking_archive")
+        verified = invoke("mo2_inspect", check)
+        self.assertEqual((verified["status"], verified["download_id"], verified["file_id"]),
+                         ("verified", provisional_id, 43))
+        self.assertNotIn("next_read_only_check", verified)
+        self.assertEqual(verified["archive"]["path"], str(archive))
+        self.assertEqual(verified["archive"]["bytes"], 7)
+        self.assertEqual(verified["archive"]["sha256"], hashlib.sha256(b"archive").hexdigest())
+        self.assertEqual(len(list(self.bridge.store.glob("*.json"))), 2)
+        self.assertFalse((self.data / "backups").exists())
 
     def test_prior_partial_paused_after_first_proof_stops_second_start(self):
         original = self.start(mode="premium")["download_id"]

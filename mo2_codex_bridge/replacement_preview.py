@@ -3,10 +3,12 @@ import json
 from pathlib import Path
 
 from .mod_placement import checked_mod_folder, ordered_mods
-from .optional_plugin_preview import _provider
+from .plugin_identity import plugin_filename_key
 from .planned_profile_state import check_saved_plugins, expected_modlist, modlist_rows, read_profile_files
-from .profile_usage import MAX_MODS, MAX_PLUGINS, _lexical, _plain_name
-from .prospective_plugins import comparison_mods, facts, plan_activation, read_headers
+from .profile_usage import MAX_MODS, MAX_PLUGINS, _plain_name
+from .prospective_plugins import (
+    activation_provider_keys, activation_providers, comparison_mods, facts, plan_activation, read_headers,
+)
 
 _MAX_AFFECTED = 256
 _MAX_REPORT_BYTES = 512 * 1024
@@ -59,31 +61,25 @@ def preview_mod_replacement(ops, params):
     check_saved_plugins(ops.o, saved, before["plugins"])
     snapshot = {**before, "mods": mods}
     headers = _read_evidence(ops, replacement)
-    original = {row["name"].casefold(): row for row in before["plugins"]}
+    original = {plugin_filename_key(row["name"]): row for row in before["plugins"]}
     old_key = previous.casefold()
     current_facts = {key: facts(row, mods, ops.o.resolvePath) for key, row in original.items()}
     if any(row["origin"] == replacement.casefold() for row in current_facts.values()):
         raise ValueError("MO2 reports a disabled replacement as a current plugin provider")
     old_plugins = {key for key, row in current_facts.items() if row["origin"] == old_key}
-    affected = sorted(set(headers) | old_plugins)
+    provider_keys = activation_provider_keys(ops, mods, original, current_facts, headers, previous)
+    affected = sorted(set(headers) | set(provider_keys))
     if len(affected) > _MAX_AFFECTED:
         raise ValueError("The number of affected plugins exceeds the preview limit")
 
     priority = [row["name"] for row in native_mods if row["name"] != replacement].index(previous)
     plans = {}
     blockers = []
-    plugin_list = ops.o.pluginList()
-    providers = {key: _provider(ops.o, plugin_list, original[key]["name"])
-                 for key in affected if key in original}
+    providers = activation_providers(ops, original, current_facts, mods, provider_keys)
     for key, provider in providers.items():
-        path = current_facts[key]["origin_path"]
-        if current_facts[key]["origin"] == "overwrite":
-            path = ops.o.overwritePath()
-        name = original[key]["name"]
-        if (provider["status"] != "observed"
-                or (path is not None and _lexical(provider["resolved_path"]) != _lexical(Path(path) / name))):
-            blockers.append({"stage": "current_provider", "plugin": name,
-                             "reason": "MO2 did not establish the current winning file"})
+        if provider["status"] != "observed":
+            blockers.append({"stage": "current_provider", "plugin": original[key]["name"],
+                             "reason": provider["reason"]})
     if not blockers:
         for stage, disabling in (("final", previous), ("both_enabled", None)):
             try:
@@ -100,17 +96,22 @@ def preview_mod_replacement(ops, params):
         old_state = None if old is None else {**_plugin_view(old), "active": old["active"]}
         staged_view = None if staged is None else _plugin_view(staged)
         change = {"before": old_state, "staged": staged_view, "after": after}
+        provider = providers.get(key)
+        if provider is not None:
+            observed = provider["status"] == "observed"
+            change["current_provider"] = {"status": provider["status"],
+                                          "winner": provider["reported_winner"] if observed else None}
         if after is not None:
-            previous_masters = {} if old is None else {n.casefold(): n for n in old["masters"]}
-            next_masters = {n.casefold(): n for n in after["masters"]}
+            previous_masters = {} if old is None else {plugin_filename_key(n): n for n in old["masters"]}
+            next_masters = {plugin_filename_key(n): n for n in after["masters"]}
             change.update(masters_added=[n for k, n in next_masters.items() if k not in previous_masters],
                           masters_removed=[n for k, n in previous_masters.items() if k not in next_masters])
         plugins.append(change)
 
     if (checked_mod_folder(ops, previous) != old_folder or checked_mod_folder(ops, replacement) != new_folder
             or _read_evidence(ops, replacement) != headers or read_profile_files(folder) != saved
-            or any(_provider(ops.o, plugin_list, original[key]["name"]) != provider
-                   for key, provider in providers.items())
+            or activation_provider_keys(ops, mods, original, current_facts, headers, previous) != provider_keys
+            or activation_providers(ops, original, current_facts, mods, provider_keys) != providers
             or ops.snapshot()["revision"] != before["revision"]):
         raise ValueError("MO2 state or replacement evidence changed during the preview")
 

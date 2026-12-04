@@ -1,5 +1,6 @@
 """Command-line and reusable client for an already-running MO2."""
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -39,13 +40,42 @@ class BridgePendingError(BridgeOperationError):
 
 
 class BridgePreSendError(RuntimeError):
-    """The client failed to prepare the request before opening a connection."""
+    """No request bytes were sent on this attempt."""
+
+
+class _BridgeConnectRefusedError(BridgePreSendError):
+    """The local TCP connection was refused before the request was sent."""
+
+
+class _LocalHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        try:
+            super().connect()
+        except OSError as error:
+            if isinstance(error, ConnectionRefusedError) or getattr(error, 'winerror', None) == 10061:
+                raise _BridgeConnectRefusedError(
+                    'MO2 bridge refused the local connection. Nothing was submitted on this attempt.'
+                ) from None
+            raise
+
+
+class _LocalHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(_LocalHTTPConnection, request)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        # A redirect follows an HTTP response. A refusal at its target would
+        # say nothing about whether the original bridge received the job.
+        return None
 
 
 class BridgeHTTPError(RuntimeError):
-    def __init__(self, message, status):
+    def __init__(self, message, status, *, payload=None):
         super().__init__(message)
         self.status = status
+        self.payload = payload
 
 
 def failure_details(error):
@@ -90,7 +120,7 @@ class BridgeClient:
             request = urllib.request.Request(f"http://127.0.0.1:{port}{endpoint}", data=payload,
                                              headers={'Authorization': 'Bearer ' + token,
                                                       'Content-Type': 'application/json'})
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalHTTPHandler(), _NoRedirect())
         except Exception:
             raise BridgePreSendError('Could not prepare the local bridge request.') from None
 
@@ -100,10 +130,11 @@ class BridgeClient:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             try:
-                message = json.load(error).get('error', str(error))
-            except (ValueError, AttributeError):
-                message = str(error)
-            raise BridgeHTTPError(message, error.code) from None
+                payload = json.load(error)
+            except ValueError:
+                payload = None
+            message = payload.get('error', str(error)) if isinstance(payload, dict) else str(error)
+            raise BridgeHTTPError(message, error.code, payload=payload) from None
         except urllib.error.URLError:
             raise RuntimeError('Cannot reach MO2 bridge. Check its connection before retrying.') from None
         except TimeoutError:
@@ -123,12 +154,22 @@ class BridgeClient:
     def submit(self, action, params=None, request_id=None):
         job_id = uuid.uuid4().hex if request_id is None else request_id
         try:
-            return self.request('/rpc', {'action': action, 'params': params or {}, 'request_id': job_id})
+            receipt = self.request('/rpc', {'action': action, 'params': params or {}, 'request_id': job_id})
         except BridgePreSendError as error:
+            if request_id is not None and isinstance(error, _BridgeConnectRefusedError):
+                # The supplied ID may already identify an earlier submission.
+                raise self._pending_error(error, job_id, action, 'submit') from None
             details = failure_details(error)
             details.update(action=action, phase='preflight', pending=False, changes_may_have_occurred=False)
             raise BridgeOperationError(details) from None
         except BridgeHTTPError as error:
+            payload = error.payload
+            if (error.status == 503 and isinstance(payload, dict) and payload.get('error_code') == 'queue_full'
+                    and payload.get('request_id') == job_id and payload.get('submitted') is False):
+                details = failure_details(error)
+                details.update(action=action, phase='submit', error_code='queue_full', pending=False,
+                               changes_may_have_occurred=False, http_status=error.status)
+                raise BridgeOperationError(details) from None
             if error.status != 403:
                 # Other HTTP failures may occur after enqueue, or reference an existing ID.
                 raise self._pending_error(error, job_id, action, 'submit') from None
@@ -138,6 +179,9 @@ class BridgeClient:
             raise BridgeOperationError(details) from None
         except Exception as error:
             raise self._pending_error(error, job_id, action, 'submit') from None
+        if not isinstance(receipt, dict) or receipt.get('job_id') != job_id:
+            raise self._pending_error(ValueError('Invalid submission receipt'), job_id, action, 'submit')
+        return receipt
 
     def job(self, job_id):
         if not isinstance(job_id, str) or not job_id.replace('-', '').isalnum():
@@ -164,10 +208,8 @@ class BridgeClient:
         return BridgeOperationError(details)
 
     def call(self, action, params=None, timeout=30, request_id=None):
-        job_id = uuid.uuid4().hex if request_id is None else request_id
-        receipt = self.submit(action, params, job_id)
-        if not isinstance(receipt, dict) or receipt.get('job_id') != job_id:
-            raise self._pending_error(ValueError('Invalid submission receipt'), job_id, action, 'submit')
+        receipt = self.submit(action, params, request_id)
+        job_id = receipt['job_id']
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:

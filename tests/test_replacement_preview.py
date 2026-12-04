@@ -23,8 +23,6 @@ class ReplacementPreviewTests(OperationFixture):
         self.organizer.pl.active.discard("Optional.esp")
         self.organizer.pl.refresh_indexes()
         self.organizer.pl.write_files()
-        self.organizer.resolvePath = lambda name: str(
-            self.root / "mods" / self.available[name]["origin"] / name)
         self.put("Child.esp", ("Master.esm", "Library.esm"))
         self.put("Optional.esp")
 
@@ -94,6 +92,20 @@ class ReplacementPreviewTests(OperationFixture):
         result = self.preview()
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(any("missing or disabled master" in row["reason"] for row in result["blockers"]))
+
+    def test_preview_reports_switch_between_distinct_non_ascii_master_names(self):
+        first, second = "Stra\u00dfe.esm", "Strasse.esm"
+        for master in (first, second):
+            self.registry["B"][master] = {"masters": ["Master.esm"], "master": True, "light": False}
+        self.registry["A"]["Child.esp"]["masters"] = [first]
+        self.refresh()
+        self.organizer.pl.write_files()
+        self.put("Child.esp", [second.upper()])
+        result = self.preview()
+        self.assertEqual(result["status"], "modeled", result["blockers"])
+        change = self.rows(result)["Child.esp"]
+        self.assertEqual(change["masters_removed"], [first])
+        self.assertEqual(change["masters_added"], [second.upper()])
 
     def test_ambiguous_current_provider_refuses_to_predict_switch(self):
         original = self.organizer.getFileOrigins

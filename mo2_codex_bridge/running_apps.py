@@ -18,6 +18,9 @@ from .launch_command import read_launch_command
 from .steam_bootstrap import SteamBootstrap
 
 
+_PENDING_COMPLETION_STATES = {"waiting_for_process_exits", "checking_survivors"}
+
+
 def path_key(value):
     value = str(value)
     if not value or not ntpath.isabs(value):
@@ -640,6 +643,9 @@ class _SkseLaunch:
         self.steam_bootstrap = steam_bootstrap
         self.steam_start = None
         self.steam_excluded = set()
+        self.early_finish_at = None
+        self.late_observed_at = None
+        self.late_observed_exits = {}
         self.rapid_until = time.monotonic() + 5
         self.problem = None
 
@@ -766,6 +772,21 @@ class _SkseLaunch:
     def paired(self):
         return len(self.processes) == 2
 
+    def verify_late_exit_times(self, evidence):
+        observed_at = self.observer.clock()
+        exits = {item["pid"]: item["exited"] for item in evidence}
+        if (type(observed_at) is not int or observed_at < self.late_observed_at
+                or exits.keys() != self.late_observed_exits.keys()):
+            raise ValueError("Inconsistent Windows clock or process identities after the early SKSE finish")
+        for pid, exited in exits.items():
+            prev = self.late_observed_exits[pid]
+            if prev is not None and exited != prev:
+                raise ValueError("A recorded SKSE exit changed after the early finish")
+            if exited is not None and (exited > observed_at or (prev is None and exited <= self.early_finish_at)):
+                raise ValueError("SKSE exit time could not be reconciled with the early finish")
+        self.late_observed_at = observed_at
+        self.late_observed_exits = exits
+
 
 class _DirectLaunch:
     """Track an exact executable spawned directly by MO2 and its observed tree."""
@@ -823,8 +844,9 @@ class _DirectLaunch:
         if self.finished_at is not None and (exited != self.exit_evidence["exited"]
                                              or exited > self.finished_at):
             raise ValueError(f"The {self.subject} exit evidence changed")
-        survivors = self.lineage.observe(rows, self._pinned_processes(),
-                                         recover=self.finished_at is not None)
+        # A parent can exit before the finish callback. Establish lineage while
+        # both exact generations are still observable.
+        survivors = self.lineage.observe(rows, self._pinned_processes(), recover=True)
         survivors.discard(root.pid)
         evidence = {"pid": root.pid, "created": root.created, "executable": root.executable,
                     "exited": exited}
@@ -1058,7 +1080,7 @@ class RunningApplications:
             self.global_uncertainty = "Launch tracking capacity reached; lifecycle is unconfirmed"
             return
         previous = self.records.get(key)
-        if previous is not None and previous.get("completion_state") == "checking_survivors":
+        if previous is not None and previous.get("completion_state") in _PENDING_COMPLETION_STATES:
             # AboutToRun precedes the new spawn. Reconcile the old proof first
             # so a clean sequential launch gets its own prelaunch snapshot.
             self._observe(key, previous)
@@ -1089,7 +1111,8 @@ class RunningApplications:
                               completion_survivor_pids=[], completion_survivor_details=[],
                               steam_bootstrap_excluded_pids=[],
                               last_observed_processes=[],
-                              callback_exit_evidence=[])
+                              callback_exit_evidence=[], late_exit_evidence=[],
+                              finish_callback_filetime=None)
                 self._skse_event("start", record, pending_before=previous_pending)
             else:
                 if previous_pending:
@@ -1293,11 +1316,25 @@ class RunningApplications:
             game = skse.processes[skse.game_path]
             loader = skse.processes[skse.loader_path]
             exits = {game.pid: game.exit_time(), loader.pid: loader.exit_time()}
+            deferred = any(exited is None or exited > callback_time for exited in exits.values())
+            if deferred:
+                observed_at = self.observer.clock()
+                if (type(observed_at) is not int or observed_at < callback_time
+                        or any(exited is not None and exited > observed_at for exited in exits.values())):
+                    raise ValueError("Inconsistent Windows clock while observing an early SKSE finish")
         except Exception as error:
             self._reject_skse(skse, record, f"{type(error).__name__}: {error}", observation=True)
             return
-        if any(exit_time is None or exit_time > callback_time for exit_time in exits.values()):
-            self._reject_skse(skse, record, early)
+        record["finish_callback_filetime"] = callback_time
+        if deferred:
+            # Keep the original handles and ancestry while waiting for exact
+            # exit proof. The callback alone remains insufficient.
+            skse.early_finish_at = callback_time
+            skse.late_observed_at = observed_at
+            skse.late_observed_exits = exits
+            record["first_uncertainty"] = record["first_uncertainty"] or early
+            record["finish_uncertainty"] = "Waiting to verify SKSE and Skyrim exits after MO2 finished"
+            record["completion_state"] = "waiting_for_process_exits"
             return
         self._observe(key, record)
         if skse.problem is not None:
@@ -1333,6 +1370,8 @@ class RunningApplications:
                 "state": record["completion_state"], "first_uncertainty": record["first_uncertainty"],
                 "reason": record["finish_uncertainty"], "last_observed_processes": record["last_observed_processes"],
                 "callback_exit_evidence": record["callback_exit_evidence"],
+                "late_exit_evidence": record["late_exit_evidence"],
+                "finish_callback_filetime": record["finish_callback_filetime"],
                 "survivor_count": record["completion_survivor_count"],
                 "survivor_pids": record["completion_survivor_pids"],
                 "survivor_details": record["completion_survivor_details"],
@@ -1346,7 +1385,7 @@ class RunningApplications:
     def _discard_closed(self, key, record):
         if (not record["pending_attempts"] and not record["instances"]
                 and not record["observation_error"] and not record["finish_uncertainty"]
-                and record.get("completion_state") != "checking_survivors"):
+                and record.get("completion_state") not in _PENDING_COMPLETION_STATES):
             self.records.pop(key, None)
             skse = self._skse_launches.pop(key, None)
             if skse is not None:
@@ -1359,8 +1398,12 @@ class RunningApplications:
         now = time.monotonic()
         rapid_skse = any(now < launch.rapid_until and not launch.paired and not launch.problem
                          for launch in self._skse_launches.values())
-        rapid_direct = any(now < launch.rapid_until and launch.root is None and not launch.problem
-                           for launch in self._direct_launches.values())
+        # A virtualized helper can appear before its short-lived tool child.
+        rapid_direct = any(
+            now < launch.rapid_until and not launch.problem
+            and (launch.root is None or (isinstance(launch, _VirtualizedToolLaunch) and launch.child is None))
+            for launch in self._direct_launches.values()
+        )
         interval = .1 if rapid_skse or rapid_direct else .5
         if now - self._last_poll < interval:
             return
@@ -1406,9 +1449,22 @@ class RunningApplications:
 
     def _observe_skse(self, skse, record):
         checking = record["completion_state"] == "checking_survivors"
+        waiting = record["completion_state"] == "waiting_for_process_exits"
+        proved_exits = record["callback_exit_evidence"] or record["late_exit_evidence"]
+        late_completed = False
         try:
             instances, evidence, survivors = skse.observe(
-                callback_evidence=record["callback_exit_evidence"] if checking else None)
+                callback_evidence=proved_exits if checking else None)
+            if skse.early_finish_at is not None:
+                skse.verify_late_exit_times(evidence)
+            if waiting and not instances:
+                # The first snapshot may have started before the last exit.
+                # Collect completion/ancestry again with both exits known.
+                instances, evidence, survivors = skse.observe(callback_evidence=evidence)
+                skse.verify_late_exit_times(evidence)
+                record["late_exit_evidence"] = evidence
+                record["completion_state"] = "checking_survivors"
+                checking = late_completed = True
         except Exception as error:
             self._reject_skse(skse, record, f"{type(error).__name__}: {error}", observation=True)
             return
@@ -1417,11 +1473,13 @@ class RunningApplications:
         record["observed_after_launch"] = bool(evidence)
         record["tree_uncertainty"] = bool(evidence) and not skse.paired
         if checking:
-            was_waiting = record["finish_uncertainty"] is not None
+            was_waiting = record["finish_uncertainty"] is not None and not late_completed
             record["completion_survivor_count"] = len(survivors)
             record["completion_survivor_pids"] = sorted(survivors)[:16]
             record["completion_survivor_details"] = skse.lineage.survivor_details(record["completion_survivor_pids"])
             record["steam_bootstrap_excluded_pids"] = sorted(skse.steam_excluded)[:65]
+            if late_completed:
+                self._skse_event("late_exits_verified", record)
             if survivors:
                 reason = "Waiting for processes linked to the MO2 or SKSE launch"
                 record["first_uncertainty"] = record["first_uncertainty"] or reason
@@ -1431,7 +1489,7 @@ class RunningApplications:
             else:
                 record["finish_uncertainty"] = None
                 record["completion_state"] = "verified"
-                self._skse_event("recovered" if was_waiting else "verified", record)
+                self._skse_event("recovered" if was_waiting or late_completed else "verified", record)
 
     def _names(self):
         names = set(self.manual)
@@ -1442,7 +1500,7 @@ class RunningApplications:
             if record["instances"]:
                 names.add(record["executable"])
             if (record["pending_attempts"] > len(record["instances"]) or record["observation_error"]
-                    or record["finish_uncertainty"] or record.get("completion_state") == "checking_survivors"):
+                    or record["finish_uncertainty"] or record.get("completion_state") in _PENDING_COMPLETION_STATES):
                 names.add(record["executable"] + " [launch outcome unconfirmed]")
             self._discard_closed(key, record)
         return names

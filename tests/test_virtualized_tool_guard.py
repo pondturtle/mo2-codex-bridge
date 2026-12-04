@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from mo2_codex_bridge.operations import Operations
 from mo2_codex_bridge.running_apps import RunningApplications
@@ -92,6 +92,69 @@ class VirtualizedToolGuardTests(unittest.TestCase):
         self.assertIn("finish_callback", self.record()["missing_launch_evidence"])
         self.assertEqual(self.record()["pending_attempts"], 1)
         self.assertTrue(self.guard)
+
+    @patch("mo2_codex_bridge.running_apps.time.monotonic")
+    def test_rapid_poll_pins_short_lived_child_after_helper(self, clock):
+        clock.return_value = 100.0
+        self.guard.starting(PANDORA)
+        self.guard.poll()
+        helper = self.spawn_helper()
+        clock.return_value = 100.11
+        self.guard.poll()
+
+        # Only the periodic poll can capture the child before it exits.
+        child = self.observer.spawn(21, helper.pid, PANDORA)
+        clock.return_value = 100.22
+        self.guard.poll()
+        self.exit(child)
+        self.exit(helper)
+        self.guard.finished(MO2, 0)
+        self.assertFalse(self.guard)
+        self.assertEqual(self.guard.describe()["launches"], [])
+        handles = [handle for handle in self.observer.handles if handle.pid in (helper.pid, child.pid)]
+        self.assertEqual({handle.pid for handle in handles}, {helper.pid, child.pid})
+        self.assertTrue(all(handle.close_calls == 1 for handle in handles))
+
+    @patch("mo2_codex_bridge.running_apps.time.monotonic")
+    def test_poll_returns_to_normal_interval_after_both_identities_are_pinned(self, clock):
+        clock.return_value = 100.0
+        self.guard.starting(PANDORA)
+        self.guard.poll()
+        helper = self.spawn_helper()
+        self.observer.spawn(21, helper.pid, PANDORA)
+        clock.return_value = 100.11
+        self.guard.poll()
+
+        with patch.object(self.observer, "identities", wraps=self.observer.identities) as identities:
+            clock.return_value = 100.22
+            self.guard.poll()
+            identities.assert_not_called()
+            clock.return_value = 100.62
+            self.guard.poll()
+            self.assertTrue(identities.called)
+
+    @patch("mo2_codex_bridge.running_apps.time.monotonic")
+    def test_rapid_poll_deadline_leaves_unobserved_child_guarded(self, clock):
+        clock.return_value = 100.0
+        self.guard.starting(PANDORA)
+        self.guard.poll()
+        helper = self.spawn_helper()
+        clock.return_value = 101.95
+        self.guard.poll()
+
+        child = self.observer.spawn(21, helper.pid, PANDORA)
+        with patch.object(self.observer, "identities", wraps=self.observer.identities) as identities:
+            clock.return_value = 102.07
+            self.guard.poll()
+            identities.assert_not_called()
+
+        self.exit(child)
+        self.exit(helper)
+        self.guard.finished(MO2, 0)
+        self.assertTrue(self.guard)
+        state = self.record()
+        self.assertEqual(state["completion_state"], "restart_required")
+        self.assertIn("tool_child", state["missing_launch_evidence"])
 
     def test_write_preflight_waits_for_surviving_pandora_worker(self):
         helper, child = self.launch()

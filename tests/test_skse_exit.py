@@ -287,13 +287,27 @@ class SkseExitTests(unittest.TestCase):
         self.assertFalse(self.observe())
 
     def test_callback_before_actual_exit_does_not_unblock_live_tree(self):
+        events = []
+        self.guard._on_skse_event = events.append
         root, game = self.launch()
         self.guard.finished(LOADER, 0)
         self.assertTrue(self.observe())
+        waiting, = self.guard.describe()["launches"]
+        self.assertEqual(waiting["completion_state"], "waiting_for_process_exits")
+        self.assertEqual(waiting["pending_attempts"], 0)
+        self.assertEqual(waiting["callback_exit_evidence"], [])
+        self.assertEqual(waiting["late_exit_evidence"], [])
+        self.assertEqual(len([h for h in self.observer.handles if not h.closed]), 2)
         self.observer.exit(root)
         self.assertTrue(self.observe())
         self.observer.exit(game)
-        self.assertTrue(self.observe(), "Early finish remains unsafe even after eventual exits")
+        self.assertFalse(self.observe())
+        self.assertEqual([event["event"] for event in events],
+                         ["start", "finish", "late_exits_verified", "recovered"])
+        self.assertEqual(events[-1]["callback_exit_evidence"], [])
+        self.assertEqual({row["pid"]: row["exited"] for row in events[-1]["late_exit_evidence"]},
+                         {root.pid: root.ended, game.pid: game.ended})
+        self.assertTrue(all(h.closed and h.close_calls == 1 for h in self.observer.handles))
 
     def test_startup_helper_can_exit_before_normal_skse_completion(self):
         self.guard.starting(LOADER)
@@ -351,8 +365,13 @@ class SkseExitTests(unittest.TestCase):
         self.finish_root(root)
         self.observer.exit(game)
         self.assertTrue(self.observe(), "A live observed descendant must block")
+        waiting, = self.guard.describe()["launches"]
+        self.assertEqual(waiting["completion_state"], "checking_survivors")
+        self.assertEqual(waiting["completion_survivor_pids"], [helper.pid])
+        self.assertEqual(len(waiting["late_exit_evidence"]), 2)
+        self.assertEqual(waiting["callback_exit_evidence"], [])
         self.observer.exit(helper)
-        self.observe()  # Completion may remain conservative for unknown helpers.
+        self.assertFalse(self.observe())
 
     def test_child_spawned_after_loader_exit_is_not_guessed_into_complete_tree(self):
         root, game = self.launch()
@@ -597,6 +616,9 @@ class SkseExitTests(unittest.TestCase):
         replacement = self.observer.spawn(20, root.pid, GAME)
         self.assertTrue(self.observe())
         self.assertIsNone(replacement.ended)
+        self.assertEqual(self.guard.describe()["launches"][0]["completion_state"], "restart_required")
+        self.observer.exit(replacement)
+        self.assertTrue(self.observe(), "A reused PID cannot resolve the earlier launch")
 
     def test_reused_game_pid_cannot_make_a_live_new_game_look_closed(self):
         root, game = self.launch()
@@ -819,35 +841,72 @@ class SkseExitTests(unittest.TestCase):
         self.assertIn("previous launch was still unresolved", final["finish_uncertainty"])
         self.assertTrue(self.guard)
 
-    def test_later_sequential_start_preserves_an_earlier_terminal_reason(self):
+    def test_later_sequential_start_reconciles_late_exits_before_new_baseline(self):
+        events = []
+        self.guard._on_skse_event = events.append
         root, game = self.launch()
-        self.guard.finished(LOADER, 0)
-        first = self.guard.describe()["launches"][0]
+        first_handles = tuple(self.observer.handles)
         self.observer.exit(root)
+        self.guard.finished(LOADER, 0)
         self.observer.exit(game)
-        self.guard.starting(LOADER)
-        self.guard.finished(LOADER, 0)
-        final = self.guard.describe()["launches"][0]
-        self.assertEqual(final["pending_attempts"], 0)
-        self.assertEqual(final["first_uncertainty"], first["first_uncertainty"])
-        self.assertEqual(final["finish_uncertainty"], first["finish_uncertainty"])
-        self.assertEqual(final["last_observed_processes"], first["last_observed_processes"])
-        self.assertIn("before SKSE and Skyrim exits", final["finish_uncertainty"])
+        # A new AboutToRun reconciles first, without a prior status call or poll.
+        next_root, next_game = self.launch(root_pid=root.pid, game_pid=game.pid)
+        current, = self.guard.describe()["launches"]
+        self.assertEqual(current["launch_number"], 2)
+        self.assertEqual(current["pending_attempts"], 1)
+        self.assertEqual(current["late_exit_evidence"], [])
+        self.assertTrue(all(handle.closed for handle in first_handles))
+        self.assertEqual([(event["event"], event["launch_number"]) for event in events],
+                         [("start", 1), ("finish", 1), ("late_exits_verified", 1),
+                          ("recovered", 1), ("start", 2)])
+        self.close_tree(next_root, next_game)
 
-    def test_game_exit_during_finish_observation_cannot_validate_early_callback(self):
+    def test_new_start_before_late_exits_are_proved_keeps_overlap_guarded(self):
+        root, game = self.launch()
+        self.finish_root(root)
+        self.guard.starting(LOADER)
+        self.observer.exit(game)
+        self.guard.finished(LOADER, 0)
+        final, = self.guard.describe()["launches"]
+        self.assertEqual(final["completion_state"], "restart_required")
+        self.assertEqual(final["launch_number"], 1)
+        self.assertEqual(final["pending_attempts"], 0)
+        self.assertEqual(final["late_exit_evidence"], [])
+        self.assertIn("previous launch was still unresolved", final["finish_uncertainty"])
+        self.assertTrue(self.guard)
+
+    def test_duplicate_finish_before_late_exits_are_proved_remains_ambiguous(self):
+        root, game = self.launch()
+        self.finish_root(root)
+        self.guard.finished(LOADER, 0)
+        self.observer.exit(game)
+        final, = self.guard.describe()["launches"]
+        self.assertEqual(final["completion_state"], "restart_required")
+        self.assertEqual(final["late_exit_evidence"], [])
+        self.assertIn("did not match one pending launch", final["finish_uncertainty"])
+        self.assertTrue(self.guard)
+
+    def test_game_exit_during_finish_read_is_recorded_only_as_late_proof(self):
+        events = []
+        self.guard._on_skse_event = events.append
         root, game = self.launch()
         self.observer.exit(root)
-        original = self.observer.snapshot
-        def exit_after_callback_entered():
-            if game.ended is None:
-                self.observer.exit(game)
-            return original()
-        with mock.patch.object(self.observer, "snapshot", side_effect=exit_after_callback_entered):
+        handle = next(h for h in self.observer.handles if h.pid == game.pid)
+
+        def finish_after_callback_clock_sample():
+            self.observer.exit(game)
+            return game.ended
+
+        with mock.patch.object(handle, "exit_time", side_effect=finish_after_callback_clock_sample):
             self.guard.finished(LOADER, 0)
-        self.assertTrue(self.guard)
-        observed = self.guard.describe()["launches"][0]
-        self.assertEqual(observed["completion_state"], "restart_required")
-        self.assertEqual(observed["callback_exit_evidence"], [])
+        callback = events[-1]
+        self.assertEqual(callback["state"], "waiting_for_process_exits")
+        self.assertLess(callback["finish_callback_filetime"], game.ended)
+        self.assertEqual(callback["callback_exit_evidence"], [])
+        self.assertEqual(callback["late_exit_evidence"], [])
+        self.assertFalse(self.guard)
+        self.assertEqual(events[-1]["callback_exit_evidence"], [])
+        self.assertEqual(len(events[-1]["late_exit_evidence"]), 2)
 
     def test_early_finish_remains_blocked_if_clock_moves_back_during_scan(self):
         root, game = self.launch()
@@ -861,13 +920,38 @@ class SkseExitTests(unittest.TestCase):
                 self.observer.exit(game)
             return original()
 
+        self.guard.finished(LOADER, 0)
         with mock.patch.object(self.observer, "snapshot", side_effect=rollback_then_exit):
-            self.guard.finished(LOADER, 0)
-            if game.ended is None:
-                self.observer.exit(game)
+            self.assertTrue(self.guard)
+        self.observer.advance(60000)
         row = self.guard.describe()["launches"][0]
         self.assertEqual(row["completion_state"], "restart_required")
         self.assertEqual(row["callback_exit_evidence"], [])
+        self.assertEqual(row["late_exit_evidence"], [])
+        self.assertTrue(self.guard)
+
+    def test_observation_error_during_late_exit_wait_fails_closed(self):
+        root, game = self.launch()
+        self.finish_root(root)
+        self.observer.identities_error = OSError("Incomplete ancestry during late exit wait")
+        self.assertTrue(self.guard)
+        self.observer.identities_error = None
+        self.observer.exit(game)
+        final, = self.guard.describe()["launches"]
+        self.assertEqual(final["completion_state"], "restart_required")
+        self.assertIn("Incomplete ancestry", final["observation_error"])
+        self.assertEqual(final["late_exit_evidence"], [])
+
+    def test_late_exit_does_not_recover_an_unpaired_callback(self):
+        self.guard.starting(LOADER)
+        root = self.observer.spawn(10, 1, LOADER)
+        self.assertTrue(self.guard)
+        self.finish_root(root)
+        game = self.observer.spawn(20, root.pid, GAME)
+        self.observer.exit(game)
+        final, = self.guard.describe()["launches"]
+        self.assertEqual(final["completion_state"], "restart_required")
+        self.assertEqual(final["late_exit_evidence"], [])
         self.assertTrue(self.guard)
 
     def test_snapshot_failure_while_waiting_remains_blocked_after_api_recovers(self):
@@ -915,6 +999,29 @@ class SkseExitTests(unittest.TestCase):
             ops.write_config.assert_not_called()
             self.assertFalse(list(Path(folder).iterdir()))
             self.observer.exit(helper)
+            self.assertTrue(ops.dispatch("write_config", params)["mock_write"])
+            ops.write_config.assert_called_once()
+
+    def test_early_finish_prevents_write_preflight_until_the_exact_tree_exits(self):
+        from mo2_codex_bridge.operations import Operations
+
+        root, game = self.launch()
+        helper = self.observer.spawn(40, game.pid, OTHER)
+        self.finish_root(root)
+        with tempfile.TemporaryDirectory(prefix="offline-skse-late-exit-") as folder:
+            ops = Operations(None, None, Path(folder), lambda: None)
+            ops.running = self.guard
+            ops.snapshot = mock.Mock(return_value={"profile": "Fixture", "revision": "fixture"})
+            ops.write_config = mock.Mock(return_value={"mock_write": True})
+            params = {"expected_profile": "Fixture", "expected_revision": "fixture"}
+            for producer in (game, helper):
+                with self.assertRaisesRegex(ValueError, "Close the game") as caught:
+                    ops.dispatch("write_config", params)
+                self.assertEqual(caught.exception.bridge_failure["phase"], "preflight")
+                self.assertFalse(caught.exception.bridge_failure["changes_may_have_occurred"])
+                ops.write_config.assert_not_called()
+                self.assertEqual(list(Path(folder).iterdir()), [])
+                self.observer.exit(producer)
             self.assertTrue(ops.dispatch("write_config", params)["mock_write"])
             ops.write_config.assert_called_once()
 

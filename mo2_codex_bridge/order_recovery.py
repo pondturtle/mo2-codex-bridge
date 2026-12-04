@@ -11,8 +11,10 @@ import ntpath
 from pathlib import Path
 
 from .common import contained_path, digest
+from .plugin_identity import plugin_filename_key
 
 PLUGIN_SUFFIXES = {'.esp', '.esm', '.esl'}
+SKYRIM_SE_FULL_PLUGIN_LIMIT = 254
 
 def read_order_backup(folder):
     """Read bounded, unlinked recovery JSON and reject duplicate metadata keys."""
@@ -76,14 +78,14 @@ def _same_context(saved, current):
         raise ValueError('The backup belongs to another profile, root or MO2 instance')
 
 
-def _named(items, label):
+def _named(items, label, *, key_for=str.casefold):
     if not isinstance(items, list):
         raise ValueError('Invalid ' + label + ' inventory')
     result = {}
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get('name'), str) or not item['name']:
             raise ValueError('Invalid ' + label + ' name')
-        key = item['name'].casefold()
+        key = key_for(item['name'])
         if key in result:
             raise ValueError('Duplicate case-insensitive ' + label + ' identity: ' + item['name'])
         if type(item.get('priority')) is not int:
@@ -132,7 +134,7 @@ def root_plugin_files(mod, mods_root):
 
 def _plugin_fingerprint(plugins, *, headers_only=False):
     facts = []
-    for item in (sorted(plugins.values(), key=lambda value: value['name'].casefold())
+    for item in (sorted(plugins.values(), key=lambda value: plugin_filename_key(value['name']))
                  if headers_only else _ordered(plugins, 'plugin')):
         masters = item.get('masters')
         if not isinstance(masters, list) or any(not isinstance(n, str) or not n for n in masters):
@@ -141,8 +143,8 @@ def _plugin_fingerprint(plugins, *, headers_only=False):
             raise ValueError('Current plugin provider information is unavailable: ' + item['name'])
         if type(item.get('master')) is not bool or type(item.get('light')) is not bool:
             raise ValueError('Current plugin header flags are unavailable: ' + item['name'])
-        fact = {'name': item['name'].casefold(), 'origin': item['origin'].casefold(),
-                'masters': [n.casefold() for n in masters],
+        fact = {'name': plugin_filename_key(item['name']), 'origin': item['origin'].casefold(),
+                'masters': list(map(plugin_filename_key, masters)),
                 'master': item['master'], 'light': item['light']}
         if not headers_only:
             fact.update(priority=item['priority'], active=item['active'])
@@ -150,21 +152,36 @@ def _plugin_fingerprint(plugins, *, headers_only=False):
     return hashlib.sha256(json.dumps(facts, sort_keys=True).encode('utf-8')).hexdigest()
 
 
+def _primary_plugin_keys(primary_plugins):
+    keys = list(map(plugin_filename_key, primary_plugins))
+    if len(keys) != len(set(keys)):
+        raise ValueError('Primary game plugin identity is ambiguous')
+    return keys
+
+
+def validate_core_plugin_prefix(order, primary_plugins):
+    order_keys = list(map(plugin_filename_key, order))
+    visible = set(order_keys)
+    required = [key for key in _primary_plugin_keys(primary_plugins) if key in visible]
+    if order_keys[:len(required)] != required:
+        names = {key: name for key, name in zip(order_keys, order)}
+        raise ValueError('Force enable core files requires this primary plugin prefix: '
+                         + ', '.join(names[key] for key in required))
+
+
 def validate_plugin_state(plugins, order, states, primary_plugins, current_order):
     """Validate complete desired state against current visible header facts."""
-    names = _named(plugins, 'plugin')
-    order_keys = [name.casefold() for name in order]
+    names = _named(plugins, 'plugin', key_for=plugin_filename_key)
+    order_keys = list(map(plugin_filename_key, order))
     if len(order_keys) != len(set(order_keys)) or set(order_keys) != set(names):
         raise ValueError('Restore must contain every currently visible plugin exactly once')
-    enabled = {name.casefold(): active for name, active in states.items()}
-    if set(enabled) != set(names) or any(type(value) is not bool for value in enabled.values()):
+    enabled = {plugin_filename_key(name): active for name, active in states.items()}
+    if (len(enabled) != len(states) or set(enabled) != set(names)
+            or any(type(value) is not bool for value in enabled.values())):
         raise ValueError('Restore must specify every current plugin enabled state')
     positions = {name: index for index, name in enumerate(order_keys)}
-    current_positions = {name.casefold(): index for index, name in enumerate(current_order)}
-    primary = [name.casefold() for name in primary_plugins]
-    if len(primary) != len(set(primary)):
-        raise ValueError('Primary game plugin identity is ambiguous')
-    for name in primary:
+    current_positions = {plugin_filename_key(name): index for index, name in enumerate(current_order)}
+    for name in _primary_plugin_keys(primary_plugins):
         # Skyrim's primaryPlugins catalog includes optional Skyrim.ccc entries
         # even when they are not installed. Only current visible primaries are
         # load-order anchors; required masters are checked independently below.
@@ -179,11 +196,21 @@ def validate_plugin_state(plugins, order, states, primary_plugins, current_order
         if not isinstance(masters, list) or any(not isinstance(n, str) or not n for n in masters):
             raise ValueError('Current plugin master information is unavailable: ' + item['name'])
         for master in masters:
-            key = master.casefold()
+            key = plugin_filename_key(master)
             if enabled[name] and (key not in names or not enabled[key]):
                 raise ValueError('Restore has a missing or disabled master: ' + item['name'] + ' -> ' + master)
             if key in positions and positions[key] >= positions[name]:
                 raise ValueError('A master must load before its dependent during recovery: ' + item['name'] + ' -> ' + master)
+
+
+def validate_full_plugin_activations(plugins, states):
+    """Refuse new full-plugin activations above Skyrim SE's slot limit."""
+    wanted = [item for item in plugins if not item['light'] and states[item['name']]]
+    # Existing over-limit profiles can still leave full plugins as they are or
+    # disable them. Any new full activation must finish within the limit.
+    if len(wanted) > SKYRIM_SE_FULL_PLUGIN_LIMIT and any(not item['active'] for item in wanted):
+        raise ValueError(f'Requested activation would use {len(wanted)} full plugins '
+                         f'(Skyrim SE limit {SKYRIM_SE_FULL_PLUGIN_LIMIT})')
 
 
 def _provider_evidence(plugins, plugin_origins):
@@ -200,7 +227,7 @@ def _provider_evidence(plugins, plugin_origins):
         keys = {name.casefold() for name in origins}
         if len(keys) != 1 or item['origin'].casefold() not in keys:
             raise ValueError('Ambiguous plugin providers prevent safe mod priority recovery: ' + item['name'])
-        result[item['name'].casefold()] = sorted(keys)
+        result[plugin_filename_key(item['name'])] = sorted(keys)
     return result
 
 
@@ -219,8 +246,8 @@ def build_restore_plan(before, current, primary_plugins, *, plugin_origins=None,
     _same_context(original_context, context)
     old_mods = _named(before.get('mods'), 'backup mod')
     mods = _named(current.get('mods'), 'mod')
-    old_plugins = _named(before.get('plugins'), 'backup plugin')
-    plugins = _named(current.get('plugins'), 'plugin')
+    old_plugins = _named(before.get('plugins'), 'backup plugin', key_for=plugin_filename_key)
+    plugins = _named(current.get('plugins'), 'plugin', key_for=plugin_filename_key)
     baseline_fingerprint = _plugin_fingerprint(plugins)
     current_plugins = _ordered(plugins, 'plugin')
     old_order = _ordered(old_plugins, 'backup plugin')
@@ -279,13 +306,14 @@ def build_restore_plan(before, current, primary_plugins, *, plugin_origins=None,
             changed_states.append((mod['name'], desired))
             if key not in old_mods and not desired:
                 extra_disabled.append(mod['name'])
-    order = [plugins[item['name'].casefold()]['name'] for item in old_order]
-    order += [item['name'] for item in current_plugins if item['name'].casefold() not in old_plugins]
+    order = [plugins[plugin_filename_key(item['name'])]['name'] for item in old_order]
+    order += [item['name'] for item in current_plugins if plugin_filename_key(item['name']) not in old_plugins]
     states = {item['name']: item['active'] for item in current_plugins}
     for key, old in old_plugins.items():
         states[plugins[key]['name']] = old['active']
     validate_plugin_state(current['plugins'], order, states, primary_plugins,
                           [item['name'] for item in current_plugins])
+    validate_full_plugin_activations(current['plugins'], states)
     providers = _provider_evidence(plugins, plugin_origins) if moves else None
     return {'context': context, 'order': order, 'states': states,
             'mod_moves': moves, 'mod_states': changed_states,
@@ -301,14 +329,16 @@ def build_restore_plan(before, current, primary_plugins, *, plugin_origins=None,
             'legacy_context': 'recovery_identity' not in before}
 
 
-def revalidate_restore_plan(plan, current, *, plugin_origins=None, primary_plugins=None):
-    """Recheck after mod refresh and before raw plugin order/state setters.
+def revalidate_restore_plan(plan, current, *, plugin_origins=None, primary_plugins=None,
+                            remaining_active=None):
+    """Recheck the original inventory or the order and states after disables.
 
     A mismatch may occur after the authorized mod steps. The caller must surface
     the operation's backup/partial-result information, never pretend no changes
     occurred or automatically undo valid concurrent user edits.
     """
-    if primary_plugins is not None and [name.casefold() for name in primary_plugins] != [name.casefold() for name in plan['primary_plugins']]:
+    if (primary_plugins is not None and
+            list(map(plugin_filename_key, primary_plugins)) != list(map(plugin_filename_key, plan['primary_plugins']))):
         raise ValueError('Primary game plugin identity changed during recovery')
     if recovery_context(current) != plan['context']:
         raise ValueError('Profile, root or instance changed during recovery')
@@ -324,14 +354,24 @@ def revalidate_restore_plan(plan, current, *, plugin_origins=None, primary_plugi
     for name, active in plan['target_mod_active'].items():
         if mods[name.casefold()]['active'] != active:
             raise ValueError('MO2 did not apply the planned mod enabled state: ' + name)
-    plugins = _named(current.get('plugins'), 'plugin')
-    if _plugin_fingerprint(plugins) != plan['plugin_fingerprint']:
-        raise ValueError('Plugin inventory, headers, provider or state changed during recovery')
+    plugins = _named(current.get('plugins'), 'plugin', key_for=plugin_filename_key)
+    plugin_order = [item['name'] for item in _ordered(plugins, 'plugin')]
+    if remaining_active is None:
+        if _plugin_fingerprint(plugins) != plan['plugin_fingerprint']:
+            raise ValueError('Plugin inventory, headers, provider or state changed during recovery')
+    else:
+        if _plugin_fingerprint(plugins, headers_only=True) != plan['plugin_headers']:
+            raise ValueError('Plugin inventory, headers or provider changed before restore activation')
+        if {item['name']: item['active'] for item in plugins.values()} != remaining_active:
+            raise RuntimeError('MO2 did not confirm the planned disabled plugins before activation')
+        if plugin_order != plan['order']:
+            raise RuntimeError('MO2 did not confirm the planned plugin order before activation')
     if plan['provider_evidence'] is not None:
         if _provider_evidence(plugins, plugin_origins) != plan['provider_evidence']:
             raise ValueError('Plugin providers changed during recovery')
     validate_plugin_state(current['plugins'], plan['order'], plan['states'],
-                          plan['primary_plugins'], [item['name'] for item in _ordered(plugins, 'plugin')])
+                          plan['primary_plugins'], plugin_order)
+    validate_full_plugin_activations(current['plugins'], plan['states'])
 
 
 def verify_restore_result(plan, current, *, plugin_origins=None, primary_plugins=None):
@@ -340,11 +380,11 @@ def verify_restore_result(plan, current, *, plugin_origins=None, primary_plugins
     Treat the intended plugin order/states as the new baseline while retaining
     the original independently captured provider/header fingerprint.
     """
-    plugins = _named(current.get('plugins'), 'plugin')
+    plugins = _named(current.get('plugins'), 'plugin', key_for=plugin_filename_key)
     if _plugin_fingerprint(plugins, headers_only=True) != plan['plugin_headers']:
         raise ValueError('Plugin inventory, headers or provider changed during recovery')
     actual_order = [item['name'] for item in _ordered(plugins, 'plugin')]
-    if actual_order != plan['order'] or any(plugins[name.casefold()]['active'] != active
+    if actual_order != plan['order'] or any(plugins[plugin_filename_key(name)]['active'] != active
                                             for name, active in plan['states'].items()):
         raise ValueError('Final plugin order or enabled states differ from the recovery plan')
     final_plan = dict(plan, plugin_fingerprint=_plugin_fingerprint(plugins))

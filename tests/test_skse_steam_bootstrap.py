@@ -300,8 +300,12 @@ class SteamGuardIntegrationTests(unittest.TestCase):
         observer, guard = self.launch(finish_while_running=True)
         self.assertTrue(guard)
         state, = guard.describe()["launches"]
-        self.assertEqual(state["completion_state"], "restart_required")
+        self.assertEqual(state["completion_state"], "waiting_for_process_exits")
         self.assertIn(GAME_PID, observer.live)
+        self.assertEqual(state["callback_exit_evidence"], [])
+        observer.exit(observer.live[GAME_PID])
+        self.assertFalse(guard)
+        self.assertEqual(set(observer.live), {observer.owner_pid, ROOT, BROWSER})
 
     def test_other_mo2_version_keeps_original_steam_guard(self):
         _, guard = self.launch(version="2.5.1")

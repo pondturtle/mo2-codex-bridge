@@ -318,15 +318,18 @@ class SetupSafetyTests(unittest.TestCase):
         self.assert_original(expected)
 
     def test_local_downgrade_is_refused_even_with_a_matching_current_manifest(self):
+        proposed = '0.1.3-local.9-candidate.23'
+        (self.package / 'common.py').write_text(f'VERSION = {proposed!r}\n', encoding='utf-8')
         expected = self.legacy()
         expected['version'] = '0.1.3-local.10-candidate.1'
         (self.destination / setup.RECORD).write_text(json.dumps(expected))
-        for manifest in (None, expected):
-            with self.subTest(reviewed=manifest is not None):
-                with self.assertRaisesRegex(ValueError, 'implicit downgrade'):
-                    self.install(expected_current=manifest)
-                self.assert_original(expected)
-                self.assertFalse((self.mo2 / 'plugins/data').exists())
+        with patch.object(setup, 'VERSION', proposed):
+            for manifest in (None, expected):
+                with self.subTest(reviewed=manifest is not None):
+                    with self.assertRaisesRegex(ValueError, 'implicit downgrade'):
+                        self.install(expected_current=manifest)
+                    self.assert_original(expected)
+                    self.assertFalse((self.mo2 / 'plugins/data').exists())
 
     def test_reviewed_manifest_cannot_relabel_a_newer_installed_component(self):
         expected = self.legacy()
@@ -341,7 +344,8 @@ class SetupSafetyTests(unittest.TestCase):
     def test_version_order_compares_all_components_and_refuses_unknown_formats(self):
         versions = ('0.1.2-local.500', '0.1.3', '0.1.3-local.8-candidate.200',
                     '0.1.3-local.9-candidate.2', '0.1.3-local.9-candidate.10',
-                    '0.1.3-local.9', '0.1.3-local.10-candidate.1', '0.1.4')
+                    '0.1.3-local.9-candidate.23', '0.1.3-local.9', '0.1.3-local.10-candidate.1',
+                    '0.1.4', '0.2.0', '0.2.1')
         self.assertEqual(sorted(reversed(versions), key=setup.version_order), list(versions))
         with self.assertRaisesRegex(ValueError, 'Cannot verify'):
             setup.version_order('0.1.3-local.9-unrecognized')

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 from threading import Event
+from time import monotonic
 
 from .nexus_archive import (
     _ARCHIVE_CHUNK,
@@ -110,24 +111,34 @@ class ArchiveVerifier:
         self._closed = False
 
     def hash(self, path):
+        return self.run(archive_identity, path)
+
+    def run(self, task, *args):
+        """Run a bounded filesystem verification with no organizer calls."""
         if self._closed:
             raise RuntimeError("Archive verification cancelled because the bridge is closing")
         if self._wait_until is None:
-            return archive_identity(path)
+            return task(*args, None)
         if self._future is not None and not self._future.done():
             raise RuntimeError("A previous archive verification is still stopping")
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="MO2Archive")
         cancelled = Event()
-        future = self._executor.submit(archive_identity, path, cancelled)
+        future = self._executor.submit(task, *args, cancelled)
         self._future, self._cancelled = future, cancelled
         try:
-            finished = self._wait_until(lambda: self._closed or future.done(), _MAX_WAIT_MS)
+            deadline = monotonic() + _MAX_WAIT_MS / 1000
+            self._wait_until(lambda: self._closed or future.done(), _MAX_WAIT_MS)
             if self._closed:
                 raise RuntimeError("Archive verification cancelled because the bridge is closing")
-            if not finished or not future.done():
+            # The GUI wait can return before its poll has seen a completed
+            # future. Read the actual worker result (including its error).
+            if future.done():
+                return future.result()
+            if monotonic() >= deadline:
                 raise RuntimeError("Archive verification timed out; inspect the job before retrying")
-            return future.result()
+            raise RuntimeError("Archive verification wait was interrupted before the worker finished. "
+                               "Inspect the job before retrying.")
         finally:
             cancelled.set()
             future.cancel()

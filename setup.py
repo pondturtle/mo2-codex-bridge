@@ -31,7 +31,7 @@ REQUIRED = {'__init__.py', 'common.py', 'dialogs.py', 'operations.py', 'persiste
             'native_backups.py', 'profile_usage.py', 'optional_plugin_preview.py', 'replacement_preview.py', 'nexus_links.py', 'nexus_catalog.py',
             'nexus_native.py', 'nexus_archive.py', 'nexus_downloads.py',
             'mod_change_previews.py', 'mod_placement.py', 'planned_profile_state.py',
-            'mod_rename.py', 'native_rename_model.py'}
+            'mod_rename.py', 'native_rename_model.py', 'staged_payload.py', 'staged_recovery.py'}
 
 
 class SetupInstallError(RuntimeError):

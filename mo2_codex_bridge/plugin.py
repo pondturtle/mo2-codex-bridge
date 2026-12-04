@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLabel,
 from .common import VERSION, write_json
 from .operations import Operations, WRITE_ACTIONS
 from .transport import LocalTransport
-from .job_store import JobStore, public_job
+from .job_store import JobStore, SubmissionQueueFull, public_job
 from .running_apps import RunningApplications
 from .nexus_downloads import NexusDownloads
 from . import dialogs
@@ -63,9 +63,11 @@ class BridgePlugin(mobase.IPluginTool):
         self.data.mkdir(parents=True, exist_ok=True)
         self.ops = Operations(organizer, mobase, self.data, self.refresh_sync, self.select_profile, self.wait_until,
                               archive_wait_until=self.wait_until)
-        self.ops.archive_before_native = self.archive_before_native
+        self.ops.write_policy_guard = self.before_native_write
         self.ops.archive_installer = self.archive_installer
         self.jobs = JobStore(self.data)
+        self.ops.link_job_backup = lambda backup: self.jobs.link_backup(self.active_job, backup)
+        self.ops.recovery_job = lambda job_id: self.jobs.get(job_id)
         try:
             mo2_version = organizer.appVersion().displayString()
         except Exception:
@@ -134,9 +136,9 @@ class BridgePlugin(mobase.IPluginTool):
             raise ValueError('MO2 profile selector does not contain this profile')
         combo.setCurrentIndex(combo.findText(name))
 
-    def archive_before_native(self):
+    def before_native_write(self):
         if self.stopping or not self.isActive():
-            raise RuntimeError('The bridge connection stopped during archive verification')
+            raise RuntimeError('The bridge connection stopped before the write')
         if self.organizer.pluginSetting(self.name(), 'allow_changes') is False:
             raise RuntimeError('Changes are disabled in MO2 Codex Bridge settings')
         if QApplication.activeModalWidget() is not None:
@@ -144,7 +146,7 @@ class BridgePlugin(mobase.IPluginTool):
 
     @contextmanager
     def archive_installer(self):
-        self.archive_before_native()
+        self.before_native_write()
         if self.archive_native_active:
             raise RuntimeError('The bridge already owns an active installer')
         self.archive_native_active = True
@@ -218,7 +220,7 @@ class BridgePlugin(mobase.IPluginTool):
             return
         self.token = secrets.token_urlsafe(48)
         self.main_window = main_window
-        self.ops.nexus = NexusDownloads(self.organizer, self.data, window=main_window)
+        self.ops.nexus = NexusDownloads(self.organizer, self.data, window=main_window, wait_until=self.wait_until)
         self.server = LocalTransport(self, main_window)
         write_json(self.data / 'session.json', {'version': VERSION, 'host': '127.0.0.1',
                                                'port': self.server.server_port, 'token': self.token,
@@ -299,7 +301,7 @@ class BridgePlugin(mobase.IPluginTool):
                 return receipt
             immediate = action in {'installer_state', 'installer_choose'}
             if not immediate and self.pending.full():
-                raise ValueError('Bridge request queue is full; no work enqueued')
+                raise SubmissionQueueFull('Bridge request queue is full. Nothing was submitted. Wait for the queue to drain before retrying.')
             job = {'job_id': job_id, 'action': action, 'params': params,
                    'created': time.monotonic(), 'status': 'running' if immediate else 'queued'}
             # A persisted mutation claim precedes any native action or enqueue.
@@ -351,6 +353,8 @@ class BridgePlugin(mobase.IPluginTool):
                     raise RuntimeError('Close the current MO2 dialog before modifying mods')
             operation_started = True
             result = self.ops.dispatch(job['action'], job['params'])
+            if job['action'] == 'update_archive':
+                result['job_id'] = job['job_id']
             job.update(status='done', result=result)
         except Exception as error:
             self.fail_job(job, error, phase='operation' if operation_started else 'preflight',

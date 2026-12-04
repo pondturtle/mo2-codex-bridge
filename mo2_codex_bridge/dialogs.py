@@ -8,6 +8,12 @@ from PyQt6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog,
 from .common import digest
 
 
+class _InstallerPreflightRefusal(ValueError):
+    """An installer choice stopped before MO2 processed any input."""
+
+    bridge_failure = {"changes_may_have_occurred": False}
+
+
 def installer_widget(owner):
     active = getattr(owner, 'active_job', None)
     if (not owner.busy or not getattr(owner, 'archive_native_active', False)
@@ -57,18 +63,28 @@ def state(owner):
     return result
 
 
+def _installer_policy_error(owner):
+    if owner.organizer.pluginSetting(owner.name(), 'allow_changes') is False:
+        return 'Changes are disabled in bridge settings'
+    enabled = owner.organizer.pluginSetting(owner.name(), 'enabled')
+    if getattr(owner, 'stopping', False) or (enabled is not None and not enabled):
+        return 'The bridge connection is disabled'
+    active = getattr(owner, 'active_job', None)
+    if not active or owner.organizer.profileName() != active['params'].get('expected_profile'):
+        return 'Profile changed while the installer was open'
+    if getattr(getattr(owner, 'ops', None), 'running', None):
+        return 'Close the game and launched tools before selecting installer options'
+    return None
+
+
 def _authorize(owner, params):
     current = state(owner)
     if (not current['installer_open'] or params.get('dialog_id') != current['dialog_id']
             or params.get('dialog_revision') != current['dialog_revision']):
-        raise ValueError('Installer changed. Read installer_state again before selecting an option.')
-    active = getattr(owner, 'active_job', None)
-    if not active or owner.organizer.profileName() != active['params'].get('expected_profile'):
-        raise ValueError('Profile changed while the installer was open')
-    if owner.organizer.pluginSetting(owner.name(), 'allow_changes') is False:
-        raise ValueError('Changes are disabled in bridge settings')
-    if getattr(getattr(owner, 'ops', None), 'running', None):
-        raise ValueError('Close the game and launched tools before selecting installer options')
+        raise _InstallerPreflightRefusal('Installer changed. Read installer_state again before selecting an option.')
+    error = _installer_policy_error(owner)
+    if error is not None:
+        raise _InstallerPreflightRefusal(error)
     return current
 
 
@@ -81,7 +97,7 @@ def choose(owner, params):
     current = _authorize(owner, params)
     widget = owner.installer_controls.get(params.get('control_id'))
     if widget is None or sip.isdeleted(widget) or not widget.isEnabled() or not widget.isVisible():
-        raise ValueError('Installer control is unavailable')
+        raise _InstallerPreflightRefusal('Installer control is unavailable')
     if isinstance(widget, QAbstractButton):
         desired = params.get('checked')
         if widget.isCheckable():
@@ -110,7 +126,7 @@ def choose(owner, params):
     # never queue a later click against a dialog/revision that may have changed.
     _authorize(owner, params)
     if owner.installer_controls.get(params.get('control_id')) is not widget or sip.isdeleted(widget):
-        raise ValueError('Installer control changed before selection')
+        raise _InstallerPreflightRefusal('Installer control changed before selection')
     if isinstance(widget, QAbstractButton):
         if widget.isCheckable():
             changed = widget.isChecked() != desired
@@ -141,5 +157,9 @@ def accept_quick_install(owner):
     expected = owner.active_job['params'].get('name')
     if (combo is not None and button is not None and combo.currentText() == expected
             and button.isVisible() and button.isEnabled()):
-        choose(owner, {'dialog_id': current['dialog_id'], 'dialog_revision': current['dialog_revision'],
-                       'control_id': str(sip.unwrapinstance(button))})
+        try:
+            choose(owner, {'dialog_id': current['dialog_id'], 'dialog_revision': current['dialog_revision'],
+                           'control_id': str(sip.unwrapinstance(button))})
+        except _InstallerPreflightRefusal:
+            # Leave the native dialog available for the user to cancel.
+            return

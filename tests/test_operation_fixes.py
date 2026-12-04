@@ -3,6 +3,7 @@ import json
 import struct
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import test_bridge
@@ -39,8 +40,25 @@ class OperationFixture(unittest.TestCase):
         self.organizer.pl.isMasterFlagged=lambda name:self.available[name]['master']
         self.organizer.pl.isLightFlagged=lambda name:self.available[name]['light']
         self.organizer.getFileOrigins=lambda name:[self.available[name]['origin']] if name in self.available else ['A','B']
+        self.game_data = self.root / 'game' / 'Data'
+        self.game_data.mkdir(parents=True)
+        (self.game_data / 'Master.esm').write_bytes(plugin_bytes(masters=(), master=True))
+        game = self.organizer.managedGame()
+        game.dataDirectory = lambda: SimpleNamespace(absolutePath=lambda: str(self.game_data))
+        self.organizer.managedGame = lambda: game
+        resolve_path = self.organizer.resolvePath
+        self.organizer.resolvePath = lambda name: (
+            str(self.provider_path(self.available[name]['origin'], name)) if name in self.available else resolve_path(name))
+        (self.root / 'mods/A/Child.esp').write_bytes(plugin_bytes())
         self.ops.refresh=self.refresh
         self.organizer.installMod=self.install
+
+    def provider_path(self, origin, name):
+        if origin == 'Data':
+            return self.game_data / name
+        if origin == 'Overwrite':
+            return self.root / 'overwrite' / name
+        return self.root / 'mods' / origin / name
 
     def refresh(self):
         pl,ml=self.organizer.pl,self.organizer.ml
@@ -48,6 +66,9 @@ class OperationFixture(unittest.TestCase):
         for mod in ml.order:
             if mod not in ml.active: continue
             for name,spec in self.registry.get(mod,{}).items():
+                path = self.provider_path(mod, name)
+                if not path.exists():
+                    path.write_bytes(plugin_bytes(**spec))
                 available[name]={'origin':mod,**spec}
         known=set(pl.order)
         order=[name for name in pl.order if name in available]

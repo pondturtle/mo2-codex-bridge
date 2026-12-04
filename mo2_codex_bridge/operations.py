@@ -3,32 +3,42 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import time
 import uuid
 from pathlib import Path
 
 from .common import VERSION, atomic_write, contained_path, digest, safe_name, write_json
 from .persistence import PluginPersistence
+from .mo2_settings import core_prefix_required
 from .configuration_encoding import decode_configuration
 from .archive_worker import ArchiveVerifier
 from .managed_operations import (create_separator as create_managed_separator,
     install_archive as install_managed_archive, update_archive as update_managed_archive,
     remove_mod as remove_managed_mod, validate_archive)
 from .config_recovery import write_configuration, restore_configuration
-from .order_recovery import read_order_backup, build_restore_plan, revalidate_restore_plan, verify_restore_result, recovery_context
-from .mod_persistence import ModListPersistence
+from .order_recovery import (
+    SKYRIM_SE_FULL_PLUGIN_LIMIT, build_restore_plan, read_order_backup, recovery_context,
+    revalidate_restore_plan, validate_core_plugin_prefix, validate_full_plugin_activations, verify_restore_result,
+)
+from .mod_persistence import MAX_PROFILE_LIST_BYTES, ModListPersistence
+from .planned_profile_state import PROFILE_FILES, check_saved_plugins, keep_profile_files, read_profile_files
+from .prospective_plugins import comparison_mods
 from .native_backups import browse_native_mod_backups
 from .profile_usage import report_mod_profile_usage
 from .optional_plugin_preview import preview_optional_plugin
+from .plugin_identity import plugin_filename_key
 from .replacement_preview import preview_mod_replacement
+from .staged_recovery import inspect_staged_update
 from .mod_change_previews import ModChangePreviews
-from .mod_placement import build_placement
+from .mod_placement import build_placement, ordered_mods, require_same_context
 from .mod_rename import build_rename
 from .log_diagnostics import read_diagnostic_log
 
 READ_ACTIONS = {'status', 'snapshot', 'downloads', 'file_conflict', 'mod_conflicts',
                 'read_config', 'diagnostics', 'backups', 'logs', 'api_capabilities', 'profiles',
                 'native_mod_backups', 'mod_profile_usage', 'preview_mod_change', 'preview_optional_plugin', 'preview_mod_replacement',
+                'inspect_staged_update',
                 'nexus_files', 'nexus_download_status', 'nexus_find_archive'}
 WRITE_ACTIONS = {'create_separator', 'set_mod_priority', 'set_mod_active', 'set_plugin_active',
                  'set_plugin_order', 'install_archive', 'update_archive', 'write_config',
@@ -45,6 +55,9 @@ class Operations:
         self.profile_selector = select_profile
         self.wait_until = wait_until
         self.archive_verifier = ArchiveVerifier(archive_wait_until)
+        self.link_job_backup = None
+        self.recovery_job = None
+        self.write_policy_guard = None
         self.running = set()
         self.nexus = None
         self.mod_previews = ModChangePreviews(self, secrets.token_bytes(32), {
@@ -54,6 +67,10 @@ class Operations:
 
     def is_active(self, name):
         return bool(self.o.modList().state(name) & self.m.ModState.ACTIVE)
+
+    def check_write_policy(self):
+        if self.write_policy_guard is not None:
+            self.write_policy_guard()
 
     def mod(self, name, writable=False):
         mod = self.o.modList().getMod(name)
@@ -118,6 +135,8 @@ class Operations:
                     raise ValueError('Profile or state changed. Read snapshot again before making changes.')
                 if self.running:
                     raise ValueError('Close the game or running MO2-launched tools before changing mods')
+                if action == 'unhide_file':
+                    self._check_unhide_path(p['path'])
                 if action in {'nexus_download', 'nexus_download_retry'}:
                     def before_claim():
                         nonlocal phase, operation_entered
@@ -129,10 +148,15 @@ class Operations:
                     prepared = self.mod_previews.prepare_apply(action, p, before)
                 if prepared is None or not prepared.summary['no_op']:
                     phase = 'backup'
-                    backup = self.data / 'backups' / (time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
+                    root = self.data / 'backups'
+                    if root.is_symlink() or (hasattr(root, 'is_junction') and root.is_junction()):
+                        raise ValueError('Linked recovery backup directory refused')
+                    backup = contained_path(root, time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
                     backup.mkdir(parents=True)
                     backup_created = True
                     write_json(backup / 'before.json', before)
+                    if self.link_job_backup is not None:
+                        self.link_job_backup(backup)
             phase = 'operation'
             operation_entered = True
             if prepared is not None:
@@ -208,6 +232,9 @@ class Operations:
     def preview_mod_replacement(self, p, b):
         return preview_mod_replacement(self, p)
 
+    def inspect_staged_update(self, p, b):
+        return inspect_staged_update(self, p)
+
     def native_mod_backups(self, p, b):
         return browse_native_mod_backups(self.o, p)
 
@@ -258,6 +285,7 @@ class Operations:
                 raise ValueError('Profile or state changed while preparing the Nexus download')
             if self.running:
                 raise ValueError('Close the game or running MO2-launched tools before requesting a download')
+            self.check_write_policy()
 
         return getattr(self.nexus, operation)(p, revalidate=revalidate, before_claim=before_claim)
 
@@ -273,14 +301,38 @@ class Operations:
         return self.nexus.status(p)
 
     def file_conflict(self, p, b):
-        relative = p['path'].replace('\\', '/')
-        contained_path(self.o.overwritePath(), relative)
-        return {'path': relative, 'origins_in_priority_order': list(self.o.getFileOrigins(relative)),
+        path = p['path']
+        contained_path(self.o.overwritePath(), path, existing=True)
+        return self._file_conflict(path.replace('\\', '/'))
+
+    def _file_conflict(self, relative):
+        origins = self.o.getFileOrigins(relative)
+        if isinstance(origins, (str, bytes)) or origins is None:
+            raise ValueError('MO2 reported an invalid file origin list')
+        return {'path': relative, 'origins_in_priority_order': list(origins),
                 'winning_physical_path': self.o.resolvePath(relative),
                 'scope': 'MO2 virtual file origins, including archives when indexed by MO2; not ESP record conflicts'}
 
+    def _conflict_winner(self, relative, origin, resolved):
+        """Check MO2's indexed winner against its reported path, including archive origins."""
+        if not isinstance(resolved, str) or not Path(resolved).is_absolute():
+            return None
+        provider = self.o.modList().getMod(origin)
+        key = origin.lower()
+        if key == 'data' and (provider is None or provider.isForeign()):
+            folder = self.o.managedGame().dataDirectory().absolutePath()
+        elif key == 'overwrite' and (provider is None or provider.isOverwrite()):
+            folder = self.o.overwritePath()
+        elif provider is not None and key not in {'data', 'overwrite'}:
+            folder = provider.absolutePath()
+        else:
+            return None
+        # An archive-backed winner can have this indexed path without a loose file.
+        return origin if Path(resolved) == Path(folder) / relative else None
+
     def mod_conflicts(self, p, b):
-        mod = self.mod(p['mod'])
+        name = p['mod']
+        mod = self.mod(name)
         root = Path(mod.absolutePath())
         maximum = p.get('max_files', 300)
         cursor = p.get('offset', 0)
@@ -288,15 +340,40 @@ class Operations:
             raise ValueError('max_files must be an integer from 1 through 2000')
         if type(cursor) is not int or cursor < 0:
             raise ValueError('offset must be a nonnegative integer')
+        if root.is_symlink() or root.is_junction():
+            raise ValueError('Linked mod folders cannot be inspected for conflicts')
+        foreign = mod.isForeign()
+        active = foreign or mod.isOverwrite() or self.is_active(name)
+        name_key = name.lower()
         files = []
+        uninspected = []
         visited = 0
         more = False
-        for folder, dirs, names in os.walk(root, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if not (Path(folder) / d).is_symlink()
-                             and not (hasattr(Path, 'is_junction') and (Path(folder) / d).is_junction()))
-            for name in sorted(names):
-                path = Path(folder) / name
-                if name.lower() == 'meta.ini' or path.is_symlink() or name.endswith('.mohidden'):
+
+        def skipped_directory(directory, reason):
+            relative = directory.relative_to(root).as_posix() if directory.is_relative_to(root) else '.'
+            uninspected.append({'path': relative, 'kind': 'directory', 'reason': reason})
+
+        def walk_error(error):
+            directory = Path(error.filename) if error.filename is not None else root
+            skipped_directory(directory, 'Directory could not be enumerated')
+
+        for folder, dirs, names in os.walk(root, followlinks=False, onerror=walk_error):
+            safe_dirs = []
+            for name_in_folder in sorted(dirs):
+                directory = Path(folder) / name_in_folder
+                try:
+                    linked = directory.is_symlink() or directory.is_junction()
+                except OSError:
+                    skipped_directory(directory, 'Directory path is unavailable')
+                    continue
+                if linked:
+                    skipped_directory(directory, 'Linked directory was skipped')
+                else:
+                    safe_dirs.append(name_in_folder)
+            dirs[:] = safe_dirs
+            for filename in sorted(names):
+                if filename.lower() == 'meta.ini' or filename.endswith('.mohidden'):
                     continue
                 if visited < cursor:
                     visited += 1
@@ -304,16 +381,60 @@ class Operations:
                 if visited - cursor >= maximum:
                     more = True
                     break
-                relative = path.relative_to(root).as_posix()
-                report = self.file_conflict({'path': relative}, None)
-                if len(report['origins_in_priority_order']) > 1:
-                    files.append(report)
                 visited += 1
+                path = Path(folder) / filename
+                relative = path.relative_to(root).as_posix()
+                try:
+                    contained = contained_path(root, relative, existing=True)
+                    if not stat.S_ISREG(contained.lstat().st_mode):
+                        raise ValueError('The inspected entry is no longer a regular file')
+                except (OSError, ValueError):
+                    uninspected.append({'path': relative, 'reason': 'File path is unsafe or unavailable'})
+                    continue
+                try:
+                    report = self._mod_file_overlap(relative, name_key, active, foreign)
+                except (OSError, ValueError, RuntimeError):
+                    uninspected.append({'path': relative, 'reason': 'MO2 could not report current providers'})
+                    continue
+                if report is not None:
+                    files.append(report)
             if more:
                 break
-        return {'mod': p['mod'], 'conflicts': files, 'scanned': max(0, visited - cursor),
-                'next_offset': visited if more else None,
-                'scope': 'Files physically present in this mod, inspected through MO2 VFS; archive contents not enumerated'}
+        return {'mod': name, 'mod_active': active, 'conflicts': files, 'uninspected': uninspected,
+                'scanned': max(0, visited - cursor), 'next_offset': visited if more else None,
+                'scope': "Loose files in the inspected mod checked against MO2's current virtual file origins, "
+                         'which may include archives'}
+
+    def _mod_file_overlap(self, relative, name_key, active, foreign):
+        report = self._file_conflict(relative)
+        origins = report['origins_in_priority_order']
+        if any(not isinstance(origin, str) or not origin.strip() for origin in origins):
+            raise ValueError('MO2 reported an invalid file origin')
+        providers = {}
+        for origin in origins:
+            providers.setdefault(origin.lower(), origin)
+        in_origins = name_key in providers
+        # Foreign entries can share a physical root with the rest of game Data.
+        if not origins or (foreign and not in_origins):
+            return None
+        other_providers = [origin for key, origin in providers.items() if key != name_key]
+        if not other_providers and active == in_origins:
+            return None
+        winner = self._conflict_winner(relative, origins[0], report['winning_physical_path'])
+        if active != in_origins:
+            relationship = 'unknown'
+            report['reason'] = 'Mod activation and current MO2 origins disagree'
+            if not active and winner is not None and winner.lower() == name_key:
+                winner = None
+        elif not active:
+            relationship = 'inactive_overlap'
+        elif winner is None:
+            relationship = 'unknown'
+            report['reason'] = 'The indexed winner could not be matched to the reported path'
+        else:
+            relationship = 'wins' if winner.lower() == name_key else 'loses'
+        return {**report, 'current_winner': winner, 'relationship': relationship,
+                'inspected_mod_in_origins': in_origins, 'other_providers': other_providers}
 
     def config_path(self, p):
         scope = p.get('scope', 'mod')
@@ -369,64 +490,235 @@ class Operations:
         return self.o.modList().priority(name)
 
     def set_mod_priority(self, p, b):
-        return {'name': p['mod'], 'priority': self.move_mod(p['mod'], p['priority'])}
+        persistence = self._change_modlist_entry(p, b, setting='priority')
+        return {'name': p['mod'], 'priority': p['priority'], **persistence}
 
     def set_mod_active(self, p, b):
-        mod = self.mod(p['mod'], writable=True)
-        if mod.isSeparator() or type(p['active']) is not bool:
-            raise ValueError('Specify a regular mod and a boolean active value')
-        self.o.modList().setActive(p['mod'], p['active'])
-        self.refresh()
-        if self.is_active(p['mod']) != p['active']:
-            raise RuntimeError('MO2 did not apply the requested enabled state')
-        return {'mod': p['mod'], 'active': self.is_active(p['mod'])}
+        persistence = self._change_modlist_entry(p, b, setting='active')
+        return {'mod': p['mod'], 'active': p['active'], **persistence}
+
+    def _routine_write_snapshot(self, params):
+        before = self.snapshot()
+        if (params.get('expected_profile', before['profile']) != before['profile']
+                or params.get('expected_revision', before['revision']) != before['revision']):
+            raise ValueError('MO2 state changed before the profile-list operation')
+        return before
+
+    def _require_routine_profile(self, before):
+        if (self.o.profileName(), self.o.profilePath()) != (before['profile'], before['profile_path']):
+            raise RuntimeError('Profile changed during saved-list verification')
+        if self.running:
+            raise RuntimeError('A game or MO2-launched tool is running')
+
+    def _read_routine_profile_files(self, before, names):
+        return read_profile_files(before['profile_path'], names,
+                                  [len(names) * MAX_PROFILE_LIST_BYTES], file_limit=MAX_PROFILE_LIST_BYTES)
+
+    def _prepare_routine_profile_files(self, before, backup, names, verify):
+        # Native delayed writers may still be catching up with the current
+        # view. Pump events without calling refresh or a setter ourselves.
+        observed, prepared, mismatch = None, None, None
+
+        def matches():
+            nonlocal observed, prepared, mismatch
+            self._require_routine_profile(before)
+            observed = None
+            try:
+                observed = self._read_routine_profile_files(before, names)
+                prepared = verify(observed)
+            except (OSError, ValueError, RuntimeError) as error:
+                mismatch = error
+                return False
+            return True
+
+        matched = matches()
+        if not matched:
+            self.wait_until(matches, 5000)
+            matched = matches()
+        if backup is not None and observed is not None:
+            keep_profile_files(backup / 'saved-profile', observed, file_limit=MAX_PROFILE_LIST_BYTES)
+        if not matched:
+            if observed is None:
+                raise RuntimeError('Saved MO2 profile files cannot be read: ' + str(mismatch)) from mismatch
+            raise RuntimeError('Saved MO2 profile differs from its live state: ' + str(mismatch)) from mismatch
+        return observed, prepared
+
+    def _require_routine_profile_files(self, before, saved, *, check_revision=True):
+        self._require_routine_profile(before)
+        if check_revision and require_same_context(self, before)['revision'] != before['revision']:
+            raise ValueError('MO2 state changed before the native profile-list change')
+        self.check_write_policy()
+        observed = self._read_routine_profile_files(before, saved)
+        changed = [name for name, data in saved.items() if observed[name] != data]
+        if changed:
+            raise RuntimeError('Saved MO2 profile files changed before the native write: ' + ', '.join(changed))
+
+    def _change_modlist_entry(self, p, backup, *, setting):
+        stage = 'preflight'
+        attempted = False
+        try:
+            name, requested = p['mod'], p[setting]
+            mod = self.mod(name, writable=True)
+            before = self._routine_write_snapshot(p)
+            mods = ordered_mods(before)
+            target = next((row for row in mods if row['name'].casefold() == name.casefold()), None)
+            if target is None:
+                raise ValueError('The mod is absent from the current profile order')
+
+            if setting == 'priority' and (type(requested) is not int or not 0 <= requested < len(mods)):
+                raise ValueError('Priority must be an integer within the movable list')
+            if setting == 'active' and (mod.isSeparator() or type(requested) is not bool):
+                raise ValueError('Specify a regular mod and a boolean active value')
+
+            persistence = ModListPersistence(self.o, self.wait_until)
+            stage = 'verify-saved-baseline'
+
+            def verify_before(files):
+                aliases = []
+                comparable = comparison_mods(self, mods, aliases, saved_modlist=files['modlist.txt'])
+                matches, reason = persistence.saved_matches(files['modlist.txt'], comparable)
+                if not matches:
+                    raise ValueError(reason)
+                if 'plugins.txt' in files:
+                    check_saved_plugins(self.o, files, before['plugins'], allow_inactive_unavailable=True)
+                return comparable, aliases
+
+            # MO2 refreshes the plugin list when mod activation changes.
+            game = before['recovery_identity']['game'].casefold()
+            names = PROFILE_FILES if setting == 'active' and game == 'skyrimse' else ('modlist.txt',)
+            files, (planned, aliases) = self._prepare_routine_profile_files(
+                before, backup, names, verify_before)
+            if aliases and backup is not None:
+                write_json(backup / 'metadata-identity-proof.json', {'mod_aliases': aliases})
+            if setting == 'priority':
+                moved = planned.pop(target['priority'])
+                planned.insert(requested, moved)
+                planned = [{**row, 'priority': index} for index, row in enumerate(planned)]
+            else:
+                planned[target['priority']]['active'] = requested
+
+            def facts(rows):
+                # Remote version metadata may change independently of the left pane.
+                return [(row['name'], row['priority'], row['active'], os.path.normcase(os.path.normpath(row['path'])),
+                         row['separator'], row['foreign'], row['overwrite'],
+                         row['display_name'] if row['foreign'] else None) for row in rows]
+
+            expected = facts(planned)
+
+            def check_live():
+                current = ordered_mods(require_same_context(self, before))
+                if facts(current) == expected:
+                    return
+                if aliases:
+                    observed_aliases = []
+                    compared = comparison_mods(self, current, observed_aliases, saved_modlist=files['modlist.txt'])
+                    if all(proof in aliases for proof in observed_aliases) and facts(compared) == expected:
+                        return
+                raise RuntimeError('Observed mod order or enabled states differ from the requested change')
+
+            self._require_routine_profile_files(before, files)
+            if target[setting] != requested:
+                stage = 'set-mod-' + setting
+                attempted = True
+                if setting == 'priority':
+                    self.move_mod(name, requested)
+                else:
+                    self.o.modList().setActive(name, requested)
+                    self._require_routine_profile(before)
+                    self.check_write_policy()
+                    self.refresh()
+            stage = 'verify-mod-save'
+            return persistence.verify(planned, check_live)
+        except Exception as error:
+            error.recovery_details = {'stage': stage, 'changes_may_have_occurred': attempted,
+                                      'automatic_rollback_attempted': False}
+            raise
 
     def plugin_state(self):
         pl = self.o.pluginList()
         return {n: pl.state(n) == self.m.PluginState.ACTIVE for n in pl.pluginNames()}
 
+    def _prepare_routine_plugin_write(self, before, backup):
+        try:
+            files, _ = self._prepare_routine_profile_files(
+                before, backup, PROFILE_FILES[1:],
+                lambda saved: check_saved_plugins(
+                    self.o, saved, before['plugins'], allow_inactive_unavailable=True))
+            self._require_routine_profile_files(before, files)
+        except Exception as error:
+            error.recovery_details = {'stage': 'verify-saved-baseline', 'changes_may_have_occurred': False,
+                                      'automatic_rollback_attempted': False}
+            raise
+        return lambda: self._require_routine_profile_files(before, files, check_revision=False)
+
     def set_plugin_active(self, p, b):
+        before = self._routine_write_snapshot(p)
         pl = self.o.pluginList()
         name = p['plugin']
-        if name not in pl.pluginNames() or type(p['active']) is not bool:
+        visible = list(pl.pluginNames())
+        if name not in visible or type(p['active']) is not bool:
             raise ValueError('Specify an existing plugin and a boolean active value')
-        names = {n.casefold(): n for n in pl.pluginNames()}
+        names = {plugin_filename_key(n): n for n in visible}
+        if len(names) != len(visible):
+            raise ValueError('Current plugin identities are ambiguous')
         if p['active']:
-            inactive = [master for master in pl.masters(name)
-                        if master.casefold() not in names
-                        or pl.state(names[master.casefold()]) != self.m.PluginState.ACTIVE]
+            inactive = []
+            for master in pl.masters(name):
+                matched = names.get(plugin_filename_key(master))
+                if matched is None or pl.state(matched) != self.m.PluginState.ACTIVE:
+                    inactive.append(master)
             if inactive:
                 raise ValueError('Enable required masters first: ' + ', '.join(inactive))
         else:
-            dependents = [n for n in pl.pluginNames() if pl.state(n) == self.m.PluginState.ACTIVE
-                          and name.casefold() in {m.casefold() for m in pl.masters(n)}]
+            key = plugin_filename_key(name)
+            dependents = [n for n in visible if pl.state(n) == self.m.PluginState.ACTIVE
+                          and key in set(map(plugin_filename_key, pl.masters(n)))]
             if dependents:
                 raise ValueError('Disable dependent plugins first: ' + ', '.join(dependents))
         commit = PluginPersistence(self.o, self.m, self.wait_until)
-        if not p['active'] and name.casefold() in commit.primary:
+        if not p['active'] and plugin_filename_key(name) in commit.primary:
             raise ValueError('Primary game plugins cannot be disabled')
         order = sorted(pl.pluginNames(), key=pl.priority)
-        states = self.plugin_state()
-        states[name] = p['active']
+        current_states = self.plugin_state()
+        states = {**current_states, name: p['active']}
+        plugins = [dict(name=plugin, active=current_states[plugin],
+                        light=pl.isLightFlagged(plugin) or pl.hasLightExtension(plugin))
+                   for plugin in order]
+        try:
+            validate_full_plugin_activations(plugins, states)
+        except ValueError as error:
+            error.bridge_failure = {'changes_may_have_occurred': False}
+            raise
+        before_save = self._prepare_routine_plugin_write(before, b)
         pl.setState(name, self.m.PluginState.ACTIVE if p['active'] else self.m.PluginState.INACTIVE)
-        persistence = commit.commit(order, states)
+        persistence = commit.commit(order, states, before_write=before_save)
         return {'plugin': name, 'active': p['active'], **persistence}
 
     def set_plugin_order(self, p, b):
+        before = self._routine_write_snapshot(p)
         pl = self.o.pluginList()
         order = p['plugins']
         if (not isinstance(order, list) or any(not isinstance(n, str) for n in order)
                 or len(order) != len(set(order)) or set(order) != set(pl.pluginNames())):
             raise ValueError('Supply every currently visible plugin exactly once')
-        positions = {name.casefold(): i for i, name in enumerate(order)}
+        positions = {plugin_filename_key(name): i for i, name in enumerate(order)}
+        if len(positions) != len(order):
+            raise ValueError('Current plugin identities are ambiguous')
         for name in order:
-            if any(master.casefold() in positions and positions[master.casefold()] > positions[name.casefold()]
+            if any(positions.get(plugin_filename_key(master), -1) > positions[plugin_filename_key(name)]
                    for master in pl.masters(name)):
                 raise ValueError('A master must load before its dependent: ' + name)
         commit = PluginPersistence(self.o, self.m, self.wait_until)
         states = self.plugin_state()
+        before_save = self._prepare_routine_plugin_write(before, b)
+        if core_prefix_required():
+            try:
+                validate_core_plugin_prefix(order, self.o.managedGame().primaryPlugins())
+            except ValueError as error:
+                error.bridge_failure = {'changes_may_have_occurred': False}
+                raise
         pl.setLoadOrder(order)
-        persistence = commit.commit(order, states)
+        persistence = commit.commit(order, states, before_write=before_save)
         return {'requested': order, 'actual': sorted(pl.pluginNames(), key=pl.priority),
                 'exact_match': True, **persistence}
 
@@ -451,7 +743,17 @@ class Operations:
         self.refresh()
         return {'hidden': p['path'], 'mod': p['mod'], 'scope': 'Shared mod file: affects every profile using this mod'}
 
+    @staticmethod
+    def _check_unhide_path(relative):
+        if not isinstance(relative, str):
+            return
+        target = relative.casefold().removesuffix('.mohidden')
+        if target.endswith(('.esp', '.esm', '.esl')):
+            raise ValueError('Generic unhide would expose a plugin in shared mod storage. '
+                             'Manage ESP/ESM/ESL files in MO2.')
+
     def unhide_file(self, p, b):
+        self._check_unhide_path(p['path'])
         mod = self.mod(p['mod'], writable=True)
         path = contained_path(mod.absolutePath(), p['path'])
         hidden = contained_path(mod.absolutePath(), p['path'] + '.mohidden')
@@ -480,42 +782,69 @@ class Operations:
                                       plugin_origins=self.o.getFileOrigins)
 
             def guard_context():
-                if recovery_context(self.snapshot()) != plan['context']:
+                current = self.snapshot()
+                if recovery_context(current) != plan['context']:
                     raise RuntimeError('Profile or physical context changed during restore; no further setters applied')
                 if self.running:
                     raise RuntimeError('A game or MO2 tool started during restore; no further setters applied')
+                return current
 
             for name, priority in plan['mod_moves']:
+                progress['stage'] = 'restore-mod-priority'
                 guard_context()
-                progress.update(stage='restore-mod-priority', changes_may_have_occurred=True)
+                self.check_write_policy()
+                progress['changes_may_have_occurred'] = True
                 self.move_mod(name, priority)
                 progress['completed_steps'].append({'mod': name, 'priority': priority})
             for name, active in plan['mod_states']:
+                progress['stage'] = 'restore-mod-state'
                 guard_context()
-                progress.update(stage='restore-mod-state', changes_may_have_occurred=True)
+                self.check_write_policy()
+                progress['changes_may_have_occurred'] = True
                 self.o.modList().setActive(name, active)
                 progress['completed_steps'].append({'mod': name, 'active': active})
             if plan['mod_moves'] or plan['mod_states']:
                 progress['stage'] = 'restore-mod-refresh'
                 self.refresh()
             progress['stage'] = 'restore-revalidate'
-            guard_context()
-            revalidate_restore_plan(plan, self.snapshot(),
+            current = guard_context()
+            revalidate_restore_plan(plan, current,
                 plugin_origins=self.o.getFileOrigins,
                 primary_plugins=list(self.o.managedGame().primaryPlugins()))
             commit = PluginPersistence(self.o, self.m, self.wait_until)
             pl = self.o.pluginList()
+            current_states = {item['name']: item['active'] for item in current['plugins']}
+            remaining_active = {name: active and plan['states'][name] for name, active in current_states.items()}
+            progress['stage'] = 'restore-plugin-state'
             guard_context()
-            progress.update(stage='restore-plugin-state', changes_may_have_occurred=True)
+            self.check_write_policy()
+            progress['changes_may_have_occurred'] = True
             pl.setLoadOrder(plan['order'])
+            progress['completed_steps'].append({'plugin_order_setter_returned': True})
+            # Release full slots before using them. Reverse order disables
+            # dependents first; forward order enables masters first.
+            for name in reversed(plan['order']):
+                if current_states[name] and not remaining_active[name]:
+                    guard_context()
+                    self.check_write_policy()
+                    pl.setState(name, self.m.PluginState.INACTIVE)
+                    progress['completed_steps'].append({'plugin': name, 'requested_active': False})
+            progress['stage'] = 'restore-pre-enable'
+            revalidate_restore_plan(plan, guard_context(),
+                plugin_origins=self.o.getFileOrigins,
+                primary_plugins=list(self.o.managedGame().primaryPlugins()),
+                remaining_active=remaining_active)
+            progress['stage'] = 'restore-plugin-state'
             for name in plan['order']:
-                guard_context()
-                pl.setState(name, self.m.PluginState.ACTIVE if plan['states'][name]
-                            else self.m.PluginState.INACTIVE)
+                if plan['states'][name] and not remaining_active[name]:
+                    guard_context()
+                    self.check_write_policy()
+                    pl.setState(name, self.m.PluginState.ACTIVE)
+                    progress['completed_steps'].append({'plugin': name, 'requested_active': True})
             progress['completed_steps'].append({'plugin_order_and_states_applied': True})
             progress['stage'] = 'verify-plugin-save'
             guard_context()
-            persistence = commit.commit(plan['order'], plan['states'])
+            persistence = commit.commit(plan['order'], plan['states'], before_write=self.check_write_policy)
 
             def check_final():
                 guard_context()
@@ -556,20 +885,31 @@ class Operations:
 
     def diagnostics(self, p, b):
         snapshot = self.snapshot()
-        enabled = {x['name'].casefold() for x in snapshot['plugins'] if x['active']}
-        positions = {x['name'].casefold(): x['priority'] for x in snapshot['plugins']}
+        positions = {}
+        duplicates = set()
+        for plugin in snapshot['plugins']:
+            key = plugin_filename_key(plugin['name'])
+            if key in positions:
+                duplicates.add(key)
+            if plugin['active']:
+                positions[key] = plugin['priority']
+            else:
+                positions.setdefault(key, None)
         problems = []
         for plugin in snapshot['plugins']:
             if not plugin['active']:
                 continue
             for master in plugin['masters']:
-                if master.casefold() not in enabled:
+                key = plugin_filename_key(master)
+                if key in duplicates:
+                    problems.append({'type': 'ambiguous_master', 'plugin': plugin['name'], 'master': master})
+                elif positions.get(key) is None:
                     problems.append({'type': 'missing_or_disabled_master', 'plugin': plugin['name'], 'master': master})
-                elif positions[master.casefold()] > plugin['priority']:
+                elif positions[key] > plugin['priority']:
                     problems.append({'type': 'master_loads_after_dependent', 'plugin': plugin['name'], 'master': master})
         full = sum(x['active'] and not x['light'] for x in snapshot['plugins'])
         light = sum(x['active'] and x['light'] for x in snapshot['plugins'])
-        if full > 254:
+        if full > SKYRIM_SE_FULL_PLUGIN_LIMIT:
             problems.append({'type': 'full_plugin_limit', 'count': full})
         if light > 4096:
             problems.append({'type': 'light_plugin_limit', 'count': light})

@@ -1,9 +1,13 @@
 """Offline regressions for shared catalog cooldowns and exact metadata timeouts."""
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -130,6 +134,106 @@ class CooldownTests(unittest.TestCase):
         self.reopen("different-data").request(would_dispatch)
         would_dispatch.assert_called_once()
 
+    def test_already_running_peer_reads_the_active_hold_and_stays_scoped(self):
+        peer = self.reopen()
+        isolated = self.reopen("isolated-data")
+        self.assertEqual(peer.remaining(), 0)
+        self.hold(40)
+        self.mono += 17
+        self.wall += 17
+        self.assertEqual(peer.remaining(), 23)
+        dispatch = Mock()
+        with self.assertRaises(PublicCatalogBackoff) as waited:
+            peer.request(dispatch)
+        self.assertEqual(waited.exception.retry_after_seconds, 23)
+        dispatch.assert_not_called()
+        isolated.request(dispatch)
+        dispatch.assert_called_once()
+        self.mono += 23
+        self.wall += 23
+        self.assertEqual(peer.remaining(), 0)
+        peer.request(dispatch)
+        self.assertEqual(dispatch.call_count, 2)
+
+    def test_a_replacement_can_extend_but_cannot_shorten_a_known_hold(self):
+        peer = self.reopen()
+        self.hold(20)
+        self.assertEqual(peer.remaining(), 20)
+        path = self.gate._path()
+        earlier = path.read_bytes()
+        nexus_catalog.atomic_write(path, earlier.replace(b'"seconds":20', b'"seconds":50'))
+        self.assertEqual(peer.remaining(), 50)
+        nexus_catalog.atomic_write(path, earlier)
+        self.assertEqual(peer.remaining(), 50)
+
+    @unittest.skipUnless(os.name == "nt", "The bridge's shared dispatch uses the Windows mutex")
+    def test_another_process_blocks_dispatch_and_publishes_to_an_existing_peer(self):
+        data = self.root / "process-data"
+        peer = PublicCatalogCooldown(data)
+        signal = self.root / "child-holds-dispatch"
+        release = self.root / "release-child"
+        worker = r"""
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+sys.path.insert(0, sys.argv[1])
+from mo2_codex_bridge.nexus_catalog import PublicCatalogBackoff, PublicCatalogCooldown
+data, signal, release = map(Path, sys.argv[2:])
+def response():
+    signal.write_bytes(b'')
+    deadline = monotonic() + 10
+    while not release.exists() and monotonic() < deadline:
+        sleep(0.01)
+    if not release.exists():
+        raise TimeoutError('No release signal')
+    raise PublicCatalogBackoff(120)
+try:
+    PublicCatalogCooldown(data).request(response)
+except PublicCatalogBackoff:
+    sys.exit(0)
+raise AssertionError('The fixture did not publish its cooldown')
+"""
+        root = str(Path(__file__).resolve().parents[1])
+        with subprocess.Popen([sys.executable, "-B", "-c", worker, root, str(data), str(signal), str(release)],
+                              cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              executable=sys.executable, creationflags=subprocess.CREATE_NO_WINDOW) as child:
+            try:
+                deadline = monotonic() + 8
+                while not signal.exists() and child.poll() is None and monotonic() < deadline:
+                    sleep(0.01)
+                self.assertTrue(signal.exists(), "Child process did not acquire the dispatch mutex")
+                self.assertEqual(peer.remaining(), 0)
+                self.assertFalse(release.exists())
+                dispatch = Mock()
+                with self.assertRaisesRegex(PublicCatalogError, "timed out waiting"):
+                    peer.request(dispatch, timeout=0)
+                with self.assertRaisesRegex(PublicCatalogError, "was canceled"):
+                    peer.request(dispatch, cancelled=lambda: True)
+                dispatch.assert_not_called()
+                release.write_bytes(b'')
+                _out, error = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0, error)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        with self.assertRaises(PublicCatalogBackoff) as waited:
+            peer.request(dispatch)
+        self.assertGreaterEqual(waited.exception.retry_after_seconds, 110)
+        dispatch.assert_not_called()
+
+    def test_same_directory_peer_rejects_malformed_record_then_recovers(self):
+        peer = self.reopen()
+        path = self.gate._path()
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'{"scope":"invalid"}')
+        dispatch = Mock()
+        with self.assertRaisesRegex(PublicCatalogError, "could not be verified"):
+            peer.request(dispatch)
+        dispatch.assert_not_called()
+        path.unlink()
+        peer.request(dispatch)
+        dispatch.assert_called_once()
+
     def test_wall_clock_jump_cannot_shorten_the_hold(self):
         self.hold(40)
         self.mono += 1
@@ -161,13 +265,18 @@ class CooldownTests(unittest.TestCase):
         with patch.object(nexus_catalog, "atomic_write", side_effect=replace_before_check):
             reopened = self.reopen()
         self.assertEqual(path.read_bytes(), external)
-        self.assertEqual(reopened.remaining(), 20)
+        self.assertEqual(reopened.remaining(), 99)
         self.mono += 20
+        self.wall += 20
         dispatch = Mock()
-        with self.assertRaisesRegex(PublicCatalogError, "could not be verified"):
+        with self.assertRaises(PublicCatalogBackoff) as waited:
             reopened.request(dispatch)
+        self.assertEqual(waited.exception.retry_after_seconds, 79)
         dispatch.assert_not_called()
-        self.assertEqual(self.reopen().remaining(), 99)
+        self.mono += 79
+        self.wall += 79
+        reopened.request(dispatch)
+        dispatch.assert_called_once()
 
     def test_unreadable_or_failed_persistence_will_not_dispatch(self):
         dispatch = Mock()

@@ -71,6 +71,9 @@ class RelocationTests(TestCase):
         wait = self.start(43)
         self.assertEqual(wait["reason"], "downloads_relocation_checking")
         self.assertEqual(wait["previous_download_id"], self.original)
+        self.assertEqual(wait["next_read_only_check"], {"action": "snapshot", "params": {}})
+        self.assertFalse(wait["new_download_submitted"])
+        self.assertNotIn("download_id", wait)
         self.assert_preserved()
         self.now += 6
         return self.start(43)

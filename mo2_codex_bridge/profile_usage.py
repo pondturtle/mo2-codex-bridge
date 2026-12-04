@@ -10,6 +10,8 @@ import stat
 from itertools import islice
 from pathlib import Path
 
+from .plugin_identity import plugin_filename_key
+
 MAX_PROFILES = 128
 MAX_PROFILE_ENTRIES = 256
 MAX_MODLIST_BYTES = 2 * 1024 * 1024
@@ -62,27 +64,29 @@ def _signature(value):
             value.st_mtime_ns, value.st_nlink)
 
 
-def _read_saved(path, budget):
+def _read_saved(path, budget, *, file_limit=None):
+    if file_limit is None:
+        file_limit = MAX_MODLIST_BYTES
     before = _safe_stat(path)
     if before.st_nlink != 1:
-        raise ValueError('Saved modlist hard links are not read')
-    if before.st_size > MAX_MODLIST_BYTES:
-        raise ValueError('Saved modlist exceeds the per-file size limit')
+        raise ValueError('Saved profile file has hard links: ' + path.name)
+    if before.st_size > file_limit:
+        raise ValueError('Saved profile file exceeds the per-file size limit: ' + path.name)
     if before.st_size > budget[0]:
-        raise ValueError('Saved modlist exceeds the remaining total read budget')
+        raise ValueError('Saved profile file exceeds the remaining total read budget: ' + path.name)
     # A bounded read, followed by handle/path identity and metadata checks. These
     # are observations, not a lock or an atomic snapshot against other writers.
     with path.open('rb') as stream:
         opened = os.fstat(stream.fileno())
         if opened.st_nlink != 1 or _signature(opened) != _signature(before):
-            raise ValueError('Saved modlist changed before it could be read')
-        data = stream.read(min(MAX_MODLIST_BYTES, budget[0]) + 1)
+            raise ValueError('Saved profile file changed before it could be read: ' + path.name)
+        data = stream.read(min(file_limit, budget[0]) + 1)
         budget[0] -= len(data)
         after_handle = os.fstat(stream.fileno())
     after_path = _safe_stat(path)
     if (len(data) != before.st_size or _signature(after_handle) != _signature(before)
             or _signature(after_path) != _signature(before)):
-        raise ValueError('Saved modlist changed while being read')
+        raise ValueError('Saved profile file changed while being read: ' + path.name)
     return data
 
 
@@ -156,7 +160,7 @@ def _current_plugins(ops, target, root):
         _safe_stat(root, directory=True)
         pl = ops.o.pluginList()
         names = _bounded(pl.pluginNames(), MAX_PLUGINS, 'Visible plugin inventory')
-        if len({name.casefold() for name in names}) != len(names):
+        if len(set(map(plugin_filename_key, names))) != len(names):
             raise ValueError('Visible plugin identities are ambiguous')
         active = []
         for name in names:
@@ -170,7 +174,7 @@ def _current_plugins(ops, target, root):
                 masters = _bounded(pl.masters(name), MAX_PLUGINS, 'Active plugin masters')
                 if not all(_plain_name(master) for master in masters):
                     raise ValueError('Invalid active plugin master name')
-                facts[name] = {'master_keys': {master.casefold() for master in masters},
+                facts[name] = {'master_keys': set(map(plugin_filename_key, masters)),
                                'origin': str(pl.origin(name))}
             except Exception as error:
                 result['unknown'].append({'plugin': str(name), 'reason': str(error)})
@@ -193,7 +197,7 @@ def _current_plugins(ops, target, root):
                 if not winner_matches:
                     continue
                 _safe_stat(Path(winner))
-                dependents = [other for other in reverse_masters.get(name.casefold(), []) if other != name]
+                dependents = [other for other in reverse_masters.get(plugin_filename_key(name), []) if other != name]
                 if len(provided) >= MAX_REPORTED_PLUGINS:
                     raise ValueError('Provided active plugins exceed the response limit')
                 provided.append({'name': name, 'active': True, 'native_origin': facts[name]['origin'],

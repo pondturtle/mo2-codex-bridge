@@ -118,6 +118,35 @@ class NativeInsertionTests(base.OperationFixture):
             setter.assert_not_called()
         self.assertEqual(self.organizer.pl.order,changed)
 
+    def test_revocation_before_corrective_order_preserves_native_order(self):
+        write_record = managed.write_json
+        allowed = True
+
+        def check_permission():
+            if not allowed:
+                raise RuntimeError('Changes are disabled in MO2 Codex Bridge settings')
+
+        def revoke_after_record(path, data):
+            nonlocal allowed
+            result = write_record(path, data)
+            if Path(path).name == 'activation-order-plan.json':
+                allowed = False
+            return result
+
+        self.ops.write_policy_guard = check_permission
+        with (mock.patch.object(managed, 'write_json', side_effect=revoke_after_record),
+              mock.patch.object(self.organizer.pl, 'setLoadOrder', wraps=self.organizer.pl.setLoadOrder) as setter,
+              self.assertRaisesRegex(RuntimeError, 'Changes are disabled') as caught):
+            self.install_change(active=True)
+        setter.assert_not_called()
+        self.assertFalse(allowed)
+        self.assertTrue(self.native_refresh_applied)
+        self.assertEqual(self.organizer.pl.order, self.native_repaired_order)
+        self.assertTrue(self.ops.is_active('New version'))
+        failure = caught.exception.bridge_failure
+        self.assertTrue(failure['changes_may_have_occurred'])
+        self.assertFalse(failure['recovery_details']['automatic_rollback_attempted'])
+
     def test_external_new_header_edit_before_setter_is_preserved(self):
         original=managed.write_json
         edited=[]

@@ -8,6 +8,7 @@ from unicodedata import category, normalize
 from urllib.parse import unquote
 
 from .nexus_archive import _file_info, _read_handle, _root
+from .mo2_settings import instance_directory as _instance_directory
 
 
 _LOG_NAME = "mo_interface.log"
@@ -35,15 +36,6 @@ _LOCAL_PATH = re.compile(r"(?:^|[^a-z0-9])[a-z]:[\\/]|\\\\|(?<!:)//"
                          r"|(?<!\w)[\w.-]+\\(?=\w)")
 _EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}")
 _OPAQUE = re.compile(r"[a-zA-Z0-9_.+/=~-]{28,}")
-
-
-def _instance_directory():
-    # MO2's setup and its native “Open logs folder” action use the same
-    # QApplication property. Read it at request time without a fallback.
-    from PyQt6.QtCore import QCoreApplication
-
-    application = QCoreApplication.instance()
-    return application.property("dataPath") if application is not None else None
 
 
 def _identity(info):

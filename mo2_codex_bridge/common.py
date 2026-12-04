@@ -6,10 +6,16 @@ import re
 import tempfile
 from pathlib import Path
 
-VERSION = '0.1.3-local.9-candidate.10'
+VERSION = '0.2.0'
 TEXT_EXTENSIONS = {'.ini', '.json', '.toml', '.xml', '.txt', '.yaml', '.yml', '.cfg'}
 PROTECTED = {'meta.ini', 'modlist.txt', 'plugins.txt', 'loadorder.txt', 'archives.txt',
              'lockedorder.txt', 'settings.ini', 'modorganizer.ini'}
+_INVALID_WINDOWS_NAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_DEVICES = {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(10)),
+                    *(f'LPT{i}' for i in range(10))}
+_EXISTING_WINDOWS_DEVICES = _WINDOWS_DEVICES | {
+    'CONIN$', 'CONOUT$', *(prefix + digit for prefix in ('COM', 'LPT') for digit in '\u00b9\u00b2\u00b3'),
+}
 
 
 def digest(data):
@@ -40,17 +46,38 @@ def write_json(path, value):
 def safe_name(value):
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError('A nonempty name without surrounding whitespace is required')
-    if len(value) > 150 or re.search(r'[<>:"/\\|?*\x00-\x1f]', value) or value.endswith(('.', ' ')):
+    if len(value) > 150 or _INVALID_WINDOWS_NAME_CHARACTERS.search(value) or value.endswith(('.', ' ')):
         raise ValueError('Invalid Windows folder name')
-    if value.split('.')[0].upper() in {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(10)), *(f'LPT{i}' for i in range(10))}:
+    if value.split('.')[0].upper() in _WINDOWS_DEVICES:
         raise ValueError('Reserved Windows folder name')
     if value in {'.', '..'}:
         raise ValueError('Invalid folder name')
     return value
 
 
-def contained_path(root, relative, *, text_only=False):
-    """Reject traversal, alternate data streams, symlinks and Windows junctions."""
+def _validate_existing_component(value):
+    if _INVALID_WINDOWS_NAME_CHARACTERS.search(value):
+        raise ValueError('Invalid Windows file name')
+    if value.split('.', 1)[0].strip(' ').upper() in _EXISTING_WINDOWS_DEVICES:
+        raise ValueError('Reserved Windows file name')
+    try:
+        units = len(value.encode('utf-16-le')) // 2
+    except UnicodeEncodeError as error:
+        raise ValueError('Invalid Unicode in Windows file name') from error
+    if units > 255:
+        raise ValueError('Windows file name exceeds 255 UTF-16 code units')
+
+
+def safe_existing_name(value):
+    """Validate a single existing Windows leaf without looking up a path."""
+    if not isinstance(value, str) or not value or value in {'.', '..'} or value.endswith(('.', ' ')):
+        raise ValueError('Invalid Windows file name')
+    _validate_existing_component(value)
+    return value
+
+
+def contained_path(root, relative, *, text_only=False, existing=False):
+    """Contain a relative path, with existing-name rules for read-only VFS queries."""
     root = Path(root).resolve()
     if not isinstance(relative, str) or not relative:
         raise ValueError('A relative file path is required')
@@ -60,8 +87,9 @@ def contained_path(root, relative, *, text_only=False):
     parts = normalized.split('/')
     if any(p in {'', '.', '..'} or p.endswith((' ', '.')) for p in parts):
         raise ValueError('Invalid relative path')
+    validate_component = _validate_existing_component if existing and not text_only else safe_name
     for part in parts:
-        safe_name(part)
+        validate_component(part)
     candidate = root.joinpath(*parts)
     check = root
     for part in parts:

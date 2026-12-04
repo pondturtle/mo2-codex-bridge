@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 
 from .common import contained_path, safe_name
-from .order_recovery import validate_plugin_state
+from .optional_plugin_preview import _provider, _verify_provider_location
+from .order_recovery import SKYRIM_SE_FULL_PLUGIN_LIMIT, validate_plugin_state
+from .plugin_identity import plugin_filename_key
 from .nexus_archive import _stable_read
-from .profile_usage import _bounded, _plain_name, _safe_stat
+from .profile_usage import _bounded, _lexical, _plain_name, _safe_stat
 
 _SUFFIXES = {'.esp','.esm','.esl'}
 
@@ -109,9 +111,9 @@ def read_headers(ops, name, *, preview=False):
                 if length!=8:
                     raise ValueError('Invalid master DATA size: ' + path.name)
                 pending_master = False
-        if hedr!=1 or pending_master or extended is not None or len({master.casefold() for master in masters})!=len(masters):
+        if hedr!=1 or pending_master or extended is not None or len(set(map(plugin_filename_key, masters)))!=len(masters):
             raise ValueError('Incomplete or ambiguous new plugin header: ' + path.name)
-        key = path.name.casefold()
+        key = plugin_filename_key(path.name)
         if key in result:
             raise ValueError('Duplicate case-insensitive new plugin identity')
         result[key]={'name':path.name,'origin':name,'masters':masters,
@@ -195,9 +197,95 @@ def provider_identity(plugin, mods, resolver=None):
 
 
 def facts(plugin, mods, resolver=None):
-    return {'name':plugin['name'].casefold(),**provider_identity(plugin,mods,resolver),
-            'masters':sorted(master.casefold() for master in plugin['masters']),
+    return {'name':plugin_filename_key(plugin['name']),**provider_identity(plugin,mods,resolver),
+            'masters':sorted(map(plugin_filename_key, plugin['masters'])),
             'master':plugin['master'],'light':plugin['light']}
+
+
+def _managed_provider_folder(organizer, mod):
+    if not _plain_name(mod['name']) or mod['foreign'] or mod['overwrite'] or mod['separator']:
+        raise ValueError('The reported provider is not a regular managed mod')
+    path = Path(mod['path'])
+    expected = Path(organizer.modsPath()) / mod['name']
+    if not path.is_absolute() or not expected.is_absolute() or _lexical(path) != _lexical(expected):
+        raise ValueError('The reported provider does not match the configured Mods folder')
+    return expected
+
+
+def activation_provider_keys(ops, mods, original, identities, headers, previous):
+    """Find existing names an activation or deactivation could affect."""
+    keys = set(headers) & original.keys()
+    if previous is not None:
+        old_key = previous.casefold()
+        keys.update(key for key, row in identities.items() if row['origin'] == old_key)
+        # A stale origin can name a different winner for a file physically in
+        # the retiring mod, including one omitted by the incoming archive.
+        old = next((row for row in mods if row['name'].casefold() == old_key), None)
+        if old is None:
+            raise ValueError('The retiring mod is absent from the activation snapshot')
+        expected = _managed_provider_folder(ops.o, old)
+        _safe_stat(expected, directory=True)
+        root_keys = set(plugin_filename_key(entry.name)
+                        for entry in _bounded(expected.iterdir(), 4096, 'Retiring mod root entries'))
+        keys.update(root_keys & original.keys())
+    return sorted(keys)
+
+
+def activation_providers(ops, original, identities, mods, keys):
+    if not keys:
+        return {}
+    organizer = ops.o
+    plugin_list = organizer.pluginList()
+    mod_rows = {row['name'].casefold(): row for row in mods}
+    result = {}
+    for key in keys:
+        plugin = original[key]
+        name, raw_origin = plugin['name'], plugin['origin'].casefold()
+        proved_origin = identities[key]['origin']
+
+        def origin_key(origin):
+            # provider_identity has already required physical path proof for
+            # the cached alias. Accept either spelling for this provider only.
+            folded = origin.casefold()
+            return proved_origin if folded == raw_origin else folded
+
+        evidence = _provider(organizer, plugin_list, name, origin_key=origin_key)
+        if evidence['status'] == 'observed':
+            try:
+                if origin_key(evidence['reported_winner']) != proved_origin:
+                    raise ValueError('The current provider differs from the plugin snapshot')
+                mod = mod_rows.get(proved_origin)
+                if proved_origin == 'data' and mod is None:
+                    folder = Path(organizer.managedGame().dataDirectory().absolutePath())
+                elif proved_origin == 'overwrite' and (mod is None or mod['overwrite']):
+                    folder = Path(organizer.overwritePath())
+                elif mod is not None and mod['active'] is True and proved_origin not in {'data', 'overwrite'}:
+                    folder = _managed_provider_folder(organizer, mod)
+                else:
+                    raise ValueError('The reported provider is unknown or disabled')
+                _verify_provider_location(folder, name, evidence['resolved_path'])
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+                evidence.update(status='unknown', reason=str(error), same_name_alternatives=None)
+        result[key] = evidence
+    return result
+
+
+def _require_activation_providers(ops, original, identities, mods, keys):
+    for key, evidence in activation_providers(ops, original, identities, mods, keys).items():
+        if evidence['status'] != 'observed':
+            raise ValueError('MO2 did not establish the current winning file for ' + original[key]['name']
+                             + '. ' + evidence['reason'])
+
+
+def verify_activation_providers(ops, snapshot, keys):
+    if not keys:
+        return
+    mods = comparison_mods(ops, snapshot['mods'])
+    original = _inventory(snapshot['plugins'])
+    if not set(keys) <= original.keys():
+        raise ValueError('An affected plugin disappeared before activation verification')
+    identities = {key: provider_identity(original[key], mods, ops.o.resolvePath) for key in keys}
+    _require_activation_providers(ops, original, identities, mods, keys)
 
 
 def _activation_order(expected, existing_order, primary):
@@ -257,16 +345,25 @@ def _activation_order(expected, existing_order, primary):
     return result
 
 
+def _inventory(plugins):
+    rows = {plugin_filename_key(item['name']): item for item in plugins}
+    if len(rows) != len(plugins):
+        raise ValueError('Current plugin identities are ambiguous')
+    return rows
+
+
 def plan_activation(ops, before, current, new_name, headers, *, disabling=None, target_priority=None):
-    original = {item['name'].casefold():item for item in before['plugins']}
+    original = _inventory(before['plugins'])
     expected = {key:{**facts(item,before['mods'],ops.o.resolvePath),'active':item['active']} for key,item in original.items()}
+    provider_keys = activation_provider_keys(ops, before['mods'], original, expected, headers, disabling)
+    _require_activation_providers(ops, original, expected, before['mods'], provider_keys)
     mod_order = [item['name'].casefold() for item in sorted(current['mods'],key=lambda item:item['priority'])]
     if target_priority is not None:
         mod_order.remove(new_name.casefold())
         mod_order.insert(target_priority,new_name.casefold())
     priorities = {name:index for index,name in enumerate(mod_order)}
     new_priority = priorities[new_name.casefold()]
-    primary = {name.casefold() for name in ops.o.managedGame().primaryPlugins()}
+    primary = set(map(plugin_filename_key, ops.o.managedGame().primaryPlugins()))
     disabled = disabling.casefold() if disabling else None
     old_owned = {key for key,item in expected.items() if item['origin']==disabled}
     if old_owned-set(headers):
@@ -288,6 +385,12 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
         if old is not None and key in primary:
             raise ValueError('New contents would replace a visible primary plugin provider')
         expected[key]={**facts(header,current['mods'],ops.o.resolvePath),'active':old['active'] if old is not None else None}
+    # Newly visible plugins may be enabled by MO2. Budget slots for those
+    # plugins before any native activation, including the both-enabled stage.
+    full_count = sum(item['active'] is not False and not item['light'] for item in expected.values())
+    if full_count > SKYRIM_SE_FULL_PLUGIN_LIMIT:
+        raise ValueError(f'Prospective activation would use {full_count} full plugins '
+                         f'(Skyrim SE limit {SKYRIM_SE_FULL_PLUGIN_LIMIT})')
     # A new plugin's native enabled default is not assumed. Require safe masters
     # even if MO2 elects to enable it; existing named-plugin states must persist.
     for key,item in expected.items():
@@ -309,11 +412,11 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
         complete.add(name)
     for name in expected:
         visit(name)
-    existing_order = [item['name'].casefold() for item in sorted(before['plugins'],key=lambda item:item['priority'])]
+    existing_order = [plugin_filename_key(item['name']) for item in sorted(before['plugins'],key=lambda item:item['priority'])]
     order = _activation_order(expected,existing_order,primary)
     return {'expected':expected,'existing_order':existing_order,'order':order,
             'introduced':sorted(set(expected)-set(existing_order)),
-            'headers':headers,'new_mod':new_name}
+            'headers':headers,'new_mod':new_name,'provider_keys':provider_keys}
 
 
 def native_relationship_order(plan, iterator_order, primary, raw_plugins):
@@ -323,10 +426,10 @@ def native_relationship_order(plan, iterator_order, primary, raw_plugins):
     priority fields. Only newly discovered names use that order as a seed;
     all existing priorities come from the immutable preactivation snapshot.
     """
-    iterator = [name.casefold() for name in iterator_order]
+    iterator = list(map(plugin_filename_key, iterator_order))
     expected = plan['expected']
-    raw = {item['name'].casefold():item for item in raw_plugins}
-    exact = {item['name']:item['name'].casefold() for item in raw_plugins}
+    raw = {plugin_filename_key(item['name']):item for item in raw_plugins}
+    exact = {item['name']:plugin_filename_key(item['name']) for item in raw_plugins}
     if len(raw) != len(raw_plugins) or set(raw) != set(expected):
         raise RuntimeError('Native raw plugin facts differ from activation inventory')
     if len(iterator) != len(set(iterator)) or set(iterator) != set(expected):
@@ -335,7 +438,7 @@ def native_relationship_order(plan, iterator_order, primary, raw_plugins):
     if len(seed) != len(set(seed)) or not set(plan['existing_order']) <= set(seed) <= set(expected):
         raise RuntimeError('Native relationship seed differs from the preflight inventory')
     order = seed + [name for name in iterator if name not in seed]
-    primary = {name.casefold() for name in primary}
+    primary = set(map(plugin_filename_key, primary))
     def master_like(name):
         return expected[name]['master'] or name.endswith('.esl')
     def move(name, requested):
@@ -380,14 +483,14 @@ def native_relationship_order(plan, iterator_order, primary, raw_plugins):
 
 def verify_activation(ops, plan, current, *, before_order_commit=False):
     current_mods = comparison_mods(ops,current['mods'])
-    actual = {item['name'].casefold():item for item in current['plugins']}
+    actual = _inventory(current['plugins'])
     if set(actual)!=set(plan['expected']):
         raise RuntimeError('Observed plugin inventory differs from prospective activation proof')
     order = [item['name'] for item in sorted(current['plugins'],key=lambda item:item['priority'])]
     if before_order_commit:
         if not plan['introduced']:
             raise RuntimeError('Order repair requires newly introduced plugin identities')
-    elif [name.casefold() for name in order] != plan['order']:
+    elif list(map(plugin_filename_key, order)) != plan['order']:
         raise RuntimeError('Plugin order differs from the preflight insertion plan')
     for key,wanted in plan['expected'].items():
         item = actual[key]
@@ -395,6 +498,8 @@ def verify_activation(ops, plan, current, *, before_order_commit=False):
             raise RuntimeError('Observed plugin provider/header differs from prospective proof: '+item['name'])
         if wanted['active'] is not None and item['active']!=wanted['active']:
             raise RuntimeError('Existing plugin activation changed during archive operation: '+item['name'])
+    keys = plan['provider_keys']
+    _require_activation_providers(ops, actual, plan['expected'], current_mods, keys)
     desired = [actual[name]['name'] for name in plan['order']]
     validate_plugin_state(current['plugins'],desired,{item['name']:item['active'] for item in current['plugins']},
                           list(ops.o.managedGame().primaryPlugins()),order)

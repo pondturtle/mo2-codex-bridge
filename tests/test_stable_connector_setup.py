@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('stable_connector_setup_under_test', ROOT / 'setup.py')
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
-NEWER_VERSION = '0.1.3-local.999-candidate.1'
+major, minor, patch_number = setup.VERSION.split('-', 1)[0].split('.')
+NEWER_VERSION = f'{major}.{minor}.{int(patch_number) + 1}-local.1-candidate.1'
 
 
 class StableConnectorTests(unittest.TestCase):
@@ -273,7 +274,7 @@ class StableConnectorTests(unittest.TestCase):
         before = self.server.read_bytes()
         component = self.mo2 / 'plugins/mo2_codex_bridge'
         original = setup.component_state(component, self.mo2)
-        next_version = '0.1.3-local.999-candidate.1'
+        next_version = NEWER_VERSION
         release = self.make_release('candidate while MO2 opens', version=next_version)
         replace = setup.os.replace
         opened = False
@@ -305,7 +306,7 @@ class StableConnectorTests(unittest.TestCase):
         backup = self.root / 'externally parked component'
         external_id = None
         before = self.server.read_bytes()
-        release_version = '0.1.3-local.999-candidate.1'
+        release_version = NEWER_VERSION
         release = self.make_release('updated release', version=release_version)
         install = setup.install
 

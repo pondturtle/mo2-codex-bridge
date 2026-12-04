@@ -14,7 +14,7 @@ class ArchiveBridgeLifecycleTests(unittest.TestCase):
     def setUp(self):
         source = ast.parse((ROOT / "mo2_codex_bridge/plugin.py").read_text(encoding="utf-8"))
         plugin = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "BridgePlugin")
-        selected = {"archive_before_native", "archive_installer", "stop"}
+        selected = {"before_native_write", "archive_installer", "stop"}
         methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in selected]
         fixture_class = ast.ClassDef(name="TestPlugin", bases=[], keywords=[], body=methods, decorator_list=[])
         fixture = ast.fix_missing_locations(ast.Module(body=[fixture_class], type_ignores=[]))
@@ -30,7 +30,7 @@ class ArchiveBridgeLifecycleTests(unittest.TestCase):
         self.owner.organizer = SimpleNamespace(pluginSetting=Mock(return_value=True))
 
     def test_revoked_permission_or_unrelated_modal_prevents_native_handoff(self):
-        self.owner.archive_before_native()
+        self.owner.before_native_write()
         self.owner.organizer.pluginSetting.return_value = False
         with self.assertRaisesRegex(RuntimeError, "disabled in MO2"):
             with self.owner.archive_installer():
@@ -39,10 +39,10 @@ class ArchiveBridgeLifecycleTests(unittest.TestCase):
         self.owner.organizer.pluginSetting.return_value = True
         self.modal.return_value = object()
         with self.assertRaisesRegex(RuntimeError, "Close the current MO2 dialog"):
-            self.owner.archive_before_native()
+            self.owner.before_native_write()
         self.owner.isActive.return_value = False
         with self.assertRaisesRegex(RuntimeError, "connection stopped"):
-            self.owner.archive_before_native()
+            self.owner.before_native_write()
 
     def test_native_scope_releases_old_dialog_controls_on_failure(self):
         with self.assertRaisesRegex(RuntimeError, "fixture install failure"):

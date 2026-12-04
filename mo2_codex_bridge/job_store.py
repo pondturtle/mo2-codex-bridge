@@ -7,6 +7,7 @@ never as executable work. The on-disk ledger is intentionally not RAM bounded.
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import MutableMapping
@@ -21,6 +22,11 @@ READ_TTL = 300
 MUTATION_TTL = 1800
 CACHE_BYTES = 8 * 1024 * 1024
 RECEIPT_BYTES = 128 * 1024
+_BACKUP_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{8}")
+
+
+class SubmissionQueueFull(ValueError):
+    """The request ID was checked and no job was reserved."""
 
 
 def request_fingerprint(action, params):
@@ -98,6 +104,9 @@ class JobStore(MutableMapping):
                 or not isinstance(value.get("action"), str)
                 or value.get("state") not in {"claimed", "terminal"}):
             raise ValueError("Mutation receipt identity is invalid; refusing request ID reuse")
+        if "backup_id" in value and (
+                not isinstance(value["backup_id"], str) or not _BACKUP_ID.fullmatch(value["backup_id"])):
+            raise ValueError("Mutation receipt backup ID is invalid; refusing request ID reuse")
         if value["state"] == "terminal":
             outcome = value.get("outcome")
             if (not isinstance(outcome, dict) or outcome.get("job_id") != job_id
@@ -117,10 +126,18 @@ class JobStore(MutableMapping):
                 return dict(receipt["outcome"], _fingerprint=receipt["fingerprint"], _mutation=True)
             # No running job is recreated after a restart. New clients surface
             # this unknown state before attempting any installer interaction.
-            recovery = receipt.get("recovery", {})
+            recovery = dict(receipt.get("recovery", {}))
+            message = "This mutation has no durable terminal receipt. Inspect recovery backups and audit; do not resubmit."
+            if "backup_id" in receipt:
+                try:
+                    self._verify_backup_link(receipt)
+                except (OSError, ValueError):
+                    recovery.pop("backup_id", None)
+                    message = "This mutation has no durable terminal receipt and its backup link cannot be verified. Do not resubmit."
+                else:
+                    recovery["backup_id"] = receipt["backup_id"]
             return {**recovery, "job_id": job_id, "action": receipt["action"], "status": "unknown",
-                    "pending": True, "recovery_required": True,
-                    "message": "This mutation has no durable terminal receipt. Inspect recovery backups and audit; do not resubmit.",
+                    "pending": True, "recovery_required": True, "message": message,
                     "_fingerprint": receipt["fingerprint"], "_mutation": True}
 
     def lookup(self, job_id, action, params):
@@ -152,6 +169,58 @@ class JobStore(MutableMapping):
                     raise OSError("Mutation claim readback failed; no work enqueued")
             self.cache[job["job_id"]] = job
 
+    def _backup_link_path(self, backup_id):
+        root = self.root.parent / "backups"
+        if not _BACKUP_ID.fullmatch(backup_id) or root.is_symlink() or (
+                hasattr(root, "is_junction") and root.is_junction()):
+            raise ValueError("Invalid recovery backup path")
+        return contained_path(root, f"{backup_id}/job.json")
+
+    @staticmethod
+    def _backup_link_bytes(receipt):
+        link = {key: receipt[key] for key in ("schema", "job_id", "action", "backup_id")}
+        return json.dumps(link, sort_keys=True).encode("utf-8")
+
+    def _verify_backup_link(self, receipt):
+        path = self._backup_link_path(receipt["backup_id"])
+        expected = self._backup_link_bytes(receipt)
+        if not path.is_file():
+            raise OSError("Recovery backup link readback failed")
+        with path.open("rb") as stream:
+            if stream.read(len(expected) + 1) != expected:
+                raise OSError("Recovery backup link readback failed")
+
+    def link_backup(self, job, backup):
+        """Persist both identities before dispatch permits a native change."""
+        with self.lock:
+            job_id = job["job_id"]
+            if self.cache.get(job_id) is not job or job["status"] != "running" or not job["_mutation"]:
+                raise ValueError("Only the active mutation may link a recovery backup")
+            prior = self._read(job_id)
+            if (prior is None or prior["state"] != "claimed" or "backup_id" in prior
+                    or prior["action"] != job["action"] or prior["fingerprint"] != job["_fingerprint"]):
+                raise ValueError("Mutation claim changed before the recovery backup was linked")
+            reverse_path = self._backup_link_path(backup.name)
+            if reverse_path.parent != backup.resolve():
+                raise ValueError("Recovery backup is outside the expected directory")
+            linked = dict(prior, backup_id=backup.name)
+            # A crash between these writes happens before any native change.
+            with reverse_path.open("xb") as stream:
+                stream.write(self._backup_link_bytes(linked))
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            def guard():
+                self._verify_backup_link(linked)
+                if self._read(job_id) != prior:
+                    raise ValueError("Mutation claim changed during recovery link staging")
+
+            raw = json.dumps(linked, sort_keys=True).encode("utf-8")
+            atomic_write(self._file(job_id), raw, before_replace=guard)
+            if self._read(job_id) != linked:
+                raise OSError("Mutation receipt backup link readback failed")
+            self._verify_backup_link(linked)
+
     def complete(self, job):
         with self.lock:
             if job.get("status") not in TERMINAL:
@@ -172,7 +241,8 @@ class JobStore(MutableMapping):
                         result = job.get("result", {})
                         summary = {"job_id": job["job_id"], "action": job["action"],
                                    "status": "unknown", "pending": True, "recovery_required": True,
-                                   "backup_id": details.get("backup_id") or result.get("backup_id"),
+                                   "backup_id": (prior.get("backup_id") or details.get("backup_id")
+                                                 or result.get("backup_id")),
                                    "message": "Terminal result exceeded receipt size limit; inspect backup result/error journal. Do not resubmit."}
                         # Keep a claimed state with observed recovery metadata.
                         final = dict(prior, recovery=summary)

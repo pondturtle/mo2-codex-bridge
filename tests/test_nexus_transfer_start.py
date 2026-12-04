@@ -33,11 +33,17 @@ class NexusTransferStartTests(unittest.TestCase):
         self.sidecar(name, **metadata)
         return path
 
-    def test_exact_partial_proves_start_without_opening_payload_or_hashing(self):
+    def test_exact_partial_proves_start_without_opening_or_hashing_payload(self):
         self.file(PARTIAL)
         self.file("Similar.7z.unfinished", file_id=43)
+        sha256 = archive.hashlib.sha256
+
+        def metadata_hash(raw=b""):
+            self.assertTrue(raw.startswith(b"[General]"), "The transfer payload was hashed")
+            return sha256(raw)
+
         with (patch.object(archive, "_read_handle", wraps=archive._read_handle) as read_handle,
-              patch.object(archive.hashlib, "sha256", side_effect=AssertionError("Payload hashed"))):
+              patch.object(archive.hashlib, "sha256", side_effect=metadata_hash)):
             self.assertTrue(self.observe())
         self.assertTrue(read_handle.call_args_list)
         for call in read_handle.call_args_list:

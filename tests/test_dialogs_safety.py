@@ -151,6 +151,44 @@ class InstallerChoiceTests(unittest.TestCase):
         self.dialog.children = [a]
         dialogs.choose(self.owner, self.request(a, checked=False))
         self.assertFalse(a.checked)
+    def test_quick_install_leaves_owned_dialog_open_when_writes_revoked(self):
+        self.dialog._name = 'SimpleInstallDialog'
+        name = Combo('nameCombo', ('fixture AI MADE',))
+        ok = Button('okBtn')
+        self.dialog.children = [name, ok]
+        self.allow = False
+        dialogs.accept_quick_install(self.owner)
+        self.assertEqual(ok.clicks, 0)
+        self.assertIs(Application.dialog, self.dialog)
+
+    def test_quick_install_rechecks_revocation_at_final_authorization(self):
+        self.dialog._name = 'SimpleInstallDialog'
+        name = Combo('nameCombo', ('fixture AI MADE',))
+        ok = Button('okBtn')
+        self.dialog.children = [name, ok]
+        original, reads = dialogs.state, []
+
+        def revoke_on_last_check(owner):
+            reads.append(True)
+            if len(reads) == 3:
+                self.allow = False
+            return original(owner)
+
+        with patch.object(dialogs, 'state', revoke_on_last_check):
+            dialogs.accept_quick_install(self.owner)
+        self.assertEqual(len(reads), 3)
+        self.assertEqual(ok.clicks, 0)
+        self.assertIs(Application.dialog, self.dialog)
+
+    def test_closed_connection_prevents_explicit_installer_control(self):
+        ok = Button('option', checkable=True)
+        self.dialog.children = [ok]
+        self.owner.organizer.pluginSetting = lambda _, setting: setting != 'enabled'
+        with self.assertRaisesRegex(ValueError, 'connection is disabled') as caught:
+            dialogs.choose(self.owner, self.request(ok, checked=True))
+        self.assertIs(caught.exception.bridge_failure["changes_may_have_occurred"], False)
+        self.assertEqual(ok.clicks, 0)
+
     def test_stale_revision_stops_before_click(self):
         a = Button('a', checkable=True)
         self.dialog.children = [a]

@@ -314,10 +314,15 @@ class RunningApplicationTests(unittest.TestCase):
                                           wait_until=lambda *args: True, before_run=lambda *args: True,
                                           finished_run=lambda *args: None, start=lambda *args: None,
                                           audit_skse_event=lambda event: None,
-                                          archive_before_native=lambda: None, archive_installer=lambda: None)
+                                          before_native_write=lambda: None, archive_installer=lambda: None)
             organizer = types.SimpleNamespace(onAboutToRun=lambda _: False, onFinishedRun=lambda _: True,
                                               onUserInterfaceInitialized=lambda _: True)
             self.assertTrue(namespace["init"](owner, organizer))
+            owner.active_job = {"job_id": "active job fixture"}
+            backup = Path(folder) / "backup fixture"
+            with mock.patch.object(owner.jobs, "link_backup") as link:
+                owner.ops.link_job_backup(backup)
+                link.assert_called_once_with(owner.active_job, backup)
             self.assertTrue(owner.ops.running)
             self.assertIn("registration failed", owner.ops.running.global_uncertainty)
 

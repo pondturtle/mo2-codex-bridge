@@ -5,6 +5,8 @@ import json
 from PyQt6.QtCore import QTimer
 from PyQt6.QtNetwork import QHostAddress, QTcpServer
 
+from .job_store import SubmissionQueueFull
+
 
 class LocalTransport:
     def __init__(self, owner, parent):
@@ -34,7 +36,8 @@ class LocalTransport:
 
     def respond(self, socket, code, value):
         body = json.dumps(value, ensure_ascii=False).encode('utf-8')
-        title = {200: 'OK', 202: 'Accepted', 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found'}.get(code, 'Error')
+        title = {200: 'OK', 202: 'Accepted', 400: 'Bad Request', 403: 'Forbidden',
+                 404: 'Not Found', 503: 'Service Unavailable'}.get(code, 'Error')
         header = (f'HTTP/1.1 {code} {title}\r\nContent-Type: application/json; charset=utf-8\r\n'
                   f'Content-Length: {len(body)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n').encode('ascii')
         socket.write(header + body)
@@ -79,7 +82,13 @@ class LocalTransport:
             if method != 'POST' or route != '/rpc' or headers.get('content-type', '').split(';')[0] != 'application/json':
                 raise ValueError('Use the JSON RPC endpoint')
             request = json.loads(bytes(buffer[end + 4:end + 4 + size]))
-            result = self.owner.enqueue(request)
+            try:
+                result = self.owner.enqueue(request)
+            except SubmissionQueueFull as error:
+                return self.respond(socket, 503, {
+                    'error': str(error), 'error_code': 'queue_full',
+                    'request_id': request.get('request_id'), 'submitted': False,
+                })
             return self.respond(socket, 202, result)
         except Exception as error:
             self.respond(socket, 400, {'error': str(error)})

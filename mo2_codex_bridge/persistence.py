@@ -4,7 +4,10 @@ MO2 2.5.2 setLoadOrder/setState omit the writePluginsList signal. Public
 setPriority at an ordinary ESP's existing priority refreshes indexes and emits
 that signal without changing order. Never write MO2's list files here.
 """
+from itertools import zip_longest
 from pathlib import Path
+
+from .plugin_identity import plugin_filename_key
 
 
 class PluginPersistence:
@@ -18,10 +21,10 @@ class PluginPersistence:
         game = organizer.managedGame()
         if game.gameShortName().casefold() not in {'skyrimse'}:
             raise RuntimeError('Verified plugin persistence supports Skyrim SE only')
-        self.primary = {n.casefold() for n in game.primaryPlugins()}
+        self.primary = set(map(plugin_filename_key, game.primaryPlugins()))
         self.anchor = next((n for n in self.pl.pluginNames()
                             if n.casefold().endswith('.esp')
-                            and n.casefold() not in self.primary
+                            and plugin_filename_key(n) not in self.primary
                             and not self.pl.isMasterFlagged(n)
                             and not self.pl.hasMasterExtension(n)), None)
         if self.anchor is None:
@@ -31,12 +34,9 @@ class PluginPersistence:
         if (self.o.profileName(), self.o.profilePath()) != self.profile:
             raise RuntimeError('Profile changed during plugin commit; inspect both profiles before retrying')
 
-    def commit(self, order, active):
+    def commit(self, order, active, *, before_write=None):
         order = list(order)
         active = dict(active)
-        expected = [n.casefold() for n in order]
-        states = {n.casefold(): enabled for n, enabled in active.items()}
-
         def check_live():
             self.check_profile()
             actual = sorted(self.pl.pluginNames(), key=self.pl.priority)
@@ -48,6 +48,8 @@ class PluginPersistence:
         if self.anchor not in order:
             raise RuntimeError('Save anchor disappeared; plugin persistence is unconfirmed')
         priority = self.pl.priority(self.anchor)
+        if before_write is not None:
+            before_write()
         if self.pl.setPriority(self.anchor, priority) is False:
             raise RuntimeError('MO2 rejected the save signal; plugin persistence is unconfirmed')
         check_live()
@@ -78,8 +80,8 @@ class PluginPersistence:
     def saved_matches(self, order, active):
         """Read-only saved-state check; safe to combine with another Qt waiter."""
         self.check_profile()
-        expected = [n.casefold() for n in order]
-        states = {n.casefold(): enabled for n, enabled in active.items()}
+        expected = list(map(plugin_filename_key, order))
+        states = {plugin_filename_key(n): enabled for n, enabled in active.items()}
         try:
             loadorder = self.read_lines('loadorder.txt')
             plugins = self.read_lines('plugins.txt')
@@ -102,9 +104,10 @@ def plugin_file_lines(data):
 
 def saved_plugin_rows_match(loadorder, plugins, expected, states, primary):
     """Compare Skyrim SE native list rows against a previously observed live state."""
-    if [n.casefold() for n in loadorder] != expected:
-        return False, 'loadorder.txt does not match the complete requested order'
-    entries = [(n[1:] if n.startswith('*') else n).casefold() for n in plugins]
+    for saved, wanted in zip_longest(loadorder, expected):
+        if (plugin_filename_key(saved) if saved is not None else None) != wanted:
+            return False, f'loadorder.txt differs at saved row {saved!r}, expected {wanted!r}'
+    entries = [plugin_filename_key(n[1:] if n.startswith('*') else n) for n in plugins]
     listed = set(entries)
     if len(entries) != len(listed) or any(n not in states for n in entries):
         return False, 'plugins.txt contains duplicate or unexpected plugins'

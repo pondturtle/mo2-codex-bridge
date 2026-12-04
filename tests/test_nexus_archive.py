@@ -211,10 +211,10 @@ class NexusArchiveTests(unittest.TestCase):
         initial = self.capture()
         original = archive._read_meta
 
-        def read_meta(path, budget):
+        def read_meta(path, budget, proof=None):
             if path.name == "Example.7z.meta":
                 raise PermissionError("fixture")
-            return original(path, budget)
+            return original(path, budget, proof)
 
         with patch.object(archive, "_read_meta", side_effect=read_meta):
             with self.assertRaisesRegex(ValueError, "could not be identified"):
@@ -356,8 +356,14 @@ class NexusArchiveTests(unittest.TestCase):
     def test_publish_revalidation_can_confirm_without_hashing_or_rescanning(self):
         self.download()
         evidence = self.assert_status("verified")
+        sha256 = archive.hashlib.sha256
+
+        def metadata_hash(raw=b""):
+            self.assertTrue(raw.startswith(b"[General]"), "Revalidation rehashed the archive payload")
+            return sha256(raw)
+
         with (patch.object(archive, "_scan", side_effect=AssertionError("GUI re-scanned all files")),
-              patch.object(archive.hashlib, "sha256", side_effect=AssertionError("GUI re-hashed archive"))):
+              patch.object(archive.hashlib, "sha256", side_effect=metadata_hash)):
             self.assertTrue(archive.revalidate_verified_archive(self.root, TARGET, self.baseline, evidence))
 
     def test_publish_revalidation_refuses_archive_mutations_with_original_size_and_mtime(self):
@@ -421,14 +427,111 @@ class NexusArchiveTests(unittest.TestCase):
     def test_final_submission_check_rejects_competitor_rewrite_after_scan(self):
         self.download("Competing.zip", fileID="318")
         original = archive._scan
+        _, identity = archive._root(self.root)
+        saved_directory = archive._directory_signature(self.root, identity)
 
         def race(root, selector, **kwargs):
             result = original(root, selector, **kwargs)
             self.metadata("Competing.zip")
             return result
 
-        with patch.object(archive, "_scan", side_effect=race):
+        # A same-size overwrite can land within the same Windows clock tick.
+        with (patch.object(archive, "_scan", side_effect=race),
+              patch.object(archive, "_handle_signature", return_value=["same file stamp"]),
+              patch.object(archive, "_directory_signature", return_value=saved_directory)):
             self.assertFalse(archive.revalidate_nexus_submission(self.root, TARGET, self.baseline))
+
+    def test_existing_absence_rejects_competing_sidecar_with_identical_stamps(self):
+        self.download("Competing.zip", fileID="318")
+        with patch.object(archive, "_handle_signature", return_value=["same file stamp"]):
+            baseline, absent = archive.inspect_existing_nexus_archive(self.root, TARGET)
+            self.assertEqual(absent["status"], "not_found")
+            self.assertTrue(archive.revalidate_existing_archive(self.root, TARGET, baseline, absent))
+            stamp = absent["_classification_proof"]["directory"]
+            self.metadata("Competing.zip")
+            with patch.object(archive, "_directory_signature", return_value=stamp):
+                self.assertFalse(archive.revalidate_existing_archive(self.root, TARGET, baseline, absent))
+
+    def test_nonfinal_lookup_rejects_same_directory_stamp_after_name_changes(self):
+        self.download("Competing.zip.unfinished")
+        with patch.object(archive, "_handle_signature", return_value=["same file stamp"]):
+            baseline, partial = archive.inspect_existing_nexus_archive(self.root, TARGET)
+            self.assertEqual(partial["status"], "incomplete")
+            self.assertTrue(archive.revalidate_existing_archive(self.root, TARGET, baseline, partial))
+            stamp = partial["_classification_proof"]["directory"]
+            (self.root / "Competing.zip.unfinished").rename(self.root / "Competing.zip")
+            with patch.object(archive, "_directory_signature", return_value=stamp):
+                self.assertFalse(archive.revalidate_existing_archive(self.root, TARGET, baseline, partial))
+
+    def test_start_worker_proof_rechecks_both_absent_and_existing_classification(self):
+        self.download("Existing.zip", fileID="318")
+        with patch.object(archive, "_handle_signature", return_value=["same file stamp"]):
+            baseline, proof = archive.inspect_nexus_submission(self.root, TARGET)
+            self.assertFalse(baseline["existing"])
+            self.assertTrue(archive.revalidate_nexus_start_baseline(self.root, TARGET, baseline, proof))
+            self.metadata("Existing.zip")
+            self.assertFalse(archive.revalidate_nexus_start_baseline(self.root, TARGET, baseline, proof))
+            baseline, proof = archive.inspect_nexus_submission(self.root, TARGET)
+            self.assertEqual(baseline["existing"], [{"name": "Existing.zip", "state": "complete"}])
+            self.assertTrue(archive.revalidate_nexus_start_baseline(self.root, TARGET, baseline, proof))
+            self.metadata("Existing.zip", fileID="318")
+            with patch.object(archive, "_directory_signature", return_value=proof["directory"]):
+                self.assertFalse(archive.revalidate_nexus_start_baseline(self.root, TARGET, baseline, proof))
+
+    def test_canceled_absence_rejects_competitor_rewritten_with_identical_stamps(self):
+        self.download("Competing.zip", fileID="318")
+        with patch.object(archive, "_handle_signature", return_value=["same file stamp"]):
+            absent = archive.capture_retry_baseline(self.root, TARGET, self.baseline)
+            self.assertTrue(archive.revalidate_retry_baseline(self.root, TARGET, self.baseline, absent))
+            stamp = absent["_classification_proof"]["directory"]
+            self.metadata("Competing.zip")
+            with patch.object(archive, "_directory_signature", return_value=stamp):
+                self.assertFalse(archive.revalidate_retry_baseline(self.root, TARGET, self.baseline, absent))
+
+    def test_canceled_absence_reports_bounded_names_and_leaves_files_untouched(self):
+        for index in range(10):
+            (self.root / f"Local-{index}.7z").write_bytes(DATA)
+        with self.assertRaises(archive.NexusArchiveBlocker) as refusal:
+            archive.capture_retry_baseline(self.root, TARGET, self.baseline, expected_name="Expected.7z")
+        self.assertTrue(refusal.exception.blockers_truncated)
+        self.assertEqual(refusal.exception.blockers, [{"name": f"Local-{index}.7z", "reason": "missing_metadata"}
+                                                     for index in range(8)])
+        self.assertEqual([path.read_bytes() for path in self.root.iterdir()], [DATA] * 10)
+
+    def test_returning_submission_and_archive_proof_detects_new_names_with_same_directory_stamp(self):
+        confirm_metadata = archive._metadata_matches
+        _, identity = archive._root(self.root)
+        directory = archive._directory_signature(self.root, identity)
+
+        def recheck_then_add_competitor(*args, **kwargs):
+            matches = confirm_metadata(*args, **kwargs)
+            self.download("Late.7z")
+            return matches
+
+        with patch.object(archive, "_directory_signature", return_value=directory):
+            absent = archive.capture_nexus_submission(self.root, TARGET, self.baseline)
+            with patch.object(archive, "_metadata_matches", side_effect=recheck_then_add_competitor):
+                self.assertFalse(archive.revalidate_nexus_submission(self.root, TARGET, self.baseline, evidence=absent))
+            (self.root / "Late.7z").unlink()
+            (self.root / "Late.7z.meta").unlink()
+            self.download()
+            verified = self.assert_status("verified")
+            with patch.object(archive, "_metadata_matches", side_effect=recheck_then_add_competitor):
+                self.assertFalse(archive.revalidate_verified_archive(self.root, TARGET, self.baseline, verified))
+
+    def test_handoff_only_checks_names_from_last_accepted_worker_view(self):
+        baseline, proof = archive.inspect_nexus_submission(self.root, TARGET)
+        (self.root / "Imported.7z").write_bytes(DATA)
+        handoff = {}
+        self.assertTrue(archive.revalidate_nexus_start_baseline(self.root, TARGET, baseline, proof, handoff=handoff))
+        self.assertIn("imported.7z", handoff["files"])
+        with (patch.object(archive, "_directory_signature", return_value=handoff["directory"]),
+              patch.object(archive, "_read_handle", side_effect=AssertionError("GUI opened metadata"))):
+            self.assertTrue(archive.current_nexus_handoff(self.root, baseline, handoff))
+            self.metadata("Late.7z")
+            self.assertFalse(archive.current_nexus_handoff(self.root, baseline, handoff))
+        self.assertFalse(archive.revalidate_nexus_start_baseline(self.root, TARGET, baseline, proof, handoff=handoff))
+        self.assertFalse(handoff)
 
     def test_final_submission_check_rejects_replaced_root(self):
         self.root.rename(self.root.with_name("old"))
@@ -474,13 +577,15 @@ class NexusArchiveTests(unittest.TestCase):
     def test_archive_verification_releases_handles_on_cancellation_between_chunks(self):
         path = self.download()
         chunks = []
+        sha256 = archive.hashlib.sha256
 
         class StopAtFirstChunk:
             def update(self, data):
                 chunks.append(data)
 
         with (patch.object(archive, "_ARCHIVE_CHUNK", 2),
-              patch.object(archive.hashlib, "sha256", return_value=StopAtFirstChunk())):
+              patch.object(archive.hashlib, "sha256", side_effect=lambda raw=None: (
+                  sha256(raw) if raw is not None else StopAtFirstChunk()))):
             result = archive.inspect_nexus_archive(self.root, TARGET, self.baseline, cancelled=lambda: bool(chunks))
         self.assertEqual(result["status"], "cancelled")
         self.assertNotIn("archive", result)

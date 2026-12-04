@@ -1,7 +1,8 @@
 """Read the current MO2 evidence for one plugin before a possible toggle."""
 from pathlib import Path
 
-from .common import safe_name
+from .common import safe_existing_name
+from .plugin_identity import plugin_filename_key
 from .profile_usage import (
     MAX_DEPENDENTS, MAX_MODS, MAX_PLUGINS, _bounded, _lexical, _plain_name, _safe_stat,
 )
@@ -12,12 +13,15 @@ _MAX_ORIGINS = 128
 
 
 def _plugin_name(name):
-    return _plain_name(name) and Path(name).suffix.casefold() in _PLUGIN_SUFFIXES
+    try:
+        return Path(safe_existing_name(name)).suffix.lower() in _PLUGIN_SUFFIXES
+    except ValueError:
+        return False
 
 
 def _names(values, limit, label):
     names = _bounded(values, limit, label)
-    if not all(_plugin_name(name) for name in names) or len({name.casefold() for name in names}) != len(names):
+    if not all(_plugin_name(name) for name in names) or len(set(map(plugin_filename_key, names))) != len(names):
         raise ValueError(label + " contains invalid or ambiguous plugin names")
     return names
 
@@ -31,7 +35,7 @@ def _same_path_identity(first, second, *, directory=False):
             == (second_info.st_dev, second_info.st_ino))
 
 
-def _provider_folder(organizer, winner):
+def _provider_folder(organizer, winner, active_flag):
     # MO2's indexed origins name the game Data origin and Overwrite separately
     # from the internal mod names used by ModList.getMod().
     key = winner.casefold()
@@ -54,6 +58,8 @@ def _provider_folder(organizer, winner):
         expected = Path(organizer.overwritePath())
     elif key != "overwrite" and not any((mod.isOverwrite(), mod.isForeign(),
                                         mod.isBackup(), mod.isSeparator())):
+        if not mod_list.state(name) & active_flag:
+            raise ValueError("MO2 reports a disabled mod as the winning provider")
         root = Path(organizer.modsPath())
         if not root.is_absolute():
             raise ValueError("The Mods folder is not absolute")
@@ -68,11 +74,12 @@ def _provider_folder(organizer, winner):
     return expected
 
 
-def _verify_provider_file(organizer, name, winner, resolved):
-    folder = _provider_folder(organizer, winner)
+def _verify_provider_location(folder, name, resolved):
     expected = folder / name
     actual = Path(resolved)
-    if not folder.is_absolute() or _lexical(actual) != _lexical(expected):
+    if (not folder.is_absolute() or not actual.is_absolute()
+            or _lexical(actual.parent) != _lexical(folder)
+            or plugin_filename_key(actual.name) != plugin_filename_key(name)):
         raise ValueError("The resolved plugin path is outside the indexed provider folder")
     if str(actual) == str(expected):
         _safe_stat(expected)
@@ -80,7 +87,7 @@ def _verify_provider_file(organizer, name, winner, resolved):
         raise ValueError("The plugin path alias cannot be verified")
 
 
-def _provider(organizer, plugins, name, *, verify_folder=False):
+def _provider(organizer, plugins, name, *, active_mod_flag=None, origin_key=str.casefold):
     facts = {"status": "unknown", "plugin_origin": None, "reported_winner": None,
              "resolved_path": None, "same_name_alternatives": None}
     reason = "MO2 did not provide consistent current provider evidence"
@@ -90,20 +97,21 @@ def _provider(organizer, plugins, name, *, verify_folder=False):
             facts["plugin_origin"] = origin
         resolved = organizer.resolvePath(name)
         if (not isinstance(resolved, str) or not Path(resolved).is_absolute()
-                or Path(resolved).name.casefold() != name.casefold()):
+                or plugin_filename_key(Path(resolved).name) != plugin_filename_key(name)):
             raise ValueError("MO2 did not resolve an absolute winning plugin path")
         facts["resolved_path"] = resolved
         origins = _bounded(organizer.getFileOrigins(name), _MAX_ORIGINS, "Indexed file origins")
         if not origins or not all(_plain_name(row) for row in origins):
             raise ValueError("MO2 did not report valid indexed file origins")
         facts["reported_winner"] = origins[0]
-        if facts["plugin_origin"] is None or origins[0].casefold() != facts["plugin_origin"].casefold():
+        if facts["plugin_origin"] is None or origin_key(origins[0]) != origin_key(facts["plugin_origin"]):
             raise ValueError("The plugin list origin and indexed winner do not agree")
-        if len({row.casefold() for row in origins}) != len(origins):
+        if len({origin_key(row) for row in origins}) != len(origins):
             raise ValueError("The indexed origin list is ambiguous")
-        if verify_folder:
-            reason = "MO2 could not verify the resolved plugin in the reported provider's folder"
-            _verify_provider_file(organizer, name, origins[0], resolved)
+        if active_mod_flag is not None:
+            reason = "The reported winner is not a verified active provider in its configured folder"
+            folder = _provider_folder(organizer, origins[0], active_mod_flag)
+            _verify_provider_location(folder, name, resolved)
         facts.update(status="observed", same_name_alternatives=origins[1:])
     except Exception:
         facts["reason"] = reason
@@ -113,34 +121,37 @@ def _provider(organizer, plugins, name, *, verify_folder=False):
 def _activation(plugins, plugin_state, names):
     result = {}
     for name in names:
+        key = plugin_filename_key(name)
         try:
             state = plugins.state(name)
-            result[name.casefold()] = (True if state == plugin_state.ACTIVE else
-                                       False if state == plugin_state.INACTIVE else None)
+            result[key] = (True if state == plugin_state.ACTIVE else
+                           False if state == plugin_state.INACTIVE else None)
         except Exception:
-            result[name.casefold()] = None
+            result[key] = None
     return result
 
 
 def _dependency_evidence(plugins, name, names, states):
-    key = name.casefold()
+    key = plugin_filename_key(name)
     try:
         masters = _names(plugins.masters(name), _MAX_MASTERS, "Required masters")
-        required = [{"name": master, "state": (
-            "absent" if master.casefold() not in states else
-            {True: "active", False: "inactive", None: "unknown"}[states[master.casefold()]])}
-                    for master in masters]
+        required = []
+        for master in masters:
+            master_key = plugin_filename_key(master)
+            state = ("absent" if master_key not in states else
+                     {True: "active", False: "inactive", None: "unknown"}[states[master_key]])
+            required.append({"name": master, "state": state})
     except Exception:
         required = None
     dependents = []
     unknown_count = 0
     for other in names:
-        state = states[other.casefold()]
+        state = states[plugin_filename_key(other)]
         if other == name or state is False:
             continue
         try:
             masters = _names(plugins.masters(other), _MAX_MASTERS, "Plugin masters")
-            if key in {master.casefold() for master in masters}:
+            if key in set(map(plugin_filename_key, masters)):
                 if state is True:
                     dependents.append(other)
                 else:
@@ -158,7 +169,7 @@ def _dependency_evidence(plugins, name, names, states):
 def _game_membership(game, method, name):
     try:
         rows = _names(getattr(game, method)(), MAX_PLUGINS, "Managed game plugins")
-        return name.casefold() in {row.casefold() for row in rows}
+        return plugin_filename_key(name) in set(map(plugin_filename_key, rows))
     except Exception:
         return None
 
@@ -166,7 +177,7 @@ def _game_membership(game, method, name):
 def preview_optional_plugin(ops, params):
     if set(params) != {"plugin"}:
         raise ValueError("Supply only an exact visible plugin name")
-    name = safe_name(params["plugin"])
+    name = params["plugin"]
     if not _plugin_name(name):
         raise ValueError("Supply an exact visible ESP, ESM, or ESL name")
 
@@ -180,12 +191,12 @@ def preview_optional_plugin(ops, params):
         raise ValueError("Plugin is not present under that exact name in the current profile")
     states = _activation(plugins, ops.m.PluginState, names)
     dependencies = _dependency_evidence(plugins, name, names, states)
-    provider = _provider(organizer, plugins, name, verify_folder=True)
+    provider = _provider(organizer, plugins, name, active_mod_flag=ops.m.ModState.ACTIVE)
 
     game = organizer.managedGame()
     primary = _game_membership(game, "primaryPlugins", name)
     forced = _game_membership(game, "enabledPlugins", name)
-    active = states[name.casefold()]
+    active = states[plugin_filename_key(name)]
     blockers = []
     if primary is True:
         blockers.append("primary_game_plugin")

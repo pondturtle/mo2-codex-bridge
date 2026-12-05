@@ -39,7 +39,8 @@ class LaunchReadOnlyIntegrationTests(OperationFixture):
         self.native = FakeNative()
         self.catalog = Mock(side_effect=AssertionError("Local archive lookup contacted Nexus"))
         self.ops.nexus = NexusDownloads(self.organizer, self.ops.data, native=self.native,
-                                        catalog=self.catalog, executor=InlineExecutor())
+                                        catalog=self.catalog, executor=InlineExecutor(),
+                                        read_blocked=lambda: bool(self.ops.running))
         self.addCleanup(self.ops.nexus.close)
         self.observer = CommandObserver()
         self.guard = RunningApplications(observer=self.observer, mo2_version="2.5.2")
@@ -65,12 +66,27 @@ class LaunchReadOnlyIntegrationTests(OperationFixture):
         self.assertEqual(forecast["plugins"][0]["after"]["origin"], "Staged")
 
         request = {"url": FILE_URL}
-        self.assertEqual(self.inspect("nexus_find_archive", request)["status"], "checking_archive")
-        archive = self.inspect("nexus_find_archive", request)
-        self.assertEqual(archive["status"], "verified", archive)
-        self.assertEqual(archive["file_id"], 42)
-        self.assertEqual(archive["archive"]["path"], str(self.local_archive))
-        self.assertEqual(archive["archive"]["sha256"], hashlib.sha256(self.archive_data).hexdigest())
+        if self.guard:
+            archive = self.inspect("nexus_find_archive", request)
+            self.assertEqual((archive["status"], archive["reason"]), ("deferred", "game_or_tool_running"))
+            self.assertEqual(archive["file_id"], 42)
+            self.assertNotIn("archive", archive)
+            conflict_params = {"mod": "A", "offset": 1}
+            with patch.object(self.ops, "mod", side_effect=AssertionError("Deferred scan resolved a mod path")):
+                deferred = self.inspect("mod_conflicts", conflict_params)
+            self.assertEqual((deferred["status"], deferred["reason"]), ("deferred", "game_or_tool_running"))
+            self.assertEqual(deferred["next_read_only_check"], {"action": "mod_conflicts", "params": conflict_params})
+            named = self.inspect("file_conflict", {"path": "Child.esp"})
+            self.assertEqual(named["origins_in_priority_order"], ["A"])
+            self.assertTrue(self.inspect("status", {})["running_applications"])
+        else:
+            self.assertEqual(self.inspect("nexus_find_archive", request)["status"], "checking_archive")
+            archive = self.inspect("nexus_find_archive", request)
+            self.assertEqual(archive["status"], "verified", archive)
+            self.assertEqual(archive["file_id"], 42)
+            self.assertEqual(archive["archive"]["path"], str(self.local_archive))
+            self.assertEqual(archive["archive"]["sha256"], hashlib.sha256(self.archive_data).hexdigest())
+            self.assertIn("scanned", self.inspect("mod_conflicts", {"mod": "A"}))
         self.assertEqual(self.ops.snapshot(), before)
 
     def check_write_refusal(self):
@@ -85,7 +101,7 @@ class LaunchReadOnlyIntegrationTests(OperationFixture):
         return {path.relative_to(self.root): path.read_bytes() if path.is_file() else None
                 for path in self.root.rglob("*")}
 
-    def test_three_read_actions_work_while_direct_tool_and_descendant_block_install(self):
+    def test_heavy_reads_defer_while_direct_tool_and_descendant_block_install(self):
         original = self.fixture_entries()
         idle_snapshot = self.ops.snapshot()
         self.guard.starting(DYNDOLOD)

@@ -25,13 +25,15 @@ CONNECTOR_RECORD = '.bridge-connector.json'
 MAX_CONNECTOR_BYTES = 16 * 1024 * 1024
 _UNSPECIFIED = object()
 REQUIRED = {'__init__.py', 'common.py', 'dialogs.py', 'operations.py', 'persistence.py', 'plugin.py', 'transport.py',
+            'session_file.py', 'conflict_scan.py',
             'config_recovery.py', 'mod_persistence.py', 'order_recovery.py', 'configuration_encoding.py',
-            'managed_operations.py', 'job_store.py', 'running_apps.py', 'steam_bootstrap.py', 'launch_command.py',
+            'managed_operations.py', 'removal_backup.py', 'job_store.py', 'running_apps.py', 'steam_bootstrap.py', 'launch_command.py',
             'archive_worker.py', 'log_diagnostics.py',
             'native_backups.py', 'profile_usage.py', 'optional_plugin_preview.py', 'replacement_preview.py', 'nexus_links.py', 'nexus_catalog.py',
-            'nexus_native.py', 'nexus_archive.py', 'nexus_downloads.py',
+            'nexus_native.py', 'nexus_archive.py', 'nexus_downloads.py', 'nexus_file_identity.py',
             'mod_change_previews.py', 'mod_placement.py', 'planned_profile_state.py',
-            'mod_rename.py', 'native_rename_model.py', 'staged_payload.py', 'staged_recovery.py'}
+            'mod_rename.py', 'native_rename_model.py', 'staged_payload.py', 'staged_recovery.py',
+            'staged_resume.py', 'recovery_history.py', 'profile_state_diff.py', 'disk_work.py'}
 
 
 class SetupInstallError(RuntimeError):
@@ -205,11 +207,15 @@ def expected_record(value):
 
 def version_order(version):
     match = re.fullmatch(r'([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})'
-                         r'(?:-local\.([0-9]{1,9})(?:-candidate\.([0-9]{1,9}))?)?', version)
+                         r'(?:\.([0-9]{1,9}))?'
+                         r'(?:-local\.([0-9]{1,9})(?:-candidate\.([0-9]{1,9}))?'
+                         r'|-rc\.([1-9][0-9]{0,8}))?', version)
     if match is None:
         raise ValueError('Cannot verify the ordering of bridge version ' + repr(version))
-    major, minor, patch, local, candidate = match.groups()
-    base = (int(major), int(minor), int(patch))
+    major, minor, patch, revision, local, candidate, release_candidate = match.groups()
+    base = (int(major), int(minor), int(patch), int(revision or 0))
+    if release_candidate is not None:
+        return (*base, -2, False, int(release_candidate))
     local_number = -1 if local is None else int(local)
     return (*base, local_number, candidate is None, int(candidate or 0))
 
@@ -523,6 +529,7 @@ def connector_configuration(mo2, source, config_path):
         entry = servers['mo2_bridge']
         if not isinstance(entry, dict) or not targets_connector(entry.get('args'), server, mo2):
             raise ValueError('Existing connector configuration uses another path; preserve it and migrate separately')
+        check_registered_interpreter(entry)
     else:
         servers['mo2_bridge'] = {'command': sys.executable, 'args': [str(server), '--mo2', str(mo2)]}
 
@@ -620,6 +627,30 @@ def install_with_connector(mo2, source, config_path, *, expected_current=None, r
         return report
 
 
+def check_registered_interpreter(transport):
+    command = transport.get('command')
+    if not isinstance(command, str) or not command or '\0' in command:
+        raise ValueError('Registered Python executable could not be verified; existing registration was preserved')
+    executable = Path(command)
+    if not executable.is_absolute():
+        cwd = transport.get('cwd')
+        working_directory = Path(cwd) if isinstance(cwd, str) and cwd else None
+        if command != executable.name or executable.drive:
+            if working_directory is None or not working_directory.is_absolute() or executable.drive:
+                raise ValueError('Relative registered Python path could not be verified; existing registration was preserved')
+            executable = working_directory / executable
+        else:
+            environment = transport.get('env')
+            if not isinstance(environment, dict):
+                environment = {}
+            search_path = next((value for name, value in environment.items()
+                                if name.upper() == 'PATH' and isinstance(value, str)), None)
+            found = shutil.which(command, path=search_path)
+            executable = Path(found) if found else None
+    if executable is None or not executable.is_file():
+        raise ValueError('Registered Python executable is missing; existing registration was preserved')
+
+
 def codex_registration(codex, server, mo2):
     command = [codex, 'mcp', 'get', 'mo2_bridge', '--json']
     options = {'capture_output': True, 'text': True, 'encoding': 'utf-8', 'timeout': 30, 'cwd': server.parent,
@@ -641,7 +672,10 @@ def codex_registration(codex, server, mo2):
             raise ValueError('Unexpected response while checking Codex registration')
         if transport.get('type') != 'stdio' or not targets_connector(transport.get('args'), server, mo2):
             raise ValueError('Existing Codex registration uses another path; preserve it and migrate separately')
-        return 'preserved; disabled' if entry.get('enabled') is False else 'preserved'
+        if entry.get('enabled') is False:
+            return 'preserved; disabled'
+        check_registered_interpreter(transport)
+        return 'preserved'
 
     existing = lookup()
     if existing is not None:

@@ -13,10 +13,14 @@ class LocalTransport:
         self.owner = owner
         self.server = QTcpServer(parent)
         self.connections = {}
-        self.server.newConnection.connect(self.accept)
-        if not self.server.listen(QHostAddress('127.0.0.1'), 0):
-            raise RuntimeError(self.server.errorString())
-        self.server_port = self.server.serverPort()
+        try:
+            self.server.newConnection.connect(self.accept)
+            if not self.server.listen(QHostAddress('127.0.0.1'), 0):
+                raise RuntimeError(self.server.errorString())
+            self.server_port = self.server.serverPort()
+        except BaseException:
+            self.close()
+            raise
 
     def accept(self):
         while self.server.hasPendingConnections():
@@ -94,6 +98,9 @@ class LocalTransport:
             self.respond(socket, 400, {'error': str(error)})
 
     def close(self):
-        self.server.close()
-        for socket in list(self.connections):
-            socket.abort()
+        try:
+            self.server.close()
+            for socket in list(self.connections):
+                socket.abort()
+        finally:
+            self.server.deleteLater()

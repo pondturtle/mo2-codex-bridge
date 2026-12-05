@@ -1,4 +1,5 @@
 """Installer signal and stale-dialog regressions using isolated Qt contract doubles."""
+from enum import IntFlag
 import importlib.util
 from pathlib import Path
 import sys
@@ -79,6 +80,18 @@ class Dialog(Widget):
     def findChild(self, kind, name): return next((w for w in self.children if isinstance(w, kind) and w.objectName() == name), None)
 
 
+class MessageBox(Dialog):
+    class StandardButton(IntFlag):
+        NoButton = 0
+        Ok = 1
+        Cancel = 2
+        Yes = 4
+        No = 8
+
+    def standardButtons(self):
+        return self.StandardButton.Ok | self.StandardButton.Cancel
+
+
 class Application:
     dialog = None
     @classmethod
@@ -89,7 +102,7 @@ fakeqt = types.ModuleType('PyQt6')
 fakeqt.sip = types.SimpleNamespace(unwrapinstance=lambda w: id(w), isdeleted=lambda w: w.deleted)
 widgets = types.ModuleType('PyQt6.QtWidgets')
 for name, value in {'QAbstractButton': Button, 'QApplication': Application, 'QComboBox': Combo, 'QDialog': Dialog,
-                    'QLabel': Label, 'QLineEdit': Line}.items(): setattr(widgets, name, value)
+                    'QLabel': Label, 'QLineEdit': Line, 'QMessageBox': MessageBox}.items(): setattr(widgets, name, value)
 with patch.dict(sys.modules, {'PyQt6': fakeqt, 'PyQt6.QtWidgets': widgets}):
     spec = importlib.util.spec_from_file_location('mo2_codex_bridge.dialogs_contract_under_test', ROOT / 'mo2_codex_bridge/dialogs.py')
     dialogs = importlib.util.module_from_spec(spec)
@@ -304,6 +317,42 @@ class InstallerChoiceTests(unittest.TestCase):
         a = Button('delete')
         self.dialog.children = [a]
         self.assertFalse(dialogs.state(self.owner)['installer_open'])
+
+    def test_unknown_modal_has_bounded_diagnostic_and_no_control_challenge(self):
+        original_control = Button('next')
+        self.dialog.children = [original_control]
+        previous = self.request(original_control)
+        unknown = MessageBox('SimpleInstallDialog', 'Mod Installation with untrusted title')
+        ok = Button('okBtn', text='untrusted button label')
+        unknown.children = [Combo('nameCombo', ('fixture AI MADE',)), ok, Label(text='sensitive prompt text')]
+        Application.dialog = unknown
+        summary = dialogs.state(self.owner)
+        self.assertEqual(summary, {
+            'installer_open': False, 'user_action_required': True, 'install_job_id': 'fixtureinstall',
+            'modal_kind': 'message_box', 'standard_buttons': ['Ok', 'Cancel'],
+            'message': 'MO2 is waiting for manual action in an unsupported dialog. Inspect it in MO2.',
+        })
+        self.assertEqual(self.owner.installer_controls, {})
+        dialogs.accept_quick_install(self.owner)
+        with self.assertRaisesRegex(ValueError, 'Installer changed') as caught:
+            dialogs.choose(self.owner, previous)
+        self.assertEqual(caught.exception.bridge_failure,
+                         {'changes_may_have_occurred': False, 'error_code': 'installer_changed'})
+        self.assertEqual((ok.clicks, original_control.clicks), (0, 0))
+
+    def test_modal_details_remain_private_outside_native_archive_install(self):
+        self.owner.archive_native_active = False
+        with patch.object(Application, 'activeModalWidget', side_effect=AssertionError('unexpected UI read')):
+            result = dialogs.state(self.owner)
+        self.assertEqual(result, {'installer_open': False, 'message': 'No supported installer dialog is active'})
+
+    def test_transient_deleted_qt_control_cannot_escape_automatic_timer(self):
+        self.dialog._name = 'SimpleInstallDialog'
+        name, ok = Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')
+        self.dialog.children = [name, ok]
+        with patch.object(ok, 'isVisible', side_effect=RuntimeError('wrapped Qt control was deleted')):
+            dialogs.accept_quick_install(self.owner)
+        self.assertEqual(ok.clicks, 0)
 
 
 if __name__ == '__main__':

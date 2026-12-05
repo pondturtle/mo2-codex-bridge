@@ -8,6 +8,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 from .plugin_identity import plugin_filename_key
+from .profile_usage import MAX_TOTAL_BYTES, _read_saved
 
 
 class PluginPersistence:
@@ -34,7 +35,7 @@ class PluginPersistence:
         if (self.o.profileName(), self.o.profilePath()) != self.profile:
             raise RuntimeError('Profile changed during plugin commit; inspect both profiles before retrying')
 
-    def commit(self, order, active, *, before_write=None):
+    def commit(self, order, active, *, before_write=None, reuse_saved=False):
         order = list(order)
         active = dict(active)
         def check_live():
@@ -44,7 +45,22 @@ class PluginPersistence:
                                       for n in actual):
                 raise RuntimeError('MO2 plugin state differs from the request or changed during commit; inspect live state before retrying')
 
+        def indexes_match():
+            enabled = [n for n in order if active[n]]
+            return (all(self.pl.loadOrder(n) == i for i, n in enumerate(enabled))
+                    and all(self.pl.loadOrder(n) == -1 for n in order if not active[n]))
+
         check_live()
+        existing = self.matching_native_saved_bytes(order, active) if reuse_saved and indexes_match() else None
+        if existing is not None:
+            # A removal with unchanged plugin rows can use the native save
+            # after refresh. A second setPriority would rebuild the same state.
+            check_live()
+            if self.matching_native_saved_bytes(order, active) != existing or not indexes_match():
+                raise RuntimeError('Existing saved plugin state changed during verification')
+            return {'persisted': True, 'verified_files': ['loadorder.txt', 'plugins.txt'],
+                    'reused_saved_plugin_lists': True,
+                    'commit_method': 'MO2 saved plugin lists already matched'}
         if self.anchor not in order:
             raise RuntimeError('Save anchor disappeared; plugin persistence is unconfirmed')
         priority = self.pl.priority(self.anchor)
@@ -53,9 +69,7 @@ class PluginPersistence:
         if self.pl.setPriority(self.anchor, priority) is False:
             raise RuntimeError('MO2 rejected the save signal; plugin persistence is unconfirmed')
         check_live()
-        enabled = [n for n in order if active[n]]
-        if any(self.pl.loadOrder(n) != i for i, n in enumerate(enabled)) or any(
-                self.pl.loadOrder(n) != -1 for n in order if not active[n]):
+        if not indexes_match():
             raise RuntimeError('MO2 derived plugin indexes differ from requested order; persistence is unconfirmed')
 
         reason = ['Profile files have not been saved']
@@ -76,6 +90,29 @@ class PluginPersistence:
             raise RuntimeError('Saved plugin state changed after verification: ' + reason[0])
         return {'persisted': True, 'verified_files': ['loadorder.txt', 'plugins.txt'],
                 'commit_method': 'MO2 setPriority at unchanged ESP priority'}
+
+    def matching_native_saved_bytes(self, order, active):
+        """Allow the no-write path only for exact, unambiguous native ASCII rows."""
+        self.check_profile()
+        profile = Path(self.profile[1])
+        if not profile.is_absolute():
+            return None
+        names = ('loadorder.txt', 'plugins.txt')
+        budget = [MAX_TOTAL_BYTES]
+        try:
+            loadorder = [name.encode('ascii') for name in order]
+            plugins = [(b'*' if active[name] else b'') + encoded for name, encoded in zip(order, loadorder)
+                       if plugin_filename_key(name) not in self.primary]
+            observed = tuple(_read_saved(profile / name, budget) for name in names)
+        except (OSError, ValueError):
+            return None
+        for data, expected in zip(observed, (loadorder, plugins)):
+            if not data or not data.isascii():
+                return None
+            native = data.replace(b'\r\n', b'\n')
+            if b'\r' in native or [row for row in native.split(b'\n') if row and not row.startswith(b'#')] != expected:
+                return None
+        return observed
 
     def saved_matches(self, order, active):
         """Read-only saved-state check; safe to combine with another Qt waiter."""

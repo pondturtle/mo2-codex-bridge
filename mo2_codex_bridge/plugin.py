@@ -5,16 +5,18 @@ import queue
 import secrets
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from threading import Event
 
 import mobase
-from PyQt6.QtCore import QEventLoop, QTimer
+from PyQt6.QtCore import QEvent, QEventLoop, QTimer
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLabel, QPushButton, QVBoxLayout
 
 from .common import VERSION, write_json
 from .operations import Operations, WRITE_ACTIONS
+from .session_file import publish_session, remove_owned_session
 from .transport import LocalTransport
 from .job_store import JobStore, SubmissionQueueFull, public_job
 from .running_apps import RunningApplications
@@ -28,9 +30,19 @@ class BridgePlugin(mobase.IPluginTool):
         self.jobs = {}
         self.pending = queue.Queue(maxsize=64)
         self.busy = False
+        self.active_staged_inspection = None
         self.archive_native_active = False
         self.stopping = False
         self.server = None
+        self.timer = None
+        self.observation_timer = None
+        self.token = ''
+        self.connection_resources = None
+        self.connection_label = None
+        self.quit_connected = False
+        self.start_retry_used = False
+        self.start_retry_pending = False
+        self.start_failed = False
         self.dialog = None
 
     def name(self):
@@ -40,14 +52,18 @@ class BridgePlugin(mobase.IPluginTool):
         return self.name()
 
     def author(self):
-        return 'Community fork based on the MIT-licensed bridge by shadowpendant69'
+        return 'Independent fork based on the MIT-licensed bridge by shadowpendant69'
 
     def description(self):
         return 'Connects Codex to the running MO2 for mod management and troubleshooting.'
 
     def version(self):
-        numbers = tuple(int(part) for part in VERSION.split('-', 1)[0].split('.'))
-        return mobase.VersionInfo(*numbers, mobase.ReleaseType.FINAL)
+        numeric, _, suffix = VERSION.partition('-')
+        major, minor, patch, *extra = (int(part) for part in numeric.split('.'))
+        version = mobase.VersionInfo(major, minor, patch, extra[0] if extra else 0, mobase.ReleaseType.FINAL)
+        if suffix.startswith('rc.'):
+            version.parse(numeric + 'rc' + suffix.removeprefix('rc.'))
+        return version
 
     def isActive(self):
         value = self.organizer.pluginSetting(self.name(), 'enabled')
@@ -62,12 +78,15 @@ class BridgePlugin(mobase.IPluginTool):
         self.data = Path(__file__).resolve().parents[1] / 'data' / 'mo2_codex_bridge'
         self.data.mkdir(parents=True, exist_ok=True)
         self.ops = Operations(organizer, mobase, self.data, self.refresh_sync, self.select_profile, self.wait_until,
-                              archive_wait_until=self.wait_until)
+                              archive_wait_until=self.wait_until,
+                              archive_prepare_rearm=self.deliver_pending_quit)
         self.ops.write_policy_guard = self.before_native_write
         self.ops.archive_installer = self.archive_installer
         self.jobs = JobStore(self.data)
         self.ops.link_job_backup = lambda backup: self.jobs.link_backup(self.active_job, backup)
         self.ops.recovery_job = lambda job_id: self.jobs.get(job_id)
+        self.ops.report_job_phase = lambda phase: self.jobs.report_phase(getattr(self, 'active_job', None), phase)
+        self.ops.staged_inspection_interruption = lambda: self.active_staged_inspection
         try:
             mo2_version = organizer.appVersion().displayString()
         except Exception:
@@ -115,16 +134,38 @@ class BridgePlugin(mobase.IPluginTool):
             close = QPushButton('Close')
             close.clicked.connect(self.dialog.close)
             layout.addWidget(close)
-        self.connection_label.setText('Connection ready' if self.server is not None else 'Connection unavailable')
+        self.update_connection_label()
         self.dialog.show()
         self.dialog.raise_()
 
+    def update_connection_label(self):
+        if self.connection_label is None:
+            return
+        if self.server is not None:
+            status = 'Connection ready'
+        elif self.start_retry_pending:
+            status = 'Connection unavailable. Retrying once.'
+        elif self.start_failed:
+            status = 'Connection unavailable. Check startup-error.json in the bridge data folder.'
+        else:
+            status = 'Connection unavailable'
+        self.connection_label.setText(status)
+
     def before_run(self, executable, *args):
         # A nested native dialog/event loop must not launch a game in the
-        # middle of a bridge mutation.
+        # middle of a bridge mutation. Read-only verification can yield.
+        inspection = getattr(self, 'active_staged_inspection', None) if self.busy else None
         if self.busy:
-            return False
+            active_job = getattr(self, 'active_job', None) or {}
+            nexus_read_wait = (active_job.get('action') in {'nexus_find_archive', 'nexus_download_status'}
+                               and getattr(getattr(self.ops, 'disk_work', None), 'recheck_active', False))
+            if getattr(self, 'stopping', False) or (inspection is None and not nexus_read_wait):
+                return False
+        if self.ops.nexus is not None:
+            self.ops.nexus.cancel_archive_reads()
         self.ops.running.starting(str(executable))
+        if inspection is not None:
+            inspection.set()
         return True
 
     def finished_run(self, executable, *args):
@@ -156,6 +197,13 @@ class BridgePlugin(mobase.IPluginTool):
             self.archive_native_active = False
             self.installer_dialog = None
             self.installer_controls = {}
+
+    def deliver_pending_quit(self):
+        # A new nested event loop can drop an application Quit event.
+        # Let the application handle just that event before an archive rearm.
+        app = QApplication.instance()
+        if app is not None:
+            QApplication.sendPostedEvents(app, QEvent.Type.Quit)
 
     def wait_until(self, predicate, timeout_ms):
         """Pump Qt events while the current bridge operation remains busy."""
@@ -210,31 +258,92 @@ class BridgePlugin(mobase.IPluginTool):
             raise RuntimeError('MO2 refresh timed out. Inspect live state before retrying.')
 
     def start(self, main_window):
+        if self.stopping or self.server is not None or self.start_retry_pending:
+            return
         try:
+            if not self.quit_connected:
+                QApplication.instance().aboutToQuit.connect(self.stop)
+                self.quit_connected = True
+            if not self.isActive():
+                self.update_connection_label()
+                return
             self.start_connection(main_window)
         except Exception as error:
-            write_json(self.data / 'startup-error.json', {'error': f'{type(error).__name__}: {error}'})
+            self.start_failed = True
+            self.record_connection_error('startup', error)
+            if not self.start_retry_used:
+                self.start_retry_used = True
+                self.start_retry_pending = True
+                try:
+                    QTimer.singleShot(500, lambda: self.retry_start(main_window))
+                except Exception as retry_error:
+                    self.start_retry_pending = False
+                    self.record_connection_error('startup', retry_error)
+        else:
+            self.start_failed = False
+        self.update_connection_label()
+
+    def retry_start(self, main_window):
+        self.start_retry_pending = False
+        self.start(main_window)
+
+    def record_connection_error(self, phase, error):
+        try:
+            write_json(self.data / (phase + '-error.json'), {
+                'error': f'{type(error).__name__}: {error}', 'time': time.time(),
+            })
+        except OSError:
+            # A failed diagnostic write must not mask a startup or shutdown error.
+            pass
+
+    def retire_session(self, token):
+        try:
+            remove_owned_session(self.data, token)
+        except (OSError, RuntimeError, ValueError) as error:
+            # If ownership cannot be checked, preserve the publication.
+            self.record_connection_error('shutdown', error)
 
     def start_connection(self, main_window):
-        if self.server is not None or not self.isActive():
-            return
         self.token = secrets.token_urlsafe(48)
         self.main_window = main_window
-        self.ops.nexus = NexusDownloads(self.organizer, self.data, window=main_window, wait_until=self.wait_until)
-        self.server = LocalTransport(self, main_window)
-        write_json(self.data / 'session.json', {'version': VERSION, 'host': '127.0.0.1',
-                                               'port': self.server.server_port, 'token': self.token,
-                                               'mo2_path': str(Path(__file__).resolve().parents[2])})
-        self.timer = QTimer(main_window)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start(100)
-        QApplication.instance().aboutToQuit.connect(self.stop)
+        self.ops.plugin_window = main_window
+        try:
+            with ExitStack() as pending:
+                nexus = NexusDownloads(self.organizer, self.data, window=main_window,
+                                       wait_until=self.wait_until, read_blocked=lambda: bool(self.ops.running))
+                pending.callback(nexus.close)
+                nexus.report_job_phase = lambda phase: self.jobs.report_phase(getattr(self, 'active_job', None), phase)
+                nexus.disk_work = getattr(self.ops, 'disk_work', None)
+                server = LocalTransport(self, main_window)
+                pending.callback(server.close)
+                timers = []
+                for purpose, callback in (('dispatch', self.tick), ('observation', self.service_active_work)):
+                    timer = QTimer(main_window)
+                    pending.callback(timer.deleteLater)
+                    pending.callback(timer.stop)
+                    timer.timeout.connect(callback)
+                    timer.start(100)
+                    if not timer.isActive():
+                        raise RuntimeError(f'Bridge {purpose} timer did not start')
+                    timers.append(timer)
+                self.ops.nexus, self.server = nexus, server
+                self.timer, self.observation_timer = timers
+                pending.callback(self.retire_session, self.token)
+                publish_session(self.data, {
+                    'version': VERSION, 'host': '127.0.0.1', 'port': server.server_port, 'token': self.token,
+                    'mo2_path': str(Path(__file__).resolve().parents[2]),
+                })
+                self.connection_resources = pending.pop_all()
+        except BaseException:
+            self.ops.nexus, self.server, self.timer, self.token = None, None, None, ''
+            self.observation_timer = None
+            raise
 
     def get_job(self, job_id):
         if not isinstance(self.jobs, JobStore):
             self.jobs = JobStore(self.data, self.jobs)
         job = self.jobs.get(job_id)
-        return public_job(job) if job else None
+        return public_job(job, clock=self.jobs.clock) if job else None
 
     def fail_job(self, job, error, *, phase, changes_may_have_occurred=False):
         details = getattr(error, 'bridge_failure', None)
@@ -244,6 +353,10 @@ class BridgePlugin(mobase.IPluginTool):
         failure.setdefault('phase', phase)
         failure.setdefault('changes_may_have_occurred', changes_may_have_occurred)
         failure.update(job_id=job['job_id'], pending=False)
+        recovery = failure.get('recovery_details')
+        if (isinstance(recovery, dict) and recovery.get('stage') == 'verify-installed-archive'
+                and failure['changes_may_have_occurred']):
+            failure['next_read_only_check'] = {'tool': 'mo2_job', 'params': {'job_id': job['job_id']}}
         job.update(status='failed', error=f'{type(error).__name__}: {error}', failure=failure)
 
     def audit_skse_event(self, event):
@@ -323,12 +436,17 @@ class BridgePlugin(mobase.IPluginTool):
                 raise
             return {'job_id': job_id, 'status': 'queued'}
 
-    def tick(self):
-        poll = getattr(getattr(self.ops, 'running', None), 'poll', None)
-        if callable(poll):
-            poll()
-        if self.busy:
+    def service_active_work(self):
+        # Qt cannot recursively deliver the dispatch timer while its own
+        # slot waits in a nested MO2 event loop. This timer never runs jobs.
+        if self.stopping:
+            return
+        self.ops.running.poll()
+        if self.busy and self.archive_native_active:
             dialogs.accept_quick_install(self)
+
+    def tick(self):
+        if self.busy or getattr(self, 'stopping', False):
             return
         try:
             job_id = self.pending.get_nowait()
@@ -343,7 +461,10 @@ class BridgePlugin(mobase.IPluginTool):
         job['status'] = 'running'
         self.busy = True
         self.active_job = job
+        finish_phase = getattr(self.jobs, 'finish_phase', lambda job: None)
         try:
+            if job['action'] == 'inspect_staged_update':
+                self.active_staged_inspection = Event()
             if not self.isActive():
                 raise RuntimeError('The connection is disabled in MO2 settings')
             if job['action'] in WRITE_ACTIONS:
@@ -355,26 +476,34 @@ class BridgePlugin(mobase.IPluginTool):
             result = self.ops.dispatch(job['action'], job['params'])
             if job['action'] == 'update_archive':
                 result['job_id'] = job['job_id']
+            finish_phase(job)
             job.update(status='done', result=result)
         except Exception as error:
+            finish_phase(job)
             self.fail_job(job, error, phase='operation' if operation_started else 'preflight',
                           changes_may_have_occurred=operation_started and job['action'] in WRITE_ACTIONS)
         finally:
+            self.active_staged_inspection = None
             self.busy = False
             self.active_job = None
             self.audit_job(job)
 
     def stop(self):
+        if self.stopping:
+            return
         self.stopping = True
         self.archive_native_active = False
-        self.ops.archive_verifier.close()
-        if self.server is not None:
-            self.timer.stop()
-            self.server.close()
-            self.server = None
-        if self.ops.nexus is not None:
-            self.ops.nexus.close()
-            self.ops.nexus = None
-        session = self.data / 'session.json'
-        if session.exists():
-            session.unlink()
+        self.start_retry_pending = False
+        self.ops.nexus, self.server, self.timer, self.token = None, None, None, ''
+        self.observation_timer = None
+        resources, self.connection_resources = self.connection_resources, None
+        try:
+            with ExitStack() as cleanup:
+                if resources is not None:
+                    cleanup.callback(resources.close)
+                scans = getattr(self.ops, 'conflict_scans', None)
+                if scans is not None:
+                    cleanup.callback(scans.close)
+                cleanup.callback(self.ops.archive_verifier.close)
+        except Exception as error:
+            self.record_connection_error('shutdown', error)

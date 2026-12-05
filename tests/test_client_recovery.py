@@ -300,6 +300,53 @@ class ClientRecoveryTests(unittest.TestCase):
         self.assertTrue(failure['changes_may_have_occurred'])
         self.assertEqual(self.client.submit.call_count, 1)
 
+    def quick_install_state(self, job_id='install-job'):
+        return {'job_id': 'state-job', 'status': 'done', 'result': {
+            'installer_open': True, 'title': 'Quick Install', 'install_job_id': job_id,
+            'dialog_id': 'dialog-id', 'dialog_revision': 'observed-revision', 'controls': [
+                {'name': 'nameCombo', 'value': 'Example'},
+                {'name': 'okBtn', 'id': 'ok-id', 'enabled': True},
+            ]}}
+
+    def test_timer_accepted_between_state_read_and_optional_click_keeps_install_polling(self):
+        self.client.submit = Mock(side_effect=[
+            {'job_id': 'install-job'}, {'job_id': 'state-job'}, {'job_id': 'choose-job'}])
+        self.client.job = Mock(side_effect=[
+            {'job_id': 'install-job', 'status': 'running'}, self.quick_install_state(),
+            {'job_id': 'choose-job', 'status': 'failed', 'failure': {
+                'message': 'Installer changed. Read installer_state again before selecting an option.',
+                'error_code': 'installer_changed', 'phase': 'installer_control', 'changes_may_have_occurred': False,
+            }},
+            {'job_id': 'install-job', 'status': 'done', 'result': {'installed': True}},
+        ])
+        self.assertEqual(self.client.call('update_archive', {'name': 'Example'}, request_id='install-job'),
+                         {'installed': True})
+        self.assertEqual([call.args[0] for call in self.client.submit.call_args_list],
+                         ['update_archive', 'installer_state', 'installer_choose'])
+        self.assertEqual([call.args[0] for call in self.client.job.call_args_list],
+                         ['install-job', 'state-job', 'choose-job', 'install-job'])
+
+    def test_quick_install_helper_leaves_another_jobs_dialog_alone(self):
+        self.client.submit = Mock(return_value={'job_id': 'state-job'})
+        self.client.job = Mock(return_value=self.quick_install_state('different-install-job'))
+        self.client.advance_quick_install('Example', install_job_id='install-job')
+        self.client.submit.assert_called_once_with('installer_state')
+
+    def test_quick_install_helper_retains_other_control_failures(self):
+        stale = {'message': 'Installer changed', 'phase': 'installer_control', 'error_code': 'installer_changed',
+                 'changes_may_have_occurred': False}
+        for failure in (dict(stale, error_code='permission_revoked'),
+                        dict(stale, changes_may_have_occurred=True), dict(stale, phase='operation')):
+            with self.subTest(failure=failure):
+                self.client.submit = Mock(side_effect=[{'job_id': 'state-job'}, {'job_id': 'choose-job'}])
+                self.client.job = Mock(side_effect=[
+                    self.quick_install_state(),
+                    {'job_id': 'choose-job', 'status': 'failed', 'failure': failure},
+                ])
+                with self.assertRaises(BridgeOperationError) as caught:
+                    self.client.advance_quick_install('Example', install_job_id='install-job')
+                self.assertEqual(caught.exception.job_id, 'choose-job')
+
     def test_failed_job_preserves_recovery_metadata(self):
         self.client.submit = Mock(return_value={'job_id': 'failed-job'})
         self.client.job = Mock(return_value={'job_id': 'failed-job', 'status': 'failed',

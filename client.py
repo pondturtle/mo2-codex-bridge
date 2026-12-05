@@ -16,7 +16,7 @@ MUTATING_ACTIONS = {'create_separator', 'set_mod_priority', 'set_mod_active',
                     'update_archive', 'write_config', 'restore_config', 'hide_file',
                     'unhide_file', 'restore_order', 'remove_empty_separator',
                     'installer_choose', 'remove_mod', 'select_profile', 'place_mod', 'rename_mod',
-                    'nexus_download', 'nexus_download_retry'}
+                    'nexus_download', 'nexus_download_retry', 'resume_staged_update'}
 
 
 class BridgeOperationError(RuntimeError):
@@ -235,14 +235,14 @@ class BridgeClient:
                 raise self._failed_job(job, action)
             if action in {'install_archive', 'update_archive'} and status == 'running':
                 try:
-                    self.advance_quick_install((params or {}).get('name'))
+                    self.advance_quick_install((params or {}).get('name'), install_job_id=job_id)
                 except Exception as error:
                     raise self._pending_error(error, job_id, action, 'installer_helper') from None
             time.sleep(0.15)
         return {'pending': True, 'job_id': job_id,
                 'message': 'Operation may still run. Query this job ID; do not submit a duplicate.'}
 
-    def advance_quick_install(self, expected_name):
+    def advance_quick_install(self, expected_name, *, install_job_id=None):
         receipt = self.submit('installer_state')
         job = self.job(receipt['job_id'])
         if job['status'] == 'failed':
@@ -252,6 +252,8 @@ class BridgeClient:
         dialog = job['result']
         if not dialog.get('installer_open') or dialog.get('title') != 'Quick Install':
             return
+        if install_job_id is not None and dialog.get('install_job_id') != install_job_id:
+            return
         controls = dialog['controls']
         target = next((x for x in controls if x.get('name') == 'nameCombo'), None)
         button = next((x for x in controls if x.get('name') == 'okBtn' and x.get('enabled')), None)
@@ -260,7 +262,15 @@ class BridgeClient:
                          'dialog_revision': dialog['dialog_revision'], 'control_id': button['id']})
             completed = self.job(selection['job_id'])
             if completed['status'] == 'failed':
-                raise self._failed_job(completed, 'installer_choose')
+                error = self._failed_job(completed, 'installer_choose')
+                failure = error.failure
+                if (failure.get('phase') == 'installer_control'
+                        and failure.get('error_code') == 'installer_changed'
+                        and failure['changes_may_have_occurred'] is False):
+                    # The exact dialog may have been accepted by MO2's timer or by the user.
+                    # This optional choice did not act. Keep polling the original install.
+                    return
+                raise error
 
 
 def main():

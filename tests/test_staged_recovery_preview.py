@@ -1,16 +1,23 @@
 """Read-only staged recovery with real receipts and disposable MO2 fixtures."""
 
+import ast
 import json
+import os
 from pathlib import Path
+from queue import Queue
+from threading import Event, get_ident
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
 import test_bridge
-from mo2_codex_bridge.archive_worker import archive_identity
+from mo2_codex_bridge.archive_worker import ArchiveVerifier, archive_identity
 from mo2_codex_bridge.common import digest, write_json
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.nexus_archive import _root
+from mo2_codex_bridge.operations import WRITE_ACTIONS
 from mo2_codex_bridge.staged_payload import capture_staged_payload
 from mo2_codex_bridge.staged_recovery import stage_state_digest, staged_profile_hashes
 
@@ -79,6 +86,157 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
     def inspect(self):
         return self.ops.dispatch('inspect_staged_update', {'job_id': _JOB})
 
+    def launch_fixture(self):
+        source = Path(__file__).resolve().parents[1] / 'mo2_codex_bridge/plugin.py'
+        tree = ast.parse(source.read_bytes(), filename=str(source))
+        plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+        selected = {'tick', 'before_run', 'finished_run'}
+        methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in selected]
+        cls = ast.ClassDef(name='LaunchFixture', bases=[], keywords=[], body=methods, decorator_list=[])
+        module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
+        ns = {'Event': Event, 'time': time, 'WRITE_ACTIONS': WRITE_ACTIONS,
+              'dialogs': SimpleNamespace(accept_quick_install=lambda _: None),
+              'QApplication': SimpleNamespace(activeModalWidget=lambda: None)}
+        exec(compile(module, str(source), 'exec'), ns)
+        owner = ns['LaunchFixture']()
+        owner.ops = self.ops
+        owner.jobs = {}
+        owner.pending = Queue()
+        owner.busy = False
+        owner.active_staged_inspection = None
+        owner.isActive = lambda: True
+        owner.organizer = SimpleNamespace(pluginSetting=lambda *args: True)
+        owner.name = lambda: 'Fixture bridge'
+        owner.audit_job = lambda job: None
+        owner.fail_job = lambda job, error, **details: self.fail(f'Unexpected bridge failure: {error}')
+
+        class FixtureLaunches(set):
+            def starting(self, executable):
+                self.add(executable)
+
+            def finished(self, executable, code):
+                self.remove(executable)
+
+        self.ops.running = FixtureLaunches()
+        self.ops.staged_inspection_interruption = lambda: owner.active_staged_inspection
+        return owner
+
+    def submit_fixture(self, owner, action='inspect_staged_update', **params):
+        request = 'fixture-preview'
+        owner.jobs[request] = {'job_id': request, 'action': action, 'params': params,
+                               'status': 'queued', 'created': time.monotonic()}
+        owner.pending.put_nowait(request)
+        owner.tick()
+        self.assertIsNone(owner.active_staged_inspection)
+        self.assertFalse(owner.busy)
+        receipt = owner.jobs[request]
+        self.assertEqual(receipt['status'], 'done')
+        return receipt['result']
+
+    def assert_launch_deferred(self, result):
+        self.assertEqual(result['status'], 'deferred')
+        self.assertEqual(result['reason'], 'tool_launch_during_inspection')
+        self.assertFalse(result['verified'])
+        self.assertFalse(result['eligible_for_resume_review'])
+        self.assertEqual(result['backup_id'], _BACKUP)
+        self.assertEqual(result['next_read_only_check'], {
+            'action': 'inspect_staged_update', 'params': {'job_id': _JOB},
+        })
+
+    def test_allowed_launch_cancels_worker_and_scopes_interruption_to_one_preview(self):
+        self.write_checkpoint()
+        self.restart()
+        owner = self.launch_fixture()
+        entered = Event()
+        stopped = Event()
+        release = Event()
+        self.addCleanup(release.set)
+        phases = []
+        self.ops.report_job_phase = phases.append
+        caller = get_ident()
+        snapshot_before = self.ops.snapshot()
+        readback_before = {path: digest(path.read_bytes()) for path in self.root.rglob('*') if path.is_file()}
+
+        def verify_until_cancelled(stage, proof, cancelled):
+            entered.set()
+            self.assertNotEqual(get_ident(), caller)
+            self.assertTrue(cancelled.wait(3))
+            stopped.set()
+            self.assertTrue(release.wait(3))
+            raise RuntimeError('Fixture worker cancelled')
+
+        def launch_while_waiting(done, timeout):
+            if entered.is_set() and release.is_set():
+                verifier._future.result(timeout=3)
+                return done()
+            self.assertTrue(entered.wait(3))
+            self.assertFalse(done())
+            self.assertTrue(owner.before_run('Fixture tool'))
+            owner.finished_run('Fixture tool', 0)
+            self.assertFalse(self.ops.running)
+            self.assertTrue(done())
+            return True
+
+        verifier = ArchiveVerifier(launch_while_waiting)
+        self.addCleanup(verifier.close)
+        self.ops.archive_verifier = verifier
+        with patch('mo2_codex_bridge.staged_recovery.verify_staged_payload', verify_until_cancelled):
+            result = self.submit_fixture(owner, job_id=_JOB)
+        self.assert_launch_deferred(result)
+        self.assertTrue(stopped.wait(3))
+        self.assertEqual(phases, ['checking-staged-receipt', 'verifying-staged-payload'])
+
+        cancelled_worker = verifier._future
+        retry = self.submit_fixture(owner, **result['next_read_only_check']['params'])
+        self.assertEqual(retry['status'], 'deferred')
+        self.assertEqual(retry['reason'], 'staged_verification_worker_stopping')
+        self.assertEqual(retry['next_read_only_check'], result['next_read_only_check'])
+        self.assertFalse(retry['verified'])
+        self.assertIs(verifier._future, cancelled_worker)
+
+        release.set()
+        cancelled_worker.exception(timeout=3)
+        phases.clear()
+        retried = self.submit_fixture(owner, **result['next_read_only_check']['params'])
+        self.assertEqual(retried['status'], 'verified_stage')
+        self.assertEqual(phases, ['checking-staged-receipt', 'verifying-staged-payload',
+                                  'rechecking-staged-evidence'])
+        self.assertEqual(self.ops.snapshot(), snapshot_before)
+        self.assertEqual({path: digest(path.read_bytes()) for path in self.root.rglob('*') if path.is_file()},
+                         readback_before)
+
+    def test_fast_exit_after_worker_finishes_still_invalidates_result(self):
+        self.write_checkpoint()
+        self.restart()
+        owner = self.launch_fixture()
+
+        def deliver_after_tool_exits(done, timeout):
+            verifier._future.result(timeout=3)
+            self.assertTrue(done())
+            self.assertTrue(owner.before_run('Fixture tool'))
+            owner.finished_run('Fixture tool', 0)
+            self.assertFalse(self.ops.running)
+            return True
+
+        verifier = ArchiveVerifier(deliver_after_tool_exits)
+        self.addCleanup(verifier.close)
+        self.ops.archive_verifier = verifier
+        self.assert_launch_deferred(self.submit_fixture(owner, job_id=_JOB))
+
+    def test_busy_writes_and_other_reads_still_veto_launch_without_tracking_it(self):
+        owner = self.launch_fixture()
+
+        def attempt_launch(action, params):
+            self.assertTrue(owner.busy)
+            self.assertFalse(owner.before_run('Fixture tool'))
+            self.assertFalse(self.ops.running)
+            return {}
+
+        with patch.object(self.ops, 'dispatch', side_effect=attempt_launch):
+            for action in ('remove_mod', 'update_archive', 'snapshot'):
+                with self.subTest(action=action):
+                    self.submit_fixture(owner, action)
+
     def assert_manual(self, blocker):
         result = self.inspect()
         self.assertEqual(result['status'], 'manual_review')
@@ -112,6 +270,11 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         self.assertTrue(result['verified'])
         self.assertFalse(result['eligible_for_resume_review'])
         self.assertEqual(result['replacement']['priority'], 0)
+        original = next(row for row in self.ops.snapshot()['mods'] if row['name'] == 'A')
+        original_before = next(row for row in self.before['mods'] if row['name'] == 'A')
+        self.assertNotEqual(original['priority'], original_before['priority'])
+        self.assertEqual(result['original']['priority'], original['priority'])
+        self.assertEqual(result['original_priority_before_update'], original_before['priority'])
 
     def test_stage_only_claim_without_terminal_receipt_needs_review(self):
         self.write_checkpoint(activate=False)
@@ -202,6 +365,69 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         self.payload.write_bytes(b'changed replacement payload')
         self.assertEqual(self.ops.snapshot()['revision'], previous)
         self.assert_manual('staged_payload_reverification_failed')
+
+    def test_change_after_worker_completion_is_rejected_at_delivery(self):
+        self.write_checkpoint()
+        self.restart()
+        run = self.ops.archive_verifier.run
+        initial = self.payload.read_bytes()
+        backup = self.staged / 'displaced.dds'
+
+        def edit_same_size_and_mtime():
+            before = self.payload.stat()
+            self.payload.write_bytes(b'X' * len(initial))
+            os.utime(self.payload, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        def replace_with_identical_bytes():
+            self.payload.rename(backup)
+            self.payload.write_bytes(initial)
+            backup.unlink()
+
+        added = self.payload.with_name('added.dds')
+        cases = (edit_same_size_and_mtime, replace_with_identical_bytes,
+                 self.payload.unlink, lambda: added.write_bytes(b'New staged file'))
+        for change in cases:
+            with self.subTest(change=change):
+                # Restore only the payload between cases. The checkpoint's
+                # directory identity remains unchanged throughout.
+                backup.unlink(missing_ok=True)
+                added.unlink(missing_ok=True)
+                self.payload.write_bytes(initial)
+
+                def verify_then_change(*args):
+                    result = run(*args)
+                    change()
+                    return result
+
+                revision = self.ops.snapshot()['revision']
+                with patch.object(self.ops.archive_verifier, 'run', side_effect=verify_then_change):
+                    self.assert_manual('staged_payload_changed_after_verification')
+                self.assertEqual(self.ops.snapshot()['revision'], revision)
+
+    def test_new_reparse_point_evidence_is_rejected_at_delivery(self):
+        self.write_checkpoint()
+        self.restart()
+        run = self.ops.archive_verifier.run
+        lstat = Path.lstat
+        verified = False
+
+        def verify_then_link(*args):
+            nonlocal verified
+            evidence = run(*args)
+            verified = True
+            return evidence
+
+        def stat_fixture(path):
+            info = lstat(path)
+            if verified and path == self.payload:
+                # The sandbox denies creating Windows links. Model the
+                # observed leaf switching to a reparse point after hashing.
+                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
+            return info
+
+        with (patch.object(self.ops.archive_verifier, 'run', side_effect=verify_then_link),
+              patch.object(Path, 'lstat', stat_fixture)):
+            self.assert_manual('staged_payload_changed_after_verification')
 
     def test_profile_file_bytes_must_match_even_with_same_live_snapshot(self):
         self.write_checkpoint()

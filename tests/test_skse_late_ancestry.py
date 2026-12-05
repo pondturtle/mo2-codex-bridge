@@ -1,5 +1,6 @@
 """Exercise the birth checks for branches tied to an observed MO2 launch."""
 import unittest
+from unittest.mock import patch
 
 from mo2_codex_bridge.running_apps import _ProcessLineage
 
@@ -35,6 +36,24 @@ class LateAncestryTests(unittest.TestCase):
         rows = {**BASE, **TREE, PARENT: (EXPLORER, 516), 23: (999, 6)}
         self.assertEqual(self.graph.observe(rows, recover=True), set())
         self.assertEqual(self.stamps.calls, [])
+
+    def test_owner_baseline_birth_queries_are_bounded_and_only_disprove_exact_edges(self):
+        children = {pid: (OWNER, pid + 100) for pid in range(50, 56)}
+        unrelated = {70: (EXPLORER, 170)}
+        graph = _ProcessLineage(OWNER, {**BASE, **children, **unrelated}, self.stamps)
+        self.stamps.stamps.update({
+            (OWNER, BASE[OWNER][1]): (BOOT, 500),
+            (50, 150): (BOOT, 499),
+            (51, 151): (BOOT, 500),
+            (52, 152): (BOOT + 1, 200),
+            (53, 153): (BOOT, 490),
+        })
+        with patch.object(graph, "_MAX_BIRTH_QUERIES", 4):
+            proof = graph.exclude_older_baseline_owner_links()
+        self.assertEqual(self.stamps.calls, [(OWNER, BASE[OWNER][1]), (50, 150), (51, 151), (52, 152)])
+        self.assertEqual([item["pid"] for item in proof], [50])
+        self.assertNotIn(150, graph._launch_sequences())
+        self.assertTrue({151, 152, 153, 154, 155} <= graph._launch_sequences())
 
     def test_late_birth_proof_can_confirm_an_already_guarded_child(self):
         rows = {**BASE, **TREE}

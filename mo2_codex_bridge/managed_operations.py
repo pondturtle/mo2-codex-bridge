@@ -1,13 +1,13 @@
 """Validated native mod operations with verified saved state and recovery evidence."""
 from contextlib import nullcontext
-import hashlib
 import json
-import os
 import re
-import shutil
 from pathlib import Path
 
-from .archive_worker import archive_identity, archive_path, validate_archive, verify_archive_identity
+from .archive_worker import (
+    ArchiveEvidenceChanged, ArchiveVerificationError, archive_identity, archive_path,
+    validate_archive, verify_archive_identity,
+)
 from .common import contained_path, digest, safe_name, write_json
 from .mod_persistence import ModListPersistence
 from .persistence import PluginPersistence
@@ -17,22 +17,27 @@ from .prospective_plugins import (
     comparison_mods, native_relationship_order, plan_activation, provider_identity, read_headers,
     verify_activation, verify_activation_providers,
 )
-from .staged_payload import capture_staged_payload, staged_directory_identity
-from .staged_recovery import stage_state_digest, staged_profile_hashes
+from .removal_backup import confirm_removal_backup, prepare_removal_backup
+from .staged_payload import (
+    StagedPayloadEvidenceChanged, StagedPayloadMismatch, capture_staged_payload_with_evidence,
+    confirm_staged_payload_current, staged_directory_identity,
+)
+from .staged_recovery import STAGED_STATE_PROOF_VERSION, stage_payload_warnings, stage_state_digest, staged_profile_hashes
 
 _GENERIC = {'expected_profile', 'expected_revision'}
 _ARCHIVE_OPTIONS = {'name', 'archive', 'priority', 'expected_sha256'}
 
 
 class _Change:
-    def __init__(self, ops, backup, action):
+    def __init__(self, ops, backup, action, *, comparison_snapshot=None):
         self.ops, self.backup = ops, Path(backup)
         self.before = ops.snapshot()
         self.context = recovery_context(self.before)
         self.progress = {'stage':'preflight', 'action':action,
                          'changes_may_have_occurred':False, 'completed_steps':[]}
         self.metadata_aliases = []
-        self.comparison_before = {**self.before,'mods':comparison_mods(ops,self.before['mods'],self.metadata_aliases)}
+        baseline = self.before if comparison_snapshot is None else comparison_snapshot
+        self.comparison_before = {**baseline,'mods':comparison_mods(ops,baseline['mods'],self.metadata_aliases)}
         if self.metadata_aliases:
             write_json(self.backup/'metadata-identity-proof.json',{'mod_aliases':self.metadata_aliases})
 
@@ -76,7 +81,7 @@ class _Change:
             raise RuntimeError('A game or MO2 tool is running; no further native setters applied')
         if unchanged and current['revision'] != self.before['revision']:
             raise ValueError('MO2 state changed during preflight; inspect before retrying')
-        if self.progress['action'] in {'install_archive', 'update_archive'}:
+        if self.progress['action'] in {'install_archive', 'update_archive', 'resume_staged_update'}:
             self.ops.check_write_policy()
         return current
 
@@ -119,22 +124,49 @@ def _new_name(ops, value, *, separator=False):
     return name
 
 
-def _hash_file(path):
-    value = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        while chunk := stream.read(1024 * 1024):
-            value.update(chunk)
-    return value.hexdigest()
-
-
-def _archive_hash(ops, path):
+def _archive_hash(ops, path, *, retry_interrupted=False):
     verifier = getattr(ops, 'archive_verifier', None)
-    return archive_identity(path) if verifier is None else verifier.hash(path)
+    if verifier is None:
+        return archive_identity(path)
+    if retry_interrupted:
+        return verifier.hash(path, retry_interrupted=True)
+    return verifier.hash(path)
 
 
 def _same_archive(ops, path, expected):
     if _archive_hash(ops, path) != expected:
         raise ValueError('Archive changed since preflight; inspect before retrying')
+
+
+def _verify_source_after_install(change, archive, expected, revision):
+    """Recheck the original source before moving or enabling the staged mod."""
+    ops = change.ops
+    change.step('verify-installed-archive')
+    try:
+        actual = _archive_hash(ops, archive, retry_interrupted=True)
+    except ArchiveVerificationError as error:
+        error.bridge_failure = {'reason': error.reason}
+        raise
+    except ArchiveEvidenceChanged as error:
+        error.bridge_failure = {'reason': 'source_archive_changed'}
+        raise
+    except Exception as error:
+        error.bridge_failure = {'reason': 'archive_verification_worker_failed'}
+        raise
+    if actual != expected:
+        error = ValueError('Archive changed since preflight; inspect before retrying')
+        error.bridge_failure = {'reason': 'source_archive_changed'}
+        raise error
+    if change.guard()['revision'] != revision:
+        raise RuntimeError('MO2 state changed during archive verification; inspect installed outcome')
+    try:
+        verify_archive_identity(archive, expected)
+    except ArchiveEvidenceChanged as error:
+        error.bridge_failure = {'reason': 'source_archive_changed'}
+        raise
+    except (OSError, ValueError) as error:
+        error.bridge_failure = {'reason': 'source_archive_identity_unverified'}
+        raise
 
 
 def _approved_archive_state(change, params):
@@ -206,7 +238,7 @@ def _save_plugins(change):
     validate_plugin_state(current['plugins'], order, states, primary, order)
     commit = PluginPersistence(change.ops.o, change.ops.m, change.ops.wait_until)
     change.step('verify-plugin-save')
-    result = commit.commit(order, states, before_write=change.ops.check_write_policy)
+    result = commit.commit(order, states, before_write=change.guard)
     change.guard()
     return result
 
@@ -255,7 +287,7 @@ def create_separator(ops, params, backup):
 
 
 def _unchanged_plugins(change, current):
-    if _facts(current['plugins'],provider_mods=comparison_mods(change.ops,current['mods']),resolver=change.ops.o.resolvePath) != _facts(change.before['plugins'],provider_mods=change.comparison_before['mods'],resolver=change.ops.o.resolvePath):
+    if _facts(current['plugins'],provider_mods=comparison_mods(change.ops,current['mods']),resolver=change.ops.o.resolvePath) != _facts(change.comparison_before['plugins'],provider_mods=change.comparison_before['mods'],resolver=change.ops.o.resolvePath):
         raise RuntimeError('Existing plugin identity, state or relative order changed during archive staging')
 
 
@@ -304,7 +336,7 @@ def _commit_activation_order(change, activation, *, permit_active=()):
     verify_activation(ops,activation,change.guard())
 
 
-def _install(change, plan, *, checkpoint=None):
+def _install(change, plan, *, check_saved_profile, checkpoint=None):
     ops = change.ops
     saved = ModListPersistence(ops.o, ops.wait_until)
     PluginPersistence(ops.o, ops.m, ops.wait_until)
@@ -318,6 +350,7 @@ def _install(change, plan, *, checkpoint=None):
     change.guard(unchanged=True)
     installer = getattr(ops, 'archive_installer', nullcontext)
     with installer():
+        check_saved_profile()
         verify_archive_identity(archive, proof)
         change.step('native-install', mutating=True)
         created = ops.o.installMod(str(archive), plan['name'])
@@ -346,11 +379,7 @@ def _install(change, plan, *, checkpoint=None):
     if staged_active:
         raise RuntimeError('Native installer unexpectedly enabled the new mod before activation preflight')
     _unchanged_plugins(change,current)
-    change.step('verify-installed-archive')
-    _same_archive(ops, archive, proof)
-    if change.guard()['revision'] != current['revision']:
-        raise RuntimeError('MO2 state changed during archive verification; inspect installed outcome')
-    verify_archive_identity(archive, proof)
+    _verify_source_after_install(change, archive, proof, current['revision'])
     activation = None
     if plan['active'] is True:
         headers = read_headers(ops,installed_name)
@@ -395,10 +424,10 @@ def _install(change, plan, *, checkpoint=None):
             **persistence,**plugin_save,'verified_files':plugin_save['verified_files']+['modlist.txt']}
 
 
-def install_archive(ops, params, backup):
+def install_archive(ops, params, backup, *, check_saved_profile):
     with _Change(ops, backup, 'install_archive') as change:
         _approved_archive_state(change, params)
-        return _install(change, _install_plan(ops, params))
+        return _install(change, _install_plan(ops, params), check_saved_profile=check_saved_profile)
 
 
 def _update_mod_record(row):
@@ -416,6 +445,7 @@ def _capture_update_checkpoint(change, checkpoint, plan, current):
     original = _mod_snapshot(current, checkpoint['original']['name'])
     reason = None
     proof = None
+    verification_failure = None
     original_path = Path(checkpoint['original']['path'])
     intended_path = Path(change.before['paths']['mods']) / plan['name']
     if not original['active'] or Path(original['path']) != original_path:
@@ -430,8 +460,11 @@ def _capture_update_checkpoint(change, checkpoint, plan, current):
             if staged_directory_identity(original_path) != checkpoint['original_identity']:
                 raise ValueError('The original mod directory changed since preflight')
             profile_hashes = staged_profile_hashes(current)
-            proof = change.ops.archive_verifier.run(
-                capture_staged_payload, plan['archive'], plan['archive_identity'], intended_path)
+            proof, evidence = change.ops.archive_verifier.run(
+                capture_staged_payload_with_evidence, plan['archive'], plan['archive_identity'], intended_path)
+        except (StagedPayloadEvidenceChanged, StagedPayloadMismatch) as error:
+            verification_failure = error
+            reason = str(error)
         except OSError:
             reason = 'A source, staged file, or saved profile list could not be read'
         except (ValueError, RuntimeError) as error:
@@ -441,14 +474,151 @@ def _capture_update_checkpoint(change, checkpoint, plan, current):
     if proof is not None:
         if staged_profile_hashes(current) != profile_hashes:
             raise RuntimeError('Saved profile files changed during staged payload verification; inspect the original job')
+
+        def recheck_payload():
+            confirm_staged_payload_current(intended_path, evidence)
+
+        change.step('recheck-staged-payload-after-verification')
+        recheck_payload()
+        state_hash = stage_state_digest(current, protected_mods=(original['name'], replacement['name']))
         _write_update_checkpoint(change, checkpoint, 'verified', replacement=replacement, proof=proof,
-                                 verified_revision=current['revision'], state_sha256=stage_state_digest(current),
+                                 verified_revision=current['revision'], state_sha256=state_hash,
+                                 state_proof_version=STAGED_STATE_PROOF_VERSION,
                                  saved_profile_hashes=profile_hashes)
-    else:
-        _write_update_checkpoint(change, checkpoint, 'staged', replacement=replacement, proof_reason=reason)
+        return recheck_payload
+    _write_update_checkpoint(change, checkpoint, 'staged', replacement=replacement, proof_reason=reason)
+    if verification_failure is not None and checkpoint['activate_update']:
+        raise verification_failure
+    return None
 
 
-def update_archive(ops,params,backup):
+def _plan_update_activation(change, name, original):
+    if not original['active']:
+        return None, None, None
+    change.step('verify-staged-plugin-activation')
+    ops = change.ops
+    headers = read_headers(ops, name)
+    staged = change.guard()
+    _unchanged_plugins(change, staged)
+    _existing_preserved(change, staged, name)
+    staged = {**staged, 'mods': comparison_mods(ops, staged['mods'])}
+    activation = plan_activation(ops, change.comparison_before, staged, name, headers,
+                                 disabling=original['name'], target_priority=original['priority'])
+    intermediate = plan_activation(ops, change.comparison_before, staged, name, headers,
+                                   target_priority=original['priority'])
+    activation['native_seed'] = intermediate['order']
+    return activation, intermediate, headers
+
+
+def _apply_update_activation(change, name, original, activation, intermediate, headers, *, recheck_payload=None):
+    old_name = original['name']
+    ops = change.ops
+    if recheck_payload is not None:
+        change.step('recheck-staged-payload-before-activation')
+        recheck_payload()
+    _move(change, name, original['priority'])
+    _unchanged_plugins(change, change.guard())
+    if activation is None:
+        return
+    if read_headers(ops, name) != headers:
+        raise ValueError('Updated plugin headers changed before activation')
+    current = change.guard()
+    _unchanged_plugins(change, current)
+    _existing_preserved(change, current, name)
+    staged = _mod_snapshot(current, name)
+    if staged['active'] or staged['priority'] != original['priority']:
+        raise RuntimeError('Staged replacement activation or priority changed before enabling it')
+    verify_activation_providers(ops, current, activation['provider_keys'])
+    # Keep an original provider visible until the replacement is enabled.
+    # A no-provider gap makes MO2 forget disabled optional states.
+    if recheck_payload is not None:
+        change.step('recheck-staged-payload-before-enabling-replacement')
+        recheck_payload()
+    change.step('activate-updated-version-beside-previous', mutating=True)
+    ops.o.modList().setActive(name, True)
+    change.completed(mod=name, active=True, previous_still_active=True)
+    change.guard()
+    ops.refresh()
+    current = change.guard()
+    if not _mod_snapshot(current, name)['active']:
+        raise RuntimeError('MO2 did not enable the replacement; previous version remains enabled')
+    _commit_activation_order(change, intermediate)
+    _save_plugins(change)
+    current = change.guard()
+    _existing_preserved(change, current, name)
+    verify_activation(ops, intermediate, current)
+    if read_headers(ops, name) != headers:
+        raise ValueError('Updated plugin headers changed before disabling the previous version')
+    current = change.guard()
+    _existing_preserved(change, current, name)
+    verify_activation(ops, intermediate, current)
+    staged = _mod_snapshot(current, name)
+    if not staged['active'] or staged['priority'] != original['priority']:
+        raise RuntimeError('Replacement activation or priority changed before previous version deactivation')
+    extra_provider_keys = sorted(set(activation['provider_keys']) - set(intermediate['provider_keys']))
+    verify_activation_providers(ops, current, extra_provider_keys)
+    if recheck_payload is not None:
+        change.step('recheck-staged-payload-before-disabling-original')
+        try:
+            recheck_payload()
+        except (OSError, ValueError, RuntimeError):
+            change.progress['observed_activation'] = {
+                'original': {'name': old_name, 'active': _mod_snapshot(current, old_name)['active']},
+                'replacement': {'name': name, 'active': staged['active']},
+            }
+            change.progress['rollback_skipped_reason'] = (
+                'Disabling the replacement could rewrite plugin choices or order after native activation')
+            raise
+    change.step('disable-previous-version', mutating=True)
+    ops.o.modList().setActive(old_name, False)
+    change.completed(mod=old_name, active=False)
+    change.guard()
+    ops.refresh()
+    _commit_activation_order(change, activation, permit_active=(old_name,))
+
+
+def _verify_update_result(change, name, original, activate, activation, saved):
+    old_name = original['name']
+
+    def check():
+        current = change.guard()
+        _existing_preserved(change, current, name, permit_active=(old_name,) if activate else ())
+        previous = _mod_snapshot(current, old_name)
+        updated = _mod_snapshot(current, name)
+        if previous['active'] != (False if activate else original['active']):
+            raise RuntimeError('Previous version activation differs from update plan')
+        if updated['active'] != (original['active'] if activate else False):
+            raise RuntimeError('Updated version activation differs from update plan')
+        if activate and updated['priority'] != original['priority']:
+            raise RuntimeError('Updated version priority differs from update plan')
+        if not Path(previous['path']).is_dir():
+            raise RuntimeError('Previous version folder is missing')
+        if activation is None:
+            _unchanged_plugins(change, current)
+        else:
+            verify_activation(change.ops, activation, current)
+
+    check()
+    change.step('verify-update-mod-save')
+    mod_save = saved.verify(change.guard()['mods'], check)
+    plugin_save = _save_plugins(change)
+    check()
+    current = change.guard()
+    matches, reason = saved.saved_matches(saved.read_saved_bytes(), current['mods'])
+    if not matches:
+        raise RuntimeError('Saved mod order changed after plugin verification: ' + reason)
+    previous = _mod_snapshot(current, old_name)
+    updated = _mod_snapshot(current, name)
+    return {'active': updated['active'], 'priority': updated['priority'],
+            'previous_mod': old_name, 'previous_mod_preserved': True,
+            'previous_mod_active': previous['active'], 'previous_mod_priority': previous['priority'],
+            'previous_mod_priority_before_update': original['priority'],
+            'update_activated': activate, **mod_save, **plugin_save,
+            'verified_files': plugin_save['verified_files'] + ['modlist.txt'],
+            'scope': 'New version preserved separately; enabled-state changes affect only the current profile'}
+
+
+def update_archive(ops, params, backup, *, check_saved_profile):
     with _Change(ops,backup,'update_archive') as change:
         _approved_archive_state(change, params)
         _fields(params, _ARCHIVE_OPTIONS | {'mod', 'activate_update'})
@@ -478,131 +648,29 @@ def update_archive(ops,params,backup):
         }
         change.guard(unchanged=True)
         _write_update_checkpoint(change, checkpoint, 'intent')
-        result=_install(change,plan,checkpoint=checkpoint)
+        result = _install(change, plan, checkpoint=checkpoint, check_saved_profile=check_saved_profile)
         if not result['installed']:
             return result
         saved=ModListPersistence(ops.o,ops.wait_until)
         activation=None
         if activate:
-            _capture_update_checkpoint(change, checkpoint, plan, change.guard())
+            recheck_payload = _capture_update_checkpoint(change, checkpoint, plan, change.guard())
             # Prove the intended headers before even moving the staged entry.
             # Its future priority is modeled while original providers stay active.
-            if old_record['active']:
-                change.step('verify-staged-plugin-activation')
-                headers=read_headers(ops,result['name'])
-                staged=change.guard()
-                staged={**staged,'mods':comparison_mods(ops,staged['mods'])}
-                activation=plan_activation(ops,change.comparison_before,staged,result['name'],headers,
-                    disabling=old_name,target_priority=old_record['priority'])
-                intermediate=plan_activation(ops,change.comparison_before,staged,result['name'],headers,
-                    target_priority=old_record['priority'])
-                activation['native_seed']=intermediate['order']
+            activation, intermediate, headers = _plan_update_activation(change, result['name'], old_record)
             change.guard()
             _write_update_checkpoint(change, checkpoint, 'activation_started')
-            _move(change,result['name'],old_record['priority'])
-            _unchanged_plugins(change,change.guard())
-            if activation is not None:
-                if read_headers(ops,result['name'])!=headers:
-                    raise ValueError('Updated plugin headers changed before activation')
-                current = change.guard()
-                _unchanged_plugins(change,current)
-                _existing_preserved(change,current,result['name'])
-                staged = _mod_snapshot(current,result['name'])
-                if staged['active'] or staged['priority'] != old_record['priority']:
-                    raise RuntimeError('Staged replacement activation or priority changed before enabling it')
-                verify_activation_providers(ops,current,activation['provider_keys'])
-                # Keep an old provider visible until the replacement is enabled.
-                # A no-provider gap makes MO2 forget disabled optional states.
-                # At old priority the replacement is immediately BELOW the old
-                # entry shifted upward, so old-owned plugins still win here.
-                change.step('activate-updated-version-beside-previous',mutating=True)
-                ops.o.modList().setActive(result['name'],True)
-                change.completed(mod=result['name'],active=True,previous_still_active=True)
-                change.guard()
-                ops.refresh()
-                current=change.guard()
-                if not _mod_snapshot(current,result['name'])['active']:
-                    raise RuntimeError('MO2 did not enable the replacement; previous version remains enabled')
-                _commit_activation_order(change,intermediate)
-                _save_plugins(change)
-                current=change.guard()
-                _existing_preserved(change,current,result['name'])
-                verify_activation(ops,intermediate,current)
-                if read_headers(ops,result['name'])!=headers:
-                    raise ValueError('Updated plugin headers changed before disabling the previous version')
-                current=change.guard()
-                _existing_preserved(change,current,result['name'])
-                verify_activation(ops,intermediate,current)
-                staged = _mod_snapshot(current,result['name'])
-                if not staged['active'] or staged['priority'] != old_record['priority']:
-                    raise RuntimeError('Replacement activation or priority changed before previous version deactivation')
-                extra_provider_keys = sorted(set(activation['provider_keys']) - set(intermediate['provider_keys']))
-                verify_activation_providers(ops,current,extra_provider_keys)
-                change.step('disable-previous-version',mutating=True)
-                ops.o.modList().setActive(old_name,False)
-                change.completed(mod=old_name,active=False)
-                change.guard()
-                ops.refresh()
-                _commit_activation_order(change,activation,permit_active=(old_name,))
-        def check():
-            current=change.guard()
-            _existing_preserved(change,current,result['name'],permit_active=(old_name,) if activate else ())
-            previous=_mod_snapshot(current,old_name)
-            updated=_mod_snapshot(current,result['name'])
-            if previous['active']!=(False if activate else old_record['active']):
-                raise RuntimeError('Previous version activation differs from update plan')
-            if updated['active']!=(old_record['active'] if activate else False):
-                raise RuntimeError('Updated version activation differs from update plan')
-            if activate and updated['priority']!=old_record['priority']:
-                raise RuntimeError('Updated version priority differs from update plan')
-            if not Path(previous['path']).is_dir():
-                raise RuntimeError('Previous version folder is missing')
-            if activation is None:
-                _unchanged_plugins(change,current)
-            else:
-                verify_activation(ops,activation,current)
-        check()
-        change.step('verify-update-mod-save')
-        mod_save=saved.verify(change.guard()['mods'],check)
-        plugin_save=_save_plugins(change)
-        check()
-        current=change.guard()
-        previous=_mod_snapshot(current,old_name)
-        updated=_mod_snapshot(current,result['name'])
+            _apply_update_activation(change, result['name'], old_record, activation, intermediate, headers,
+                                     recheck_payload=recheck_payload)
+        verified = _verify_update_result(change, result['name'], old_record, activate, activation, saved)
         if activate:
+            if recheck_payload is not None:
+                change.step('recheck-activated-stage-payload')
+                recheck_payload()
             _write_update_checkpoint(change, checkpoint, 'completed')
         else:
-            _capture_update_checkpoint(change, checkpoint, plan, current)
-        return {**result,'active':updated['active'],'priority':updated['priority'],
-                'previous_mod':old_name,'previous_mod_preserved':True,
-                'previous_mod_active':previous['active'],'previous_mod_priority':previous['priority'],
-                'update_activated':activate,**mod_save,**plugin_save,
-                'verified_files':plugin_save['verified_files']+['modlist.txt'],
-                'scope':'New version preserved separately; enabled-state changes affect only the current profile'}
-
-
-def _tree_manifest(root):
-    root = Path(root)
-    if not root.is_dir() or root.is_symlink() or (hasattr(root,'is_junction') and root.is_junction()):
-        raise ValueError('Removal requires an unlinked regular mod folder')
-    directories, files = [], []
-    for folder, dirs, names in os.walk(root, followlinks=False):
-        for name in dirs + names:
-            entry = Path(folder) / name
-            if entry.is_symlink() or (hasattr(entry,'is_junction') and entry.is_junction()):
-                raise ValueError('Mod contains links or junctions; removal refused')
-        directories += [(Path(folder)/name).relative_to(root).as_posix() for name in dirs]
-        for name in names:
-            entry = Path(folder)/name
-            if not entry.is_file():
-                raise ValueError('Unexpected mod entry prevents verified removal')
-            before = entry.stat()
-            value = _hash_file(entry)
-            after = entry.stat()
-            if (before.st_size,before.st_mtime_ns) != (after.st_size,after.st_mtime_ns):
-                raise ValueError('Mod file changed while its removal backup was being prepared')
-            files.append({'path':entry.relative_to(root).as_posix(),'bytes':after.st_size,'sha256':value})
-    return {'directories':sorted(directories),'files':sorted(files,key=lambda item:item['path'])}
+            _capture_update_checkpoint(change, checkpoint, plan, change.guard())
+        return {**result, **verified, **stage_payload_warnings(checkpoint)}
 
 
 def _removal_plan(change, name):
@@ -629,8 +697,13 @@ def _removal_plan(change, name):
             'order':order,'states':states,'removed_plugins':sorted(removed)}
 
 
-def remove_mod(ops, params, backup):
+def remove_mod(ops, params, backup, *, check_saved_profile):
     with _Change(ops, backup, 'remove_mod') as change:
+        def report(phase):
+            reporter = getattr(ops, 'report_job_phase', None)
+            if reporter is not None:
+                reporter(phase)
+
         _fields(params, {'mod','acknowledge_shared_folder'})
         if params.get('acknowledge_shared_folder') is not True:
             raise ValueError('Removing a mod affects every profile. Explicitly acknowledge_shared_folder=true.')
@@ -639,30 +712,37 @@ def remove_mod(ops, params, backup):
             raise ValueError('Use remove_empty_separator for a separator')
         name = mod.name()
         root = Path(mod.absolutePath())
+        if root.resolve() == Path(ops.o.modsPath()).resolve():
+            raise ValueError('Removal target is the shared Mods root')
         plan = _removal_plan(change, name)
         saved = ModListPersistence(ops.o, ops.wait_until)
         PluginPersistence(ops.o, ops.m, ops.wait_until)
         change.step('preserve-removal-folder')
-        manifest = _tree_manifest(root)
-        total = sum(item['bytes'] for item in manifest['files'])
-        if shutil.disk_usage(change.backup).free < total + 64 * 1024 * 1024:
-            raise ValueError('Not enough space to preserve the mod before removal')
+        report('preserving-removal-backup')
+        evidence = ops.archive_verifier.run(prepare_removal_backup, root, change.backup, name, change.context)
         copy = change.backup / 'removed-mod'
-        record = change.backup / 'removed-mod.json'
-        if copy.exists() or record.exists():
-            raise FileExistsError('Removal recovery files already exist')
-        shutil.copytree(root, copy)
-        if _tree_manifest(copy) != manifest or _tree_manifest(root) != manifest:
-            raise ValueError('Removal recovery bytes or original files changed; no removal made')
-        write_json(record, {'mod':name,'original_path':str(root),'context':change.context,
-                           'payload':manifest,'bytes':total})
-        if json.loads(record.read_text(encoding='utf-8'))['payload'] != manifest:
-            raise ValueError('Saved removal recovery manifest failed verification')
+        change.guard(unchanged=True)
+        mod = ops.mod(name, writable=True)
+        if mod.name() != name or Path(mod.absolutePath()) != root or mod.isSeparator():
+            raise ValueError('Removal target changed before native removal')
+        report('rechecking-removal-backup')
+        profile_refusal = None
+
+        def recheck_profile():
+            nonlocal profile_refusal
+            try:
+                check_saved_profile()
+            except Exception as error:
+                # The profile may refuse the operation while the removal copy
+                # still verifies. Finish the watched file checks for recovery.
+                profile_refusal = error
+
+        confirm_removal_backup(root, change.backup, evidence, check_saved_profile=recheck_profile)
         change.progress.update(mod_files_backup=str(copy), removal_backup_verified=True)
-        change.guard(unchanged=True)
-        if _tree_manifest(copy) != manifest or _tree_manifest(root) != manifest:
-            raise ValueError('Removal recovery changed immediately before native removal')
-        change.guard(unchanged=True)
+        if profile_refusal is not None:
+            raise profile_refusal
+        change.guard_context()
+        report('removing-mod')
         change.step('native-remove', mutating=True)
         removed = ops.o.modList().removeMod(mod)
         change.completed(native_remove_returned=bool(removed),mod=name)
@@ -670,8 +750,11 @@ def remove_mod(ops, params, backup):
             raise RuntimeError('MO2 did not confirm mod removal; inspect the retained recovery copy')
         change.guard_context()
         change.step('refresh-after-native-remove')
+        report('refreshing-after-removal')
         ops.refresh()
         change.guard_context()
+
+        report('verifying-removal-saved-state')
         def check():
             current = change.guard()
             if any(item['name'].casefold()==name.casefold() for item in current['mods']) or root.exists():
@@ -680,14 +763,26 @@ def remove_mod(ops, params, backup):
                 raise RuntimeError('Other mod identity, order or enabled state changed during removal')
             if _facts(current['plugins'],provider_mods=comparison_mods(ops,current['mods']),resolver=ops.o.resolvePath) != plan['plugins']:
                 raise RuntimeError('Surviving plugin identity, headers, order or enabled state changed during removal')
+            return current
         check()
         change.step('persist-removed-plugin-lists')
-        persistence = PluginPersistence(ops.o, ops.m, ops.wait_until).commit(
-            plan['order'], plan['states'], before_write=ops.check_write_policy)
-        check()
+        plugin_save = PluginPersistence(ops.o, ops.m, ops.wait_until)
+        persistence = plugin_save.commit(plan['order'], plan['states'], before_write=ops.check_write_policy,
+                                         reuse_saved=not plan['removed_plugins'])
         change.step('verify-removed-mod-save')
-        mod_save = saved.verify(change.guard()['mods'],check)
-        check()
+        mod_save = saved.verify(check()['mods'], check)
+        current = check()
+        plugins = sorted(current['plugins'], key=lambda row: row['priority'])
+        enabled = [row['load_order'] for row in plugins if row['active']]
+        if enabled != list(range(len(enabled))) or any(row['load_order'] != -1 for row in plugins if not row['active']):
+            raise RuntimeError('MO2 derived plugin indexes changed while verifying removal')
+        if persistence.get('reused_saved_plugin_lists'):
+            matches = plugin_save.matching_native_saved_bytes(plan['order'], plan['states']) is not None
+            reason = 'native file bytes or identity could not be verified'
+        else:
+            matches, reason = plugin_save.saved_matches(plan['order'], plan['states'])
+        if not matches:
+            raise RuntimeError('Saved plugin state changed while verifying removal: ' + reason)
         return {'removed':True,'name':name,'mod_files_backup':str(copy),
                 'removal_backup_verified':True,'removed_plugins':plan['removed_plugins'],
                 **persistence,**mod_save,

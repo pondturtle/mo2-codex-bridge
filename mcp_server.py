@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import re
 import sys
 
 from client import BridgeClient, failure_details
@@ -10,17 +11,18 @@ from mo2_codex_bridge.common import VERSION
 READ = ['status', 'snapshot', 'downloads', 'file_conflict', 'mod_conflicts', 'read_config',
         'diagnostics', 'backups', 'logs', 'api_capabilities', 'installer_state', 'profiles',
         'native_mod_backups', 'mod_profile_usage', 'preview_mod_change', 'preview_optional_plugin', 'preview_mod_replacement',
-        'nexus_files', 'nexus_download_status', 'nexus_find_archive', 'inspect_staged_update']
+        'nexus_files', 'nexus_download_status', 'nexus_find_archive', 'inspect_staged_update', 'search_recovery_history', 'profile_state_diff']
 WRITE = ['create_separator', 'set_mod_priority', 'set_mod_active', 'set_plugin_active',
          'set_plugin_order', 'install_archive', 'update_archive', 'write_config',
          'restore_config', 'hide_file', 'unhide_file', 'restore_order', 'remove_empty_separator', 'installer_choose',
-         'remove_mod', 'select_profile', 'place_mod', 'rename_mod', 'nexus_download', 'nexus_download_retry']
+         'remove_mod', 'select_profile', 'place_mod', 'rename_mod', 'nexus_download', 'nexus_download_retry', 'resume_staged_update']
 SCHEMA_PARAMS = {'type': 'object', 'additionalProperties': True,
                  'description': 'Operation-specific parameters as described in the tool description.'}
 TOOLS = [
     {'name': 'mo2_inspect',
      'description': 'Read live MO2 state. First call snapshot to obtain current profile and revision. '
                     'status/snapshot/downloads/diagnostics/backups/api_capabilities take no parameters. '
+                    'api_capabilities compares the running connector and bridge action lists and versions. '
                     'file_conflict: {path:relative_data_path}; mod_conflicts: {mod,max_files?:300,offset?:0}; '
                     'read_config: {scope:mod|profile|overwrite,mod?:name,path:relative_file}; logs: {lines?:50}. '
                     'installer_state reads controls in a supported, currently active bridge installer; no params. '
@@ -33,7 +35,10 @@ TOOLS = [
                     'apply only the approved preview using its plan_token, expected_profile and expected_revision. '
                     'preview_optional_plugin:{plugin:exact_visible_name}; reports current provider, alternatives, masters and active dependents. '
                     'preview_mod_replacement:{mod:exact_active_name,replacement:exact_disabled_name}; previews the staged switch. '
-                    'inspect_staged_update:{job_id:bridge_job_id}; read-only recovery preview for an existing staged update. '
+                    'search_recovery_history:{mod?:exact_name,profile?:exact_name,limit?:1_to_50,cursor?:opaque}; '
+                    'find interrupted update receipts and follow next_read_only_check to search older backups. '
+                    'profile_state_diff:{expected_profile?,expected_revision?,limit?:1_to_50}; compare saved and live profile order and activation. '
+                    'inspect_staged_update:{job_id:bridge_job_id}; read-only recovery preview and resume eligibility for an existing staged update. '
                     'nexus_files:{url:public_Nexus_mod_or_file_link,file_id?:int,offset?:int,limit?:1_to_50,retry_lookup?:bool} resolves public files or exact metadata. '
                     'After an exact metadata timeout, retry_lookup:true explicitly starts a new read-only lookup for that file. '
                     'nexus_find_archive:{url:exact_Nexus_file_or_mod_link,file_id?:int}; verifies an existing exact MO2 archive using local metadata and SHA-256. '
@@ -50,6 +55,7 @@ TOOLS = [
                     'set_plugin_active:{plugin,active:boolean}; set_plugin_order:{plugins:[every visible plugin exactly once]}; '
                     'install_archive:{archive:absolute_local_path,name:new_mod_name,active?:boolean,priority?:integer,expected_sha256?:64_hex}; '
                     'update_archive:{mod:old_name,archive:absolute_path,name:new_version_name,activate_update?:false,expected_sha256?:64_hex}; '
+                    'resume_staged_update:{job_id:original_update_job_id,resume_token:from_inspect_staged_update}; activate a verified staged copy after approval. '
                     'write_config:{scope:mod|profile|overwrite,mod?:name,path:relative_file,text,expected_sha256:from_read_config,encoding?:from_read_config}; '
                     'restore_config/restore_order:{backup_id}; hide_file/unhide_file:{mod,path:relative_file}; '
                     'remove_empty_separator:{mod}. Installation may open MO2 installer dialogs and remain pending until choices are made. '
@@ -73,7 +79,7 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {'action': {'type': 'string', 'enum': WRITE}, 'params': SCHEMA_PARAMS},
                      'required': ['action', 'params'], 'additionalProperties': False},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True}},
-    {'name': 'mo2_job', 'description': 'Check a previously submitted operation by job ID without submitting or retrying a mutation. Completed read receipts expire; mutation IDs remain durably reserved. recovery_required means inspect existing backups/audit; never resubmit automatically.',
+    {'name': 'mo2_job', 'description': 'Check a previously submitted operation by job ID without submitting or retrying a mutation. For measured work, operation_phase reports the active phase and phase_timings_ms reports completed phase times. Completed read receipts expire; mutation IDs remain durably reserved. recovery_required means inspect existing backups/audit; never resubmit automatically.',
      'inputSchema': {'type': 'object', 'properties': {'job_id': {'type': 'string'}}, 'required': ['job_id'], 'additionalProperties': False},
      'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}}
 ]
@@ -118,6 +124,50 @@ def _arguments(params):
     return name, args
 
 
+def _advertised_actions(result, field):
+    actions = result.get(field)
+    if not isinstance(actions, list) or not all(isinstance(action, str) and action for action in actions):
+        return None
+    return set(actions)
+
+
+def _capabilities_with_connector(result):
+    if not isinstance(result, dict) or result.get('pending') is True:
+        return result
+
+    bridge_version = result.get('bridge_version')
+    if not isinstance(bridge_version, str) or not re.fullmatch(r'[0-9][A-Za-z0-9.+-]{0,79}', bridge_version):
+        bridge_version = None
+    connector = {'read': set(READ), 'write': set(WRITE)}
+    bridge = {'read': _advertised_actions(result, 'read_actions'),
+              'write': _advertised_actions(result, 'write_actions')}
+    version_differs = bridge_version is not None and bridge_version != VERSION
+    differences, actions_differ = None, False
+    if all(actions is not None for actions in bridge.values()):
+        differences = {
+            'bridge_only': {kind: sorted(bridge[kind] - connector[kind]) for kind in connector},
+            'connector_only': {kind: sorted(connector[kind] - bridge[kind]) for kind in connector},
+        }
+        actions_differ = any(actions for side in differences.values() for actions in side.values())
+
+    if version_differs or actions_differ:
+        status = 'mismatch'
+        message = 'Check that the running connector and bridge come from the same release, then reconnect Codex and recheck capabilities.'
+    elif bridge_version is None or differences is None:
+        status = 'unknown'
+        message = 'The bridge did not report complete version and action evidence. Check status and confirm the installed release before relying on newer actions.'
+    else:
+        status = 'match'
+        message = 'The running connector and bridge versions and action lists agree. If this chat still shows an older action list, reconnect Codex and recheck capabilities.'
+
+    health = {'status': status, 'connector_version': VERSION, 'bridge_version': bridge_version,
+              'connector_actions': {kind: sorted(actions) for kind, actions in connector.items()},
+              'action_differences': differences, 'message': message}
+    if bridge_version is None:
+        health['next_read_only_check'] = {'action': 'status', 'params': {}}
+    return {**result, 'connector_health': health}
+
+
 def dispatch(message, client):
     method = message.get('method')
     params = _object_params(message.get('params', {}))
@@ -148,10 +198,16 @@ def dispatch(message, client):
         try:
             if name == 'mo2_job':
                 result = client.job(args['job_id'])
+                if (isinstance(result, dict) and result.get('action') == 'api_capabilities'
+                        and result.get('job_id') == args['job_id'] and result.get('status') == 'done'
+                        and 'result' in result):
+                    result = {**result, 'result': _capabilities_with_connector(result['result'])}
             else:
                 if name == 'mo2_change' and args['action'] != 'installer_choose' and not {'expected_profile', 'expected_revision'} <= set(args.get('params', {})):
                     raise ValueError('Read snapshot first and provide expected_profile and expected_revision')
                 result = client.call(args['action'], args.get('params', {}), timeout=10)
+                if args['action'] == 'api_capabilities':
+                    result = _capabilities_with_connector(result)
             return {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False, allow_nan=False)}], 'isError': False}
         except Exception as error:
             details = getattr(error, 'bridge_failure', None)

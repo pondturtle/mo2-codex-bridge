@@ -345,10 +345,16 @@ class SetupSafetyTests(unittest.TestCase):
         versions = ('0.1.2-local.500', '0.1.3', '0.1.3-local.8-candidate.200',
                     '0.1.3-local.9-candidate.2', '0.1.3-local.9-candidate.10',
                     '0.1.3-local.9-candidate.23', '0.1.3-local.9', '0.1.3-local.10-candidate.1',
-                    '0.1.4', '0.2.0', '0.2.1')
+                    '0.1.4', '0.2.0', '0.2.1', '0.2.4', '0.2.4-local.99',
+                    '0.2.4.1', '0.2.4.9', '0.2.4.10', '0.2.5')
         self.assertEqual(sorted(reversed(versions), key=setup.version_order), list(versions))
         with self.assertRaisesRegex(ValueError, 'Cannot verify'):
             setup.version_order('0.1.3-local.9-unrecognized')
+        with self.assertRaisesRegex(ValueError, 'Cannot verify'):
+            setup.version_order('0.2.4.1.2')
+        with patch.object(setup, 'VERSION', '0.2.4'):
+            with self.assertRaisesRegex(ValueError, 'implicit downgrade'):
+                setup.refuse_downgrade('0.2.4.1', 'component')
 
     def test_managed_record_cannot_relabel_the_component_code(self):
         self.install()
@@ -437,11 +443,19 @@ class SetupSafetyTests(unittest.TestCase):
         self.assertFalse(self.destination.exists())
     def test_missing_new_critical_helper_refused_before_any_component_change(self):
         expected = self.legacy()
-        (self.package / 'managed_operations.py').unlink()
-        with self.assertRaisesRegex(ValueError, 'missing required'):
-            self.install(expected_current=expected)
-        self.assert_original(expected)
-        self.assertFalse((self.mo2 / 'plugins/data').exists())
+        for module in ('managed_operations.py', 'session_file.py', 'conflict_scan.py',
+                       'removal_backup.py', 'nexus_file_identity.py'):
+            with self.subTest(module=module):
+                path = self.package / module
+                contents = path.read_bytes()
+                path.unlink()
+                try:
+                    with self.assertRaisesRegex(ValueError, 'missing required'):
+                        self.install(expected_current=expected)
+                    self.assert_original(expected)
+                    self.assertFalse((self.mo2 / 'plugins/data').exists())
+                finally:
+                    path.write_bytes(contents)
     def test_missing_future_relative_import_is_detected_before_install(self):
         (self.package / 'plugin.py').write_text('from .new_critical_helper import SafeThing\n')
         with self.assertRaisesRegex(ValueError, 'required imported module'):

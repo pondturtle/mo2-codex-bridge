@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+from .disk_work import defer_disk_read
+
 PREVIEW_LIFETIME_SECONDS = 600
 
 
@@ -40,11 +42,26 @@ class ModChangePreviews:
         before = self.ops.snapshot()
         action = params.get('action')
         arguments = {key: value for key, value in params.items() if key != 'action'}
+        response = {'action': action, 'arguments': arguments,
+                    'expected_profile': before['profile'], 'expected_revision': before['revision']}
+        if action == 'rename_mod':
+            if set(arguments) != {'mod', 'new_name'}:
+                raise ValueError('Rename requires mod and new_name')
+            # A rename builds a full folder manifest. Do not read it if a plan
+            # cannot be issued or the disk coordinator already owns the work.
+            stopped = {**response, 'plan_token': None, 'expires_in_seconds': None}
+            if self.ops.running:
+                return {**stopped, 'status': 'deferred', 'reason': 'game_or_tool_running',
+                        'blocked_reason': 'A game or MO2-launched tool is running',
+                        'message': 'Repeat this rename preview after the game or tools have closed and launch tracking is clear.',
+                        'next_read_only_check': {'action': 'preview_mod_change', 'params': dict(params)}}
+            if not self.ops.disk_work.read_available():
+                return defer_disk_read({**stopped, 'blocked_reason': 'Another bridge storage operation is active'},
+                                       'preview_mod_change', params)
         plan, token = self._build(action, arguments, before, int(time.monotonic()))
         blocked = bool(self.ops.running)
         return {
-            'action': action, 'arguments': arguments, 'plan_token': None if blocked else token,
-            'expected_profile': before['profile'], 'expected_revision': before['revision'],
+            **response, 'plan_token': None if blocked else token,
             'expires_in_seconds': None if blocked else PREVIEW_LIFETIME_SECONDS,
             'blocked_reason': 'A game or MO2-launched tool is running' if blocked else None,
             **plan.summary,

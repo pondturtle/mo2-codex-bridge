@@ -8,6 +8,7 @@ from unittest import mock
 
 import test_bridge
 from mo2_codex_bridge import managed_operations as managed
+from mo2_codex_bridge import removal_backup
 from mo2_codex_bridge.configuration_encoding import encode_configuration
 from mo2_codex_bridge.common import digest
 
@@ -390,25 +391,25 @@ class RemovalPersistenceTests(OperationFixture):
 
     def test_corrupt_folder_copy_refuses_without_removing_original(self):
         folder,_=self.make_disposable()
-        real=managed.shutil.copytree
-        def corrupt(src,dst,*args,**kwargs):
-            result=real(src,dst,*args,**kwargs)
-            if Path(src)==folder: (Path(dst)/'options.ini').write_bytes(b'corrupt')
-            return result
-        with mock.patch.object(managed.shutil,'copytree',side_effect=corrupt):
-            with self.assertRaisesRegex(ValueError,'recovery bytes') as caught:
+        real=removal_backup._copy_file
+        def corrupt(src,dst,*args):
+            real(src,dst,*args)
+            if src == folder / 'options.ini':
+                dst.write_bytes(b'X' * dst.stat().st_size)
+        with mock.patch.object(removal_backup,'_copy_file',side_effect=corrupt):
+            with self.assertRaisesRegex(ValueError,'copied removal file did not verify') as caught:
                 self.change('remove_mod',mod='Disposable',acknowledge_shared_folder=True)
         self.assertTrue(folder.exists())
         self.assertFalse(caught.exception.bridge_failure['changes_may_have_occurred'])
 
     def test_tool_start_after_backup_blocks_native_remove(self):
         folder,_=self.make_disposable()
-        real=managed.shutil.copytree
-        def starts(src,dst,*args,**kwargs):
-            result=real(src,dst,*args,**kwargs)
-            if Path(src)==folder: self.ops.running.add('fake game')
+        real=self.ops.archive_verifier.run
+        def starts(*args,**kwargs):
+            result=real(*args,**kwargs)
+            self.ops.running.add('fake game')
             return result
-        with mock.patch.object(managed.shutil,'copytree',side_effect=starts):
+        with mock.patch.object(self.ops.archive_verifier,'run',side_effect=starts):
             with self.assertRaisesRegex(RuntimeError,'tool is running'):
                 self.change('remove_mod',mod='Disposable',acknowledge_shared_folder=True)
         self.assertTrue(folder.exists())

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('stable_connector_setup_under_test', ROOT / 'setup.py')
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
-major, minor, patch_number = setup.VERSION.split('-', 1)[0].split('.')
+major, minor, patch_number = setup.VERSION.split('-', 1)[0].split('.')[:3]
 NEWER_VERSION = f'{major}.{minor}.{int(patch_number) + 1}-local.1-candidate.1'
 
 
@@ -78,10 +78,10 @@ class StableConnectorTests(unittest.TestCase):
         self.assertEqual(setup.inventory(component), before_component)
         self.assertEqual([p.read_bytes() if p.exists() else None for p in paths], before_connector)
 
-    def entry(self, *, server=None, enabled=True):
+    def entry(self, *, server=None, enabled=True, command=sys.executable):
         return {
             'name': 'mo2_bridge', 'enabled': enabled,
-            'transport': {'type': 'stdio', 'command': 'fixture-python.exe',
+            'transport': {'type': 'stdio', 'command': command,
                           'args': ['-B', str(server or self.server), '--mo2', str(self.mo2)],
                           'env': {'FIXTURE_SETTING': 'preserve'}},
         }
@@ -169,6 +169,42 @@ class StableConnectorTests(unittest.TestCase):
     def test_disabled_stable_registration_is_preserved(self):
         with patch.object(setup.subprocess, 'run', return_value=self.run_result(entry=self.entry(enabled=False))) as run:
             self.assertEqual(setup.codex_registration('fixture-codex.exe', self.server, self.mo2), 'preserved; disabled')
+        self.assertEqual(run.call_count, 1)
+
+    def test_missing_registered_interpreter_is_reported_without_rewriting(self):
+        response = self.run_result(entry=self.entry(command=str(self.root / 'missing.exe')))
+        with (patch.object(setup.shutil, 'which', return_value='fixture-codex.exe'),
+              patch.object(setup.subprocess, 'run', return_value=response) as run):
+            report = self.install(register_codex=True)
+        self.assertTrue(report['installed'])
+        self.assertEqual(report['configuration'], 'written')
+        self.assertEqual(report['registration'], 'failed')
+        self.assertIn('Registered Python executable is missing', report['error'])
+        self.assertIn('registration was preserved', report['error'])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][:3], ['fixture-codex.exe', 'mcp', 'get'])
+
+    def test_relative_interpreter_resolves_only_with_a_known_working_directory(self):
+        executable = self.root / 'runtime/python.exe'
+        executable.parent.mkdir()
+        executable.touch()
+        entry = self.entry(command='runtime/python.exe')
+        with patch.object(setup.subprocess, 'run', return_value=self.run_result(entry=entry)) as run:
+            with self.assertRaisesRegex(ValueError, 'Relative registered Python path could not be verified'):
+                setup.codex_registration('fixture-codex.exe', self.server, self.mo2)
+        self.assertEqual(run.call_count, 1)
+        entry['transport']['cwd'] = str(self.root)
+        with patch.object(setup.subprocess, 'run', return_value=self.run_result(entry=entry)) as run:
+            self.assertEqual(setup.codex_registration('fixture-codex.exe', self.server, self.mo2), 'preserved')
+        self.assertEqual(run.call_count, 1)
+
+    def test_bare_interpreter_uses_the_registered_search_path_without_running_it(self):
+        entry = self.entry(command='python')
+        entry['transport']['env']['Path'] = 'fixture-runtime-search-path'
+        with (patch.object(setup.shutil, 'which', return_value=sys.executable) as which,
+              patch.object(setup.subprocess, 'run', return_value=self.run_result(entry=entry)) as run):
+            self.assertEqual(setup.codex_registration('fixture-codex.exe', self.server, self.mo2), 'preserved')
+        which.assert_called_once_with('python', path='fixture-runtime-search-path')
         self.assertEqual(run.call_count, 1)
 
     def test_registration_timeout_reconciles_instead_of_adding_twice(self):

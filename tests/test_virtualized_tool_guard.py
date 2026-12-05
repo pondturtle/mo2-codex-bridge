@@ -171,6 +171,7 @@ class VirtualizedToolGuardTests(unittest.TestCase):
             operations = Operations(None, None, data, None)
             operations.running = self.guard
             operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact"})
+            operations._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             operations.install_archive = Mock(return_value={"simulated": True})
             params = {"expected_profile": "Fixture", "expected_revision": "exact"}
             with self.assertRaisesRegex(ValueError, "Close the game") as blocked:
@@ -178,10 +179,12 @@ class VirtualizedToolGuardTests(unittest.TestCase):
             self.assertEqual(blocked.exception.bridge_failure["phase"], "preflight")
             self.assertFalse(blocked.exception.bridge_failure["changes_may_have_occurred"])
             self.assertFalse(data.exists())
+            operations._prepare_managed_profile_write.assert_not_called()
             operations.install_archive.assert_not_called()
 
             self.exit(worker)
             self.assertTrue(operations.dispatch("install_archive", params)["simulated"])
+            operations._prepare_managed_profile_write.assert_called_once()
             operations.install_archive.assert_called_once()
 
     def test_callback_before_exits_cannot_verify_later_completion(self):
@@ -206,6 +209,19 @@ class VirtualizedToolGuardTests(unittest.TestCase):
                 state = self.record()
                 self.assertEqual(state["completion_state"], "restart_required")
                 self.assertFalse(state["callback_exit_evidence"])
+                if reported == 259:
+                    self.assertNotIn("rejected_exit_evidence", state)
+                else:
+                    self.assertEqual(state["missing_launch_evidence"], [])
+                    rejected = state["rejected_exit_evidence"]
+                    self.assertEqual(rejected["reason"], "exit_code_mismatch")
+                    self.assertEqual(rejected["callback_exit_code"], reported)
+                    for process, code, role in ((helper, helper_code, "helper"), (child, child_code, "tool")):
+                        self.assertEqual(rejected[role]["pid"], process.pid)
+                        self.assertEqual(rejected[role]["sequence"], process.sequence)
+                        self.assertEqual(rejected[role]["created"], process.created)
+                        self.assertEqual(rejected[role]["exited"], process.ended)
+                        self.assertEqual(rejected[role]["exit_code"], code)
                 self.assertTrue(self.guard)
 
     def test_wrong_path_or_target_helper_cannot_verify_child(self):

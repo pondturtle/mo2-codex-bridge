@@ -12,4 +12,4 @@
 - If a resumed chat has an older tool list, use `mo2_inspect` with `api_capabilities` to discover current actions. Reuse the result until the bridge version changes or a needed action is unavailable.
 - Use MAJOR.MINOR.PATCH for public releases. Keep version metadata and client action schemas synchronized. Add targeted fixture regression tests. Preserve the upstream MIT notice and exclude credentials, generated settings, logs, backups, mod assets and private test data from commits.
 - Record user-facing additions and fixes in [CHANGELOG.md](CHANGELOG.md) when publishing. Compare the new public version with the previous public version. Leave unpublished versions out of the changelog. Keep testing claims scoped to verified behavior.
-- After publishing and verifying a user-approved version, set its branch as the repository default. Check that the repository home opens the updated README and links to its changelog.
+- Publish user-approved versions to `latest` and verify it is the default branch. Check that the repository home shows the updated README and changelog.

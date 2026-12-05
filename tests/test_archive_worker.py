@@ -354,6 +354,181 @@ class ArchiveWorkerTests(OperationFixture):
                 if verifier._future is not None:
                     verifier._future.result(timeout=3)
 
+    def test_post_install_rearm_waits_for_the_same_worker_with_remaining_time(self):
+        started, release = Event(), Event()
+        original_callback = archive_worker.archive_identity
+        workers, timeouts = [], []
+        clock = 123.0
+
+        def worker(path, cancelled):
+            workers.append(cancelled)
+            started.set()
+            self.assertTrue(release.wait(3))
+            self.assertFalse(cancelled.is_set())
+            return original_callback(path, cancelled)
+
+        def wait_until(done, timeout):
+            nonlocal clock
+            timeouts.append(timeout)
+            self.assertTrue(started.wait(3))
+            self.assertFalse(done())
+            if len(timeouts) == 1:
+                clock += 2.5
+                return False
+            release.set()
+            return self.wait_for_worker(done, timeout)
+
+        verifier = self.use_verifier(wait_until)
+        with (mock.patch.object(archive_worker, 'archive_identity', worker),
+              mock.patch.object(archive_worker, 'monotonic', side_effect=lambda: clock)):
+            try:
+                result = verifier.hash(self.archive, retry_interrupted=True)
+            finally:
+                release.set()
+        self.assertEqual(result['sha256'], hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        self.assertEqual(timeouts, [900000, 897500])
+        self.assertEqual(len(workers), 1)
+
+    def test_post_install_rearm_is_bounded_and_classifies_pending_failure(self):
+        for expected_reason in ('archive_verification_wait_interrupted', 'archive_verification_timeout',
+                                'archive_verification_cancelled'):
+            with self.subTest(expected_reason=expected_reason):
+                started, release = Event(), Event()
+                workers, timeouts = [], []
+                clock = 123.0
+
+                def worker(path, cancelled):
+                    workers.append(cancelled)
+                    started.set()
+                    self.assertTrue(release.wait(3))
+
+                def wait_until(done, timeout):
+                    nonlocal clock
+                    timeouts.append(timeout)
+                    self.assertTrue(started.wait(3))
+                    self.assertFalse(done())
+                    if len(timeouts) == 1:
+                        if expected_reason == 'archive_verification_timeout':
+                            clock += timeout / 1000
+                        else:
+                            clock += 1
+                    elif expected_reason == 'archive_verification_cancelled':
+                        verifier.close()
+                    return False
+
+                verifier = self.use_verifier(wait_until)
+                with (mock.patch.object(archive_worker, 'archive_identity', worker),
+                      mock.patch.object(archive_worker, 'monotonic', side_effect=lambda: clock)):
+                    try:
+                        with self.assertRaises(archive_worker.ArchiveVerificationError) as caught:
+                            verifier.hash(self.archive, retry_interrupted=True)
+                        self.assertEqual(caught.exception.reason, expected_reason)
+                        self.assertTrue(workers[0].is_set())
+                    finally:
+                        release.set()
+                        if verifier._future is not None:
+                            verifier._future.result(timeout=3)
+                self.assertEqual(timeouts, [900000] if expected_reason == 'archive_verification_timeout'
+                                 else [900000, 899000])
+                self.assertEqual(len(workers), 1)
+
+    def test_post_install_worker_error_after_rearm_propagates_unchanged(self):
+        started, release = Event(), Event()
+        timeouts = []
+        failure = OSError('fixture archive-access failure')
+
+        def worker(path, cancelled):
+            started.set()
+            self.assertTrue(release.wait(3))
+            raise failure
+
+        def wait_until(done, timeout):
+            timeouts.append(timeout)
+            self.assertTrue(started.wait(3))
+            self.assertFalse(done())
+            if len(timeouts) == 1:
+                return False
+            release.set()
+            return self.wait_for_worker(done, timeout)
+
+        verifier = self.use_verifier(wait_until)
+        with mock.patch.object(archive_worker, 'archive_identity', worker):
+            try:
+                with self.assertRaises(OSError) as caught:
+                    verifier.hash(self.archive, retry_interrupted=True)
+            finally:
+                release.set()
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(len(timeouts), 2)
+
+    def test_post_install_does_not_rearm_after_the_waiter_itself_raises(self):
+        started, release = Event(), Event()
+        timeouts = []
+        failure = RuntimeError('fixture GUI wait failed')
+
+        def worker(path, cancelled):
+            started.set()
+            self.assertTrue(release.wait(3))
+            self.assertTrue(cancelled.is_set())
+
+        def wait_until(done, timeout):
+            timeouts.append(timeout)
+            self.assertTrue(started.wait(3))
+            self.assertFalse(done())
+            raise failure
+
+        verifier = self.use_verifier(wait_until)
+        with mock.patch.object(archive_worker, 'archive_identity', worker):
+            try:
+                with self.assertRaises(archive_worker.ArchiveVerificationError) as caught:
+                    verifier.hash(self.archive, retry_interrupted=True)
+                self.assertEqual(caught.exception.reason, 'archive_verification_wait_failed')
+                self.assertIs(caught.exception.__cause__, failure)
+            finally:
+                release.set()
+                verifier._future.result(timeout=3)
+        self.assertEqual(timeouts, [900000])
+
+    def test_post_install_prepare_rearm_honors_shutdown_and_elapsed_budget(self):
+        for expected_reason in ('archive_verification_cancelled', 'archive_verification_timeout'):
+            with self.subTest(expected_reason=expected_reason):
+                started, release = Event(), Event()
+                timeouts, prepared = [], []
+                clock = 123.0
+
+                def worker(path, cancelled):
+                    started.set()
+                    self.assertTrue(release.wait(3))
+                    self.assertTrue(cancelled.is_set())
+
+                def wait_until(done, timeout):
+                    timeouts.append(timeout)
+                    self.assertTrue(started.wait(3))
+                    self.assertFalse(done())
+                    return False
+
+                def prepare_rearm():
+                    nonlocal clock
+                    prepared.append(get_ident())
+                    if expected_reason == 'archive_verification_cancelled':
+                        verifier.close()
+                    else:
+                        clock += 900
+
+                verifier = archive_worker.ArchiveVerifier(wait_until, prepare_rearm=prepare_rearm)
+                self.addCleanup(verifier.close)
+                with (mock.patch.object(archive_worker, 'archive_identity', worker),
+                      mock.patch.object(archive_worker, 'monotonic', side_effect=lambda: clock)):
+                    try:
+                        with self.assertRaises(archive_worker.ArchiveVerificationError) as caught:
+                            verifier.hash(self.archive, retry_interrupted=True)
+                        self.assertEqual(caught.exception.reason, expected_reason)
+                    finally:
+                        release.set()
+                        verifier._future.result(timeout=3)
+                self.assertEqual(timeouts, [900000])
+                self.assertEqual(prepared, [get_ident()])
+
     def test_stop_unblocks_gui_wait_while_worker_is_still_stopping(self):
         started, stopping = Event(), Event()
         cancelled_by_stop = []

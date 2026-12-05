@@ -184,17 +184,37 @@ os._exit(73)
         self.assertEqual(job["failure"]["error_type"], "ResultRetentionLimit")
         self.assertFalse(job["failure"]["changes_may_have_occurred"])
 
-    def test_oversized_mutation_retains_claim_and_backup_link_after_eviction(self):
+    def test_oversized_mutation_retains_terminal_verdict_and_verified_backup_after_eviction(self):
         self.owner.jobs = JobStore(self.owner.data, mutation_limit=0)
-        self.owner.ops.dispatch = lambda *args: {"backup_id": "large-result-backup", "payload": "x" * 150000}
+        backup_id = "20990101-000000-00ff1122"
+        backup = self.owner.data / "backups" / backup_id
+        result = {"backup_id": backup_id, "payload": "x" * 150000}
+
+        def finish_operation(action, params):
+            backup.mkdir(parents=True)
+            self.owner.jobs.link_backup(self.owner.active_job, backup)
+            (backup / "result.json").write_text(json.dumps({"action": action, "result": result}),
+                                                encoding="utf-8")
+            return result
+
+        self.owner.ops.dispatch = mock.Mock(side_effect=finish_operation)
         request = {"action": "write_config", "request_id": "large-mutation"}
         self.owner.enqueue(request)
         self.owner.tick()
+        self.assertNotIn("large-mutation", self.owner.jobs.cache)
         job = self.owner.get_job("large-mutation")
-        self.assertTrue(job["recovery_required"])
-        self.assertEqual(job["backup_id"], "large-result-backup")
-        self.assertEqual(self.owner.enqueue(request)["status"], "unknown")
+        self.assertEqual(job["status"], "done")
+        self.assertTrue(job["receipt_compacted"])
+        self.assertNotIn("recovery_required", job)
+        self.assertEqual(job["backup_id"], backup_id)
+        self.assertEqual(job["result"]["receipt_details"], {"backup_id": backup_id, "file": "result.json"})
+        self.assertNotIn("payload", job["result"])
+        self.owner.jobs = JobStore(self.owner.data)
+        self.assertEqual(self.owner.get_job("large-mutation"), job)
+        self.assertEqual(self.owner.enqueue(request)["status"], "done")
         self.assertTrue(self.owner.pending.empty())
+        self.owner.ops.dispatch.assert_called_once_with("write_config", {})
+        self.assertEqual(json.loads((backup / "result.json").read_bytes())["result"], result)
 
     def test_params_are_frozen_when_submitted(self):
         params = {"text": "before"}
@@ -300,24 +320,41 @@ class RunningApplicationTests(unittest.TestCase):
         self.assertFalse(namespace["before_run"](owner, self.path))
         self.assertFalse(self.guard)
 
+    def test_archive_wait_rearm_dispatches_only_application_quit_events(self):
+        tree = ast.parse((ROOT / "mo2_codex_bridge/plugin.py").read_text())
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "deliver_pending_quit")
+        module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
+        app, quit_type = object(), object()
+        qt = mock.Mock()
+        qt.instance.return_value = app
+        namespace = {"QApplication": qt, "QEvent": types.SimpleNamespace(Type=types.SimpleNamespace(Quit=quit_type))}
+        exec(compile(module, "<archive wait rearm>", "exec"), namespace)
+        namespace["deliver_pending_quit"](object())
+        qt.sendPostedEvents.assert_called_once_with(app, quit_type)
+
     def test_callback_registration_failure_keeps_mutations_blocked(self):
         tree = ast.parse((ROOT / "mo2_codex_bridge/plugin.py").read_text())
         cls = next(x for x in tree.body if isinstance(x, ast.ClassDef))
         method = next(x for x in cls.body if isinstance(x, ast.FunctionDef) and x.name == "init")
         module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
         with tempfile.TemporaryDirectory() as folder:
+            operations = mock.Mock(return_value=types.SimpleNamespace())
             namespace = {"Path": Path, "__file__": str(Path(folder) / "candidate/mo2_codex_bridge/plugin.py"),
-                         "Operations": lambda *args, **kwargs: types.SimpleNamespace(), "mobase": object(),
+                         "Operations": operations, "mobase": object(),
                          "JobStore": JobStore, "RunningApplications": lambda **kwargs: self.guard}
             exec(compile(module, "<init guard>", "exec"), namespace)
             owner = types.SimpleNamespace(refresh_sync=lambda: None, select_profile=lambda name: None,
                                           wait_until=lambda *args: True, before_run=lambda *args: True,
+                                          deliver_pending_quit=lambda: None,
                                           finished_run=lambda *args: None, start=lambda *args: None,
                                           audit_skse_event=lambda event: None,
                                           before_native_write=lambda: None, archive_installer=lambda: None)
             organizer = types.SimpleNamespace(onAboutToRun=lambda _: False, onFinishedRun=lambda _: True,
                                               onUserInterfaceInitialized=lambda _: True)
             self.assertTrue(namespace["init"](owner, organizer))
+            self.assertIs(operations.call_args.kwargs["archive_prepare_rearm"], owner.deliver_pending_quit)
             owner.active_job = {"job_id": "active job fixture"}
             backup = Path(folder) / "backup fixture"
             with mock.patch.object(owner.jobs, "link_backup") as link:

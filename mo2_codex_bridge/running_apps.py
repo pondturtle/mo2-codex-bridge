@@ -540,6 +540,36 @@ class _ProcessLineage:
                 if expected_parent is not None and expected_parent[1] in possible:
                     yield pid, sequence, parent, expected_parent[1]
 
+    def exclude_older_baseline_owner_links(self):
+        """Check direct baseline edges while their exact generations are still available."""
+        excluded = []
+        if not callable(self._birth_stamp):
+            return excluded
+        owner_sequence = self.baseline[self.owner_pid][1]
+        candidates = [
+            (pid, sequence) for pid, (parent, sequence) in self.baseline.items()
+            if parent == self.owner_pid and owner_sequence in self._possible_parents.get(sequence, ())
+        ]
+        if not candidates:
+            return excluded
+        owner_birth = self._get_birth(self.owner_pid, owner_sequence)
+        if owner_birth is None:
+            return excluded
+        # A pre-existing process can leave a survivor after its own birth
+        # evidence disappears. Rule out only the impossible MO2 generation.
+        for pid, sequence in candidates[:self._MAX_BIRTH_QUERIES - 1]:
+            birth = self._get_birth(pid, sequence)
+            if birth is None or birth[0] != owner_birth[0] or birth[1] >= owner_birth[1]:
+                continue
+            self._possible_parents[sequence].discard(owner_sequence)
+            excluded.append({
+                "pid": pid, "sequence": sequence,
+                "parent_pid": self.owner_pid, "parent_sequence": owner_sequence,
+                "boot_id": birth[0], "birth_interrupt_time": birth[1],
+                "parent_birth_interrupt_time": owner_birth[1],
+            })
+        return excluded
+
     def _recover_links(self, rows, scoped):
         """Check candidate generations without probing stable external branches."""
         candidates = list(self._baseline_edges_for_survivors(rows, scoped))
@@ -640,6 +670,7 @@ class _SkseLaunch:
         self.process_sequences = {}
         self.before_launch = None
         self.lineage = None
+        self.baseline_owner_exclusions = []
         self.steam_bootstrap = steam_bootstrap
         self.steam_start = None
         self.steam_excluded = set()
@@ -698,6 +729,7 @@ class _SkseLaunch:
         if self.before_launch is None:
             self.lineage = _ProcessLineage(self.observer.owner_pid, self.observer.identities(),
                                            getattr(self.observer, "birth_stamp", None))
+            self.baseline_owner_exclusions = self.lineage.exclude_older_baseline_owner_links()
             if self.steam_bootstrap is not None:
                 self.steam_start = self.steam_bootstrap.capture_start(self.lineage)
             self.before_launch = self.observer.clock()
@@ -786,6 +818,15 @@ class _SkseLaunch:
                 raise ValueError("SKSE exit time could not be reconciled with the early finish")
         self.late_observed_at = observed_at
         self.late_observed_exits = exits
+
+
+class _WrappedExitMismatch(ValueError):
+    """A received callback and observed exits disagree for an exact wrapped launch."""
+
+    def __init__(self, reason, exit_code, helper, tool):
+        super().__init__(reason)
+        self.evidence = {"reason": "exit_code_mismatch", "callback_exit_code": exit_code,
+                         "helper": helper, "tool": tool}
 
 
 class _DirectLaunch:
@@ -892,7 +933,7 @@ class _DirectLaunch:
                 if not keep:
                     process.close()
 
-    def confirm_finish(self, exit_code):
+    def _observe_finish(self, exit_code):
         if (type(exit_code) is not int or not -0x80000000 <= exit_code <= 0xffffffff
                 or exit_code in {259, -1, 0xffffffff}):
             raise ValueError(f"MO2 did not report a terminal {self.subject} exit code")
@@ -904,12 +945,16 @@ class _DirectLaunch:
         exited = self.root.exit_time()
         if type(callback_time) is not int or exited is None or exited > callback_time:
             raise ValueError(f"MO2 finished before the pinned {self.subject} exited")
-        if self.root.exit_code() != (exit_code & 0xffffffff):
+        return callback_time, {"pid": self.root.pid, "created": self.root.created,
+                               "executable": self.root.executable, "exited": exited,
+                               "exit_code": self.root.exit_code()}
+
+    def confirm_finish(self, exit_code):
+        callback_time, observed = self._observe_finish(exit_code)
+        if observed["exit_code"] != (exit_code & 0xffffffff):
             raise ValueError(f"MO2 finish did not match the pinned {self.subject} exit code")
         self.finished_at = callback_time
-        self.exit_evidence = {"pid": self.root.pid, "created": self.root.created,
-                              "executable": self.root.executable, "exited": exited,
-                              "exit_code": exit_code}
+        self.exit_evidence = dict(observed, exit_code=exit_code)
 
 
 class _VirtualizedToolLaunch(_DirectLaunch):
@@ -1025,14 +1070,22 @@ class _VirtualizedToolLaunch(_DirectLaunch):
             raise ValueError("The MO2 launch helper was not pinned before finish")
         if self.child is None:
             raise ValueError("The exact virtualized tool child was not pinned before finish")
-        super().confirm_finish(exit_code)
+        callback_time, helper = self._observe_finish(exit_code)
         exited = self.child.exit_time()
-        if exited is None or exited > self.exit_evidence["exited"]:
+        if exited is None or exited > helper["exited"]:
             raise ValueError("The virtualized tool did not exit before its MO2 launch helper")
-        if self.child.exit_code() != (exit_code & 0xffffffff):
-            raise ValueError("The MO2 launch helper exit code did not match the pinned tool")
-        self.child_exit_evidence = {"pid": self.child.pid, "created": self.child.created,
-                                    "executable": self.child.executable, "exited": exited, "exit_code": exit_code}
+        tool = {"pid": self.child.pid, "created": self.child.created, "executable": self.child.executable,
+                "exited": exited, "exit_code": self.child.exit_code()}
+        normalized = exit_code & 0xffffffff
+        if helper["exit_code"] != normalized or tool["exit_code"] != normalized:
+            reason = (f"MO2 finish did not match the pinned {self.subject} exit code"
+                      if helper["exit_code"] != normalized else
+                      "The MO2 launch helper exit code did not match the pinned tool")
+            raise _WrappedExitMismatch(reason, exit_code, dict(helper, sequence=self.sequence),
+                                       dict(tool, sequence=self.child_sequence))
+        self.finished_at = callback_time
+        self.exit_evidence = dict(helper, exit_code=exit_code)
+        self.child_exit_evidence = dict(tool, exit_code=exit_code)
 
 
 class RunningApplications:
@@ -1110,6 +1163,7 @@ class RunningApplications:
                               first_uncertainty=None, completion_survivor_count=0,
                               completion_survivor_pids=[], completion_survivor_details=[],
                               steam_bootstrap_excluded_pids=[],
+                              baseline_owner_exclusions=[],
                               last_observed_processes=[],
                               callback_exit_evidence=[], late_exit_evidence=[],
                               finish_callback_filetime=None)
@@ -1244,6 +1298,12 @@ class RunningApplications:
                     record["callback_exit_evidence"].append(launch.child_exit_evidence)
                 record["completion_state"] = "checking_survivors"
                 self._observe_direct(launch, record)
+            except _WrappedExitMismatch as error:
+                # All three observations arrived. Their disagreement is
+                # retained separately and cannot certify completion.
+                record["missing_launch_evidence"] = []
+                record["rejected_exit_evidence"] = error.evidence
+                self._reject_direct(launch, record, str(error))
             except Exception as error:
                 self._reject_direct(launch, record, str(error))
         self._discard_closed(key, record)
@@ -1376,6 +1436,7 @@ class RunningApplications:
                 "survivor_pids": record["completion_survivor_pids"],
                 "survivor_details": record["completion_survivor_details"],
                 "steam_bootstrap_excluded_pids": record["steam_bootstrap_excluded_pids"],
+                "baseline_owner_exclusions": record["baseline_owner_exclusions"],
                 **details,
             }))
         except Exception:
@@ -1472,6 +1533,7 @@ class RunningApplications:
         record["last_observed_processes"] = evidence
         record["observed_after_launch"] = bool(evidence)
         record["tree_uncertainty"] = bool(evidence) and not skse.paired
+        record["baseline_owner_exclusions"] = skse.baseline_owner_exclusions
         if checking:
             was_waiting = record["finish_uncertainty"] is not None and not late_completed
             record["completion_survivor_count"] = len(survivors)

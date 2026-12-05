@@ -51,7 +51,9 @@ class StagedPayloadTests(unittest.TestCase):
         self.assertEqual(proof['stage_identity'], staged_payload.staged_directory_identity(self.stage))
         self.assertEqual(json.loads(json.dumps(proof)), proof)
         self.archive.unlink()
-        self.assertIsNone(staged_payload.verify_staged_payload(self.stage, proof))
+        evidence = staged_payload.verify_staged_payload(self.stage, proof)
+        with patch.object(staged_payload, '_read_digest', side_effect=AssertionError('unexpected payload read')):
+            staged_payload.confirm_staged_payload_current(self.stage, evidence)
 
     def test_explicit_and_implicit_zip_directories_are_supported(self):
         self.archive_entries([('textures/', b''), ('textures/green.dds', b'first')])
@@ -103,6 +105,25 @@ class StagedPayloadTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed'):
                 staged_payload.verify_staged_payload(self.stage, proof)
         self.assertTrue(touched)
+
+    def test_inventory_change_during_delivery_is_rejected(self):
+        proof = self.fixture()
+        evidence = staged_payload.verify_staged_payload(self.stage, proof)
+        signature = staged_payload.path_change_signature
+        added = self.stage / 'textures/late.dds'
+
+        def verify_then_add(path, **options):
+            observed = signature(path, **options)
+            if path.name == 'green.dds':
+                added.write_bytes(b'new')
+            return observed
+
+        with patch.object(staged_payload, 'path_change_signature', side_effect=verify_then_add):
+            # NTFS may report the change through the tree notification
+            # before its directory timestamp differs. Both reject the proof.
+            with self.assertRaises(staged_payload.StagedPayloadEvidenceChanged):
+                staged_payload.confirm_staged_payload_current(self.stage, evidence)
+        self.assertEqual(added.read_bytes(), b'new')
 
     def test_recheck_refuses_missing_file_and_identically_named_replacement_directory(self):
         proof = self.fixture()

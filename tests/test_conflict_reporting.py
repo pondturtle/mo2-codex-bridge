@@ -224,7 +224,9 @@ class ConflictReportingTests(unittest.TestCase):
         self.index(['Straße', 'Strasse'], self.root / 'mods/Strasse')
         row, = self.scan()['conflicts']
         self.assertEqual(row['other_providers'], ['Straße', 'Strasse'])
-        self.assertEqual(row['relationship'], 'inactive_overlap')
+        self.assertEqual(row['relationship'], 'unknown')
+        self.assertIsNone(row['current_winner'])
+        self.assertIn('reported path', row['reason'])
 
     def test_missing_mod_root_is_reported_as_uninspected(self):
         self.organizer.ml.getMod('B').absolutePath = lambda: str(self.mod_folder / 'missing')

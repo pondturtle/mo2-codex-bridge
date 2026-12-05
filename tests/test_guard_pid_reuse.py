@@ -186,6 +186,27 @@ class GuardPidReuseTests(unittest.TestCase):
         self.finish_skse(loader, game)
         self.assert_cleared_with_background_open(old_child, baseline_descendant, unrelated)
 
+    def test_departed_prelaunch_branch_keeps_proof_it_predated_recycled_mo2(self):
+        events = []
+        self.guard._on_skse_event = events.append
+        old_owner = self.observer.live[self.observer.owner_pid]
+        old_child = self.observer.spawn(8, old_owner.pid, OTHER)
+        self.observer.exit(old_owner)
+        owner = self.observer.spawn(old_owner.pid, self.desktop.pid, old_owner.executable)
+        loader, game = self.start_skse()
+        unrelated = self.observer.spawn(31, old_child.pid, OTHER)
+        # The whole spawn/exit happens between samples. Birth evidence for
+        # the former parent is no longer obtainable when the guard finishes.
+        self.observer.exit(old_child)
+        self.finish_skse(loader, game)
+        self.assert_cleared_with_background_open(unrelated)
+        self.assertEqual(events[-1]["baseline_owner_exclusions"], [{
+            "pid": old_child.pid, "sequence": old_child.sequence,
+            "parent_pid": owner.pid, "parent_sequence": owner.sequence,
+            "boot_id": 7, "birth_interrupt_time": self.observer._birth(old_child)[1],
+            "parent_birth_interrupt_time": self.observer._birth(owner)[1],
+        }])
+
     def test_verified_prelaunch_mo2_child_still_links_new_survivor(self):
         owner_child = self.observer.spawn(8, self.observer.owner_pid, OTHER)
         loader, game = self.start_skse()
@@ -208,19 +229,34 @@ class GuardPidReuseTests(unittest.TestCase):
         self.observer.exit(worker)
         self.assert_cleared_with_background_open(child)
 
-    def test_skse_checks_only_baseline_edges_relevant_to_live_survivors(self):
+    def test_skse_collects_owner_baseline_proof_without_probing_other_branches(self):
         old_owner = self.observer.live[self.observer.owner_pid]
         active_branch = self.observer.spawn(8, old_owner.pid, OTHER)
         idle_branch = self.observer.spawn(9, old_owner.pid, OTHER)
         self.observer.exit(old_owner)
         owner = self.observer.spawn(old_owner.pid, self.desktop.pid, old_owner.executable)
         loader, game = self.start_skse()
+        self.assertEqual(self.observer.birth_probes, [(owner.pid, owner.sequence),
+                                                     (active_branch.pid, active_branch.sequence),
+                                                     (idle_branch.pid, idle_branch.sequence)])
         orphan_branch_child = self.observer.spawn(31, active_branch.pid, OTHER)
         desktop_parent = self.observer.spawn(40, self.desktop.pid, OTHER)
         desktop_child = self.observer.spawn(41, desktop_parent.pid, OTHER)
         self.finish_skse(loader, game)
         self.assert_cleared_with_background_open(active_branch, idle_branch, orphan_branch_child,
                                                 desktop_parent, desktop_child)
-        self.assertIn((active_branch.pid, active_branch.sequence), self.observer.birth_probes)
-        self.assertLessEqual(set(self.observer.birth_probes), {(owner.pid, owner.sequence),
-                                                              (active_branch.pid, active_branch.sequence)})
+        self.assertEqual(len(self.observer.birth_probes), 3)
+
+    def test_departed_prelaunch_branch_with_unknown_birth_stays_guarded(self):
+        old_owner = self.observer.live[self.observer.owner_pid]
+        old_child = self.observer.spawn(8, old_owner.pid, OTHER)
+        self.observer.exit(old_owner)
+        self.observer.spawn(old_owner.pid, self.desktop.pid, old_owner.executable)
+        self.observer.birth_denied.add(old_child.sequence)
+        loader, game = self.start_skse()
+        worker = self.observer.spawn(31, old_child.pid, OTHER)
+        self.observer.exit(old_child)
+        self.finish_skse(loader, game)
+        self.assert_held_by(worker)
+        self.observer.exit(worker)
+        self.assert_cleared_with_background_open()

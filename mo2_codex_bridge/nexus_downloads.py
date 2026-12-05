@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .common import atomic_write, contained_path
+from .disk_work import defer_disk_read
 from .nexus_archive import (
     NexusArchiveBlocker, capture_archive_baseline, capture_nexus_transfer_start, capture_retry_baseline,
     current_nexus_handoff, current_nexus_handoffs, current_nexus_start_root, inspect_existing_nexus_archive, inspect_nexus_archive,
@@ -18,6 +19,7 @@ from .nexus_archive import (
     revalidate_existing_archive, revalidate_nexus_start_baseline, revalidate_nexus_transfer_start,
     revalidate_retry_baseline, revalidate_verified_archive,
 )
+from .nexus_archive_hashes import ArchiveDigests
 from .nexus_catalog import PublicCatalogBackoff, PublicCatalogCooldown, fetch_public_files
 from .nexus_links import NexusLink, managed_nexus_game, normalize_nexus_file, normalize_nexus_files, parse_nexus_link
 from .nexus_native import NexusNative
@@ -42,6 +44,10 @@ _EXACT_TIMEOUT = {
 
 class _NativeEvidenceChanged(ValueError):
     """The reserved request is safe to block before the native handoff."""
+
+
+class _DownloadDiskInterrupted(RuntimeError):
+    """The caller stopped waiting while the worker may still be closing files."""
 
 
 def _identity(game, mod_id, file_id):
@@ -90,11 +96,16 @@ def _finish_file_observation(root, baseline, handoff, handoffs):
     return True
 
 
+def _elapsed_ms(started):
+    return round((time.perf_counter_ns() - started) / 1_000_000, 3)
+
+
 class NexusDownloads:
     """Organizer calls stay on its GUI thread. Workers inspect files and fetch public metadata."""
 
     def __init__(self, organizer, data, *, window=None, native=None, catalog=fetch_public_files,
-                 executor=None, wait_until=None, clock=time.monotonic, wall_clock=time.time):
+                 executor=None, wait_until=None, clock=time.monotonic, wall_clock=time.time,
+                 read_blocked=None):
         self.organizer = organizer
         self.store = Path(data) / "nexus-download-intents"
         self.native = NexusNative(organizer, window=window) if native is None else native
@@ -108,6 +119,7 @@ class NexusDownloads:
         self.wait_until = wait_until
         self.clock = clock
         self.started_at = self.clock()
+        self.archive_digests = ArchiveDigests(clock)
         self.pacing = None
         self.catalog_cooldown = PublicCatalogCooldown(data, clock=clock, wall_clock=wall_clock)
         self.lookups = {}
@@ -115,30 +127,81 @@ class NexusDownloads:
         self.checks = {}
         self.existing_checks = {}
         self.cancelled = threading.Event()
+        self.read_blocked = read_blocked
+        self.archive_read_cancel = threading.Event()
+        self.report_job_phase = None
+        self.disk_work = None
+
+    def _archive_read_cancelled(self):
+        # Capture this event on the GUI thread before submission. A later
+        # launch cannot revive queued or running work from an old generation.
+        generation = self.archive_read_cancel
+        return lambda: generation.is_set() or self.cancelled.is_set()
+
+    def cancel_archive_reads(self):
+        """Cancel verification from an earlier launch state without touching transfers."""
+        self.archive_read_cancel.set()
+        self.archive_digests.invalidate_pending()
+        self.archive_read_cancel = threading.Event()
+        for checks in (self.existing_checks, self.checks):
+            for work in checks.values():
+                work.cancel()
+            checks.clear()
+        if self.pacing is not None:
+            for state in (self.pacing, self.pacing.get("relocation", {})):
+                work = state.pop("future", None)
+                if work is not None:
+                    work.cancel()
+
+    def _archive_read_deferred(self, response):
+        if self.read_blocked is not None and self.read_blocked():
+            return dict(response, status="deferred", reason="game_or_tool_running",
+                        message="Archive verification is deferred until the game or tools have closed "
+                                "and launch tracking is clear. Then repeat this same check.")
+        return None
 
     def close(self):
         self.cancelled.set()
+        self.cancel_archive_reads()
         for entry in self.lookups.values():
             cancel = entry.get("cancel")
             if cancel is not None:
                 cancel()
         self.lookups.clear()
-        self.existing_checks.clear()
-        self.checks.clear()
         self.executor.shutdown(wait=False, cancel_futures=True)
         if self.disk_executor is not self.executor:
             self.disk_executor.shutdown(wait=False, cancel_futures=True)
 
-    def _observe_archive(self, operation, *args):
+    def _observe_archive(self, operation, *args, cancelled):
         # Even a failed observation has a bounded collection window.
+        started = time.perf_counter_ns()
         try:
-            evidence = operation(*args)
+            evidence = operation(*args, cancelled=cancelled)
         except Exception:
             evidence = None
-        return evidence, self.clock()
+        return evidence, self.clock(), _elapsed_ms(started)
+
+    def _archive_phase(self, phase):
+        if self.report_job_phase is not None:
+            self.report_job_phase(phase)
 
     def _result_expired(self, observed_at):
         return not 0 <= self.clock() - observed_at < _ARCHIVE_RESULT_RETENTION
+
+    def _submit_optional_disk(self, operation, *args, **kwargs):
+        work = self.disk_work
+        if work is not None and not work.read_available():
+            return None
+        future = self.executor.submit(operation, *args, **kwargs)
+        if work is not None:
+            work.optional_future = future
+        return future
+
+    def _disk_read_deferred(self, future, result, action, params):
+        if (self.disk_work is not None and (future is None or future.done())
+                and not self.disk_work.read_available()):
+            return defer_disk_read(result, action, params)
+        return None
 
     def _schedule_archive_check(self, entries, key, capacity, operation, *args):
         if len(entries) >= capacity:
@@ -147,7 +210,11 @@ class NexusDownloads:
                     del entries[previous]
         if len(entries) >= capacity:
             return False
-        entries[key] = self.executor.submit(self._observe_archive, operation, *args)
+        future = self._submit_optional_disk(self._observe_archive, operation, *args,
+                                            cancelled=self._archive_read_cancelled())
+        if future is None:
+            return False
+        entries[key] = future
         return True
 
     @staticmethod
@@ -159,21 +226,46 @@ class NexusDownloads:
         """Run bounded file work without holding up MO2's event loop."""
         if self.cancelled.is_set():
             raise RuntimeError("The Nexus worker is closing")
-        future = self.disk_executor.submit(operation, *args, **kwargs)
+        if self.disk_work is not None and not self.disk_work.read_available():
+            raise RuntimeError("Another bridge storage operation owns the Downloads recheck")
+        generation_cancelled = self._archive_read_cancelled()
+        stopped_waiting = threading.Event()
+
+        def cancelled():
+            return stopped_waiting.is_set() or generation_cancelled()
+
+        future = self.disk_executor.submit(operation, *args, cancelled=cancelled, **kwargs)
+        if self.disk_work is not None:
+            self.disk_work.nexus_recheck = future
         try:
             if self.wait_until is not None and not future.done():
-                self.wait_until(lambda: future.done() or self.cancelled.is_set(), _DOWNLOAD_DISK_WAIT_MS)
-                if not future.done() and not self.cancelled.is_set():
+                self.wait_until(lambda: future.done() or cancelled(), _DOWNLOAD_DISK_WAIT_MS)
+                if not future.done() and not cancelled():
                     raise RuntimeError("Downloads verification did not finish during the wait")
-            if self.cancelled.is_set():
-                raise RuntimeError("The Nexus worker closed before Downloads verification finished")
+            if cancelled():
+                raise _DownloadDiskInterrupted("Downloads verification was interrupted")
             try:
-                return future.result(timeout=_DOWNLOAD_DISK_WAIT_MS / 1000)
+                result = future.result(timeout=_DOWNLOAD_DISK_WAIT_MS / 1000)
             except TimeoutError as error:
                 raise RuntimeError("The Downloads verification wait expired") from error
+            if cancelled():
+                raise _DownloadDiskInterrupted("Downloads verification was interrupted")
+            return result
         finally:
             if not future.done():
+                stopped_waiting.set()
+                # The slot belongs to the Future until the worker actually exits.
                 future.cancel()
+
+    def _download_disk_deferred(self, download_id, *, retry_of=None):
+        if self.disk_work is None or self.disk_work.read_available():
+            return None
+        return _unsubmitted({
+            "status": "deferred", "reason": "disk_work_busy",
+            "next_read_only_check": {"action": "status", "params": {}},
+            "message": "Another bridge storage operation is active. Check status and take a fresh snapshot "
+                       "before repeating this exact approved request.",
+        }, download_id, retry_of=retry_of)
 
     def _link(self, params, keys):
         if set(params) - keys:
@@ -463,6 +555,9 @@ class NexusDownloads:
         public = {"game": game, "mod_id": link.mod_id, "file_id": link.file_id}
         check = {"action": "nexus_find_archive", "params": {"url": link.file_url, "file_id": link.file_id}}
         pending = dict(public, next_read_only_check=check)
+        deferred = self._archive_read_deferred(pending)
+        if deferred is not None:
+            return deferred
 
         def recheck(status, message, **details):
             return self._archive_check_response(pending, status, message, **details)
@@ -471,29 +566,51 @@ class NexusDownloads:
             return recheck("unverified", "The completed observation expired. Repeat the exact lookup.",
                            reason="result_expired")
 
+        def changed(observation):
+            if observation["status"] == "verified":
+                self.archive_digests.invalidate_evidence()
+            return recheck("unverified", "Archive evidence changed during the check. Repeat the exact lookup.")
+
         key = (root, link)
         future = self.existing_checks.get(key)
+        deferred = self._disk_read_deferred(future, pending, check["action"], check["params"])
+        if deferred is not None:
+            return deferred
         if future is not None and future.done():
             del self.existing_checks[key]
+            self._archive_phase("collecting-nexus-evidence")
+            collecting = time.perf_counter_ns()
             try:
-                observed, observed_at = future.result()
+                observed, observed_at, background_ms = future.result()
+                timings = {"background_verification": background_ms}
                 if self._result_expired(observed_at):
                     return expired()
                 baseline, result = observed
                 if result["status"] in {"not_found", "incomplete", "ambiguous", "metadata_only", "verified"}:
                     handoff = {}
-                    if (not self._wait_for_disk(revalidate_existing_archive, root, target, baseline, result,
-                                                cancelled=self.cancelled.is_set, handoff=handoff)
-                            or self._scope() != (game, short, root)
-                            or not current_nexus_handoff(root, baseline, handoff)):
-                        return recheck("unverified", "Archive evidence changed during the check. Repeat the exact lookup.")
+                    if not self._wait_for_disk(revalidate_existing_archive, root, target, baseline, result,
+                                               handoff=handoff):
+                        return changed(result)
+                    if self._scope() != (game, short, root):
+                        return recheck("unverified", "MO2's game or Downloads path changed. Repeat the exact lookup.")
+                    timings["delivery_evidence"] = _elapsed_ms(collecting)
+                    self._archive_phase("rechecking-nexus-result")
+                    rechecking = time.perf_counter_ns()
+                    if not current_nexus_handoff(root, baseline, handoff, read_only=True):
+                        return changed(result)
+                    timings["gui_file_recheck"] = _elapsed_ms(rechecking)
                     if self._result_expired(observed_at):
                         return expired()
+            except _DownloadDiskInterrupted:
+                return (self._archive_read_deferred(pending)
+                        or recheck("unverified", "Archive verification was interrupted. Repeat the exact lookup."))
             except Exception:
                 return recheck("unverified", "The existing-archive check could not be completed.")
             if result["status"] != "verified":
-                return dict(public, **{name: value for name, value in result.items() if not name.startswith("_")})
+                return dict(public, **{name: value for name, value in result.items() if not name.startswith("_")},
+                            archive_timings_ms=timings)
             return dict(public, status="verified", archive=dict(result["archive"]),
+                        archive_timings_ms=timings,
                         evidence="Matching local MO2 Nexus metadata and SHA-256 of the local archive")
 
         if future is None and not self._schedule_archive_check(
@@ -502,8 +619,8 @@ class NexusDownloads:
                            reason="archive_check_capacity")
         return recheck("checking_archive", "Checking this exact file in MO2 Downloads.")
 
-    def _inspect_existing_archive(self, root, target):
-        return inspect_existing_nexus_archive(root, target, cancelled=self.cancelled.is_set)
+    def _inspect_existing_archive(self, root, target, *, cancelled):
+        return inspect_existing_nexus_archive(root, target, cancelled=cancelled, digests=self.archive_digests)
 
     @staticmethod
     def _public(record):
@@ -622,11 +739,11 @@ class NexusDownloads:
         return state
 
     @staticmethod
-    def _relocation_roots(record, scope):
+    def _relocation_roots(record, scope, *, cancelled=None):
         from .nexus_archive import _UNFINISHED, _download_files, _matching_root, _root
 
         new, new_identity = _root(scope[2])
-        if any(name.endswith(_UNFINISHED) for name in _download_files(new)):
+        if any(name.endswith(_UNFINISHED) for name in _download_files(new, cancelled)):
             # An incomplete payload copied without its sidecar can be absent
             # from the native queue and still belong to the preceding attempt.
             raise ValueError("The new Downloads folder contains an unfinished payload")
@@ -648,13 +765,12 @@ class NexusDownloads:
             raise ValueError("The two Downloads paths resolve to the same directory")
         return old, baseline, new, new_identity
 
-    def _observe_relocation(self, record, scope):
-        old, baseline, new, new_identity = self._relocation_roots(record, scope)
+    def _observe_relocation(self, record, scope, *, cancelled):
+        old, baseline, new, new_identity = self._relocation_roots(record, scope, cancelled=cancelled)
         target, name = record["target"], record.get("expected_name")
-        cancelled = self.cancelled.is_set
         terminal = inspect_nexus_archive(old, target, baseline, cancelled=cancelled)
         if terminal["status"] in {"waiting", "metadata_only"}:
-            absence = capture_retry_baseline(old, target, baseline, expected_name=name)
+            absence = capture_retry_baseline(old, target, baseline, expected_name=name, cancelled=cancelled)
             if absence["_directory_proof"] != terminal.get("_directory_proof"):
                 return None
             terminal = {"absence": absence}
@@ -664,7 +780,7 @@ class NexusDownloads:
         proof = {"old_root": old, "baseline": baseline, "terminal": terminal,
                  "new_root": new, "new_identity": new_identity}
         if old != new:
-            new_baseline = capture_archive_baseline(new, target)
+            new_baseline = capture_archive_baseline(new, target, cancelled=cancelled)
             if new_baseline["existing"]:
                 copied_baseline, copied = inspect_existing_nexus_archive(new, target, cancelled=cancelled)
                 if (copied["status"] != "verified" or "archive" not in terminal
@@ -675,7 +791,8 @@ class NexusDownloads:
                 proof.update(new_baseline=copied_baseline, copied=copied)
             else:
                 proof.update(new_baseline=new_baseline,
-                             new_absence=capture_retry_baseline(new, target, new_baseline, expected_name=name))
+                             new_absence=capture_retry_baseline(new, target, new_baseline,
+                                                               expected_name=name, cancelled=cancelled))
         return proof, self.clock()
 
     def _relocation_still_holds(self, state, *, handoffs=None):
@@ -699,10 +816,12 @@ class NexusDownloads:
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             return False
 
-    def _relocation_proof_matches(self, saved, record, scope, witnesses):
+    def _relocation_proof_matches(self, saved, record, scope, witnesses, *, cancelled):
+        if cancelled():
+            return False
         if self._read(record["download_id"]) != record:
             return False
-        old, baseline, new, identity = self._relocation_roots(record, scope)
+        old, baseline, new, identity = self._relocation_roots(record, scope, cancelled=cancelled)
         if (old != saved["old_root"] or new != saved["new_root"] or identity != saved["new_identity"]
                 or baseline != saved["baseline"]):
             return False
@@ -711,7 +830,7 @@ class NexusDownloads:
 
         def recheck(operation, root, baseline, proof, **kwargs):
             handoff = {}
-            if not operation(root, target, baseline, proof, cancelled=self.cancelled.is_set, handoff=handoff, **kwargs):
+            if not operation(root, target, baseline, proof, cancelled=cancelled, handoff=handoff, **kwargs):
                 return False
             witnesses.append((root, baseline, handoff))
             return True
@@ -763,7 +882,12 @@ class NexusDownloads:
             del move["proof"]
         if future is None:
             try:
-                move["future"] = self.executor.submit(self._observe_relocation, record, move["scope"])
+                future = self._submit_optional_disk(self._observe_relocation, record, move["scope"],
+                                                    cancelled=self._archive_read_cancelled())
+                if future is None:
+                    return dict(status, reason="disk_work_busy",
+                                message="The location check is waiting for another bridge storage operation.")
+                move["future"] = future
             except RuntimeError:
                 return dict(status, reason="downloads_relocation_unverified",
                             message="The location check could not start. Check the configured Downloads path before trying again.")
@@ -785,17 +909,15 @@ class NexusDownloads:
         atomic_write(path, raw, before_replace=still_current)
         self.pacing = {"record": record, "submitted": self.clock()}
 
-    def _observe_preceding_start(self, record):
+    def _observe_preceding_start(self, record, *, cancelled):
         evidence = capture_nexus_transfer_start(record["downloads_root"], record["target"], record["baseline"],
-                                                 expected_name=record.get("expected_name"),
-                                                 cancelled=self.cancelled.is_set)
+                                                expected_name=record.get("expected_name"), cancelled=cancelled)
         return evidence, self.clock()
 
     def _recheck_disk_evidence(self, operation, record, evidence, *, handoffs=None, **kwargs):
         root, target, baseline = record["downloads_root"], record["target"], record["baseline"]
         handoff = {}
-        holds = self._wait_for_disk(operation, root, target, baseline, evidence,
-                                    cancelled=self.cancelled.is_set, handoff=handoff, **kwargs)
+        holds = self._wait_for_disk(operation, root, target, baseline, evidence, handoff=handoff, **kwargs)
         return holds and _finish_file_observation(root, baseline, handoff, handoffs)
 
     def _confirmed_absence_still_holds(self, state, *, handoffs=None):
@@ -873,7 +995,10 @@ class NexusDownloads:
         state.pop("absent", None)
         if "future" not in state:
             try:
-                state["future"] = self.executor.submit(self._observe_preceding_start, record)
+                future = self._submit_optional_disk(self._observe_preceding_start, record,
+                                                    cancelled=self._archive_read_cancelled())
+                if future is not None:
+                    state["future"] = future
             except RuntimeError:
                 pass  # The bridge is closing or its worker is unavailable.
         return {"status": "waiting_for_previous_download", "previous_download_id": previous,
@@ -981,6 +1106,9 @@ class NexusDownloads:
         if prior is not None:
             self._ensure_scope(prior, game, short_name, root)
             return self._existing(prior)
+        deferred = self._download_disk_deferred(download_id)
+        if deferred is not None:
+            return deferred
 
         target = {"game": game, "game_short": short_name, "mod_id": link.mod_id, "file_id": link.file_id}
         expected_name = None
@@ -993,8 +1121,7 @@ class NexusDownloads:
             if info["size_bytes"] is not None:
                 target["size_bytes"] = info["size_bytes"]
             expected_name = info["expected_name"]
-        baseline, evidence = self._wait_for_disk(inspect_nexus_submission, root, target,
-                                                 expected_name=expected_name, cancelled=self.cancelled.is_set)
+        baseline, evidence = self._wait_for_disk(inspect_nexus_submission, root, target, expected_name=expected_name)
         native_call = None
         revalidate()
         scope = game, short_name, root
@@ -1008,8 +1135,7 @@ class NexusDownloads:
         def ready(*, handoffs=None):
             handoff = {}
             holds = self._wait_for_disk(revalidate_nexus_start_baseline, root, target, baseline, evidence,
-                                        expected_name=expected_name, cancelled=self.cancelled.is_set,
-                                        handoff=handoff)
+                                         expected_name=expected_name, handoff=handoff)
             revalidate()
             return (holds and self._scope() == scope
                     and _finish_file_observation(root, baseline, handoff, handoffs))
@@ -1033,6 +1159,9 @@ class NexusDownloads:
         existing = self._successor(prior)
         if existing is not None:
             return self._existing(existing)
+        deferred = self._download_disk_deferred(_retry_identity(prior["download_id"]), retry_of=prior["download_id"])
+        if deferred is not None:
+            return deferred
         if not self._queue_idle(game):
             raise ValueError("MO2's download queue must be confirmed idle before retrying. Finish or cancel unfinished downloads first.")
 
@@ -1054,7 +1183,7 @@ class NexusDownloads:
                 target["size_bytes"] = size
             native_call = self.native.prepare_queue(game, link.mod_id, link.file_id)
         baseline = self._wait_for_disk(capture_retry_baseline, root, target, prior["baseline"],
-                                       expected_name=name, cancelled=self.cancelled.is_set)
+                                        expected_name=name)
         revalidate()
         if self._scope() != scope or not current_nexus_start_root(root, baseline) or not self._queue_idle(game):
             raise ValueError("MO2's download queue or managed location changed before the retry")
@@ -1069,7 +1198,7 @@ class NexusDownloads:
                 return False
             handoff = {}
             holds = self._wait_for_disk(revalidate_retry_baseline, root, target, prior["baseline"], baseline,
-                                        expected_name=name, cancelled=self.cancelled.is_set, handoff=handoff)
+                                         expected_name=name, handoff=handoff)
             revalidate()
             return (holds and self._scope() == scope and self._queue_idle(game)
                     and _finish_file_observation(root, baseline, handoff, handoffs))
@@ -1086,13 +1215,13 @@ class NexusDownloads:
             raise ValueError("This Nexus download belongs to the original MO2 Downloads directory. "
                              "Restore that location to check or retry the same ID.")
 
-    def _inspect_tracked_archive(self, record):
+    def _inspect_tracked_archive(self, record, *, cancelled):
         result = inspect_nexus_archive(record["downloads_root"], record["target"], record["baseline"],
-                                       cancelled=self.cancelled.is_set)
+                                       cancelled=cancelled, digests=self.archive_digests)
         if result["status"] in {"waiting", "metadata_only"}:
             try:
                 absence = capture_retry_baseline(record["downloads_root"], record["target"], record["baseline"],
-                                                 expected_name=record.get("expected_name"), cancelled=self.cancelled.is_set)
+                                                 expected_name=record.get("expected_name"), cancelled=cancelled)
                 if absence["_directory_proof"] == result.get("_directory_proof"):
                     result["_absence"] = absence
             except NexusArchiveBlocker as error:
@@ -1108,7 +1237,7 @@ class NexusDownloads:
         # worker, so a successful status need not trigger another worker.
         try:
             if self._pacing_marker() == record["download_id"]:
-                proof, observed = self._observe_preceding_start(record)
+                proof, observed = self._observe_preceding_start(record, cancelled=cancelled)
                 if (proof is not None and proof["ready"]
                         and proof["archive_key"] == result["archive"]["name"].casefold()):
                     result["_pacing_start"] = (proof, observed)
@@ -1187,16 +1316,34 @@ class NexusDownloads:
             if abandoned is not None:
                 abandoned.cancel()
             return result
+        deferred = self._archive_read_deferred(result)
+        if deferred is not None:
+            return deferred
         future = self.checks.get(download_id)
+        deferred = self._disk_read_deferred(future, result, "nexus_download_status", {"download_id": download_id})
+        if deferred is not None:
+            return deferred
         refresh = None
         if future is not None and future.done():
             del self.checks[download_id]
             witnesses = []
+            timings = {}
+            self._archive_phase("collecting-nexus-evidence")
+            collecting = time.perf_counter_ns()
             try:
-                evidence = self._check_tracked_delivery(record, scope, *future.result(), witnesses)
+                observed, observed_at, background_ms = future.result()
+                timings["background_verification"] = background_ms
+                evidence = self._check_tracked_delivery(record, scope, observed, observed_at, witnesses)
+            except _DownloadDiskInterrupted:
+                return (self._archive_read_deferred(result)
+                        or self._archive_check_response(result, "unverified", "Archive verification was interrupted. "
+                                                        "Check this same download ID again."))
             except Exception:
                 evidence = {"status": "unverified",
                             "message": "The download evidence could not be verified. Inspect the same MO2 download before retrying."}
+            deferred = self._archive_read_deferred(result)
+            if deferred is not None:
+                return deferred
             self._ensure_scope(record, *self._scope())
             result = self._existing(record)
             if result["status"] == "superseded":
@@ -1205,12 +1352,21 @@ class NexusDownloads:
                 state = (self._pacing_for_status(record)
                          if "_pacing_start" in evidence or evidence["status"] == "no_archive" else None)
                 idle = evidence["status"] != "no_archive" or self._queue_idle(record["target"]["game"])
-                if not idle or not current_nexus_handoffs(witnesses):
+                # Preserve the full handoff for evidence that can unblock a
+                # subsequent native download. Optimize observation only.
+                report_only = state is None and evidence["status"] != "no_archive"
+                timings["delivery_evidence"] = _elapsed_ms(collecting)
+                self._archive_phase("rechecking-nexus-result")
+                rechecking = time.perf_counter_ns()
+                if not idle or not current_nexus_handoffs(witnesses, read_only=report_only):
+                    if evidence["status"] == "verified":
+                        self.archive_digests.invalidate_evidence()
                     if (evidence.get("_progress_blocker")
                             or evidence["status"] in {"waiting", "metadata_only", "incomplete", "ambiguous"}):
                         evidence = {"_refresh": "progress_changed"}
                     else:
                         evidence = {"status": "unverified", "message": "Download files changed before delivery. Check this same ID again."}
+                timings["gui_file_recheck"] = _elapsed_ms(rechecking)
             if evidence.get("_refresh") is not None:
                 refresh = evidence["_refresh"]
                 future = None
@@ -1221,7 +1377,8 @@ class NexusDownloads:
                     state["absent"] = evidence["_absence"]
                 if evidence["status"] == "verified":
                     result.pop("next_read_only_check", None)
-                return dict(result, **{key: value for key, value in evidence.items() if not key.startswith("_")})
+                return dict(result, **{key: value for key, value in evidence.items() if not key.startswith("_")},
+                            archive_timings_ms=timings)
         if future is None and not self._schedule_archive_check(
                 self.checks, download_id, _MAX_CHECKS, self._inspect_tracked_archive, record):
             return self._archive_check_response(
@@ -1240,6 +1397,7 @@ class NexusDownloads:
             return {"_refresh": "result_expired"}
         if evidence["status"] == "verified":
             if not self._recheck_disk_evidence(revalidate_verified_archive, record, evidence, handoffs=handoffs):
+                self.archive_digests.invalidate_evidence()
                 return {"status": "unverified", "message": "The archive changed after verification. Check this same download ID again."}
         elif evidence["status"] in {"waiting", "metadata_only", "incomplete", "ambiguous"}:
             if evidence["status"] in {"waiting", "metadata_only"} and self._queue_idle(record["target"]["game"]):

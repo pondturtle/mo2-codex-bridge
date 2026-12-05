@@ -3,7 +3,7 @@ import json
 from PyQt6 import sip
 
 from PyQt6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog,
-                             QLabel, QLineEdit)
+                             QLabel, QLineEdit, QMessageBox)
 
 from .common import digest
 
@@ -14,25 +14,48 @@ class _InstallerPreflightRefusal(ValueError):
     bridge_failure = {"changes_may_have_occurred": False}
 
 
-def installer_widget(owner):
+class _InstallerStateChanged(_InstallerPreflightRefusal):
+    bridge_failure = {**_InstallerPreflightRefusal.bridge_failure, "error_code": "installer_changed"}
+
+
+def _native_archive_job(owner):
     active = getattr(owner, 'active_job', None)
-    if (not owner.busy or not getattr(owner, 'archive_native_active', False)
-            or not active or active['action'] not in {'install_archive', 'update_archive'}):
-        return None
-    dialog = QApplication.activeModalWidget()
+    if (owner.busy and getattr(owner, 'archive_native_active', False)
+            and active and active['action'] in {'install_archive', 'update_archive'}):
+        return active
+
+
+def _supported_installer(dialog):
     # A tool may not interact with unrelated MO2 settings, authentication or file pickers.
-    if not isinstance(dialog, QDialog):
-        return None
+    if not isinstance(dialog, QDialog) or isinstance(dialog, QMessageBox) or sip.isdeleted(dialog):
+        return False
     identity = (dialog.objectName() + ' ' + dialog.windowTitle()).lower()
-    if not any(term in identity for term in ('simpleinstalldialog', 'fomodinstallerdialog', 'fomoddialog', 'manualinstalldialog', 'mod installation')):
-        return None
-    return dialog
+    return any(term in identity for term in ('simpleinstalldialog', 'fomodinstallerdialog', 'fomoddialog', 'manualinstalldialog', 'mod installation'))
+
+
+def installer_widget(owner):
+    if _native_archive_job(owner) is not None:
+        dialog = QApplication.activeModalWidget()
+        if _supported_installer(dialog):
+            return dialog
 
 
 def state(owner):
-    dialog = installer_widget(owner)
-    if dialog is None:
-        return {'installer_open': False, 'message': 'No supported installer dialog is active'}
+    active = _native_archive_job(owner)
+    dialog = None if active is None else QApplication.activeModalWidget()
+    if not _supported_installer(dialog):
+        owner.installer_dialog = None
+        owner.installer_controls = {}
+        if dialog is None or sip.isdeleted(dialog):
+            return {'installer_open': False, 'message': 'No supported installer dialog is active'}
+        result = {'installer_open': False, 'user_action_required': True, 'install_job_id': active.get('job_id'),
+                  'modal_kind': 'dialog' if isinstance(dialog, QDialog) else 'modal_widget',
+                  'message': 'MO2 is waiting for manual action in an unsupported dialog. Inspect it in MO2.'}
+        if isinstance(dialog, QMessageBox):
+            buttons = dialog.standardButtons()
+            result.update(modal_kind='message_box',
+                          standard_buttons=[button.name for button in QMessageBox.StandardButton if button and buttons & button])
+        return result
     controls = []
     owner.installer_dialog = dialog
     owner.installer_controls = {}
@@ -58,7 +81,7 @@ def state(owner):
         owner.installer_controls[item['id']] = widget
     result = {'installer_open': True, 'dialog_id': str(sip.unwrapinstance(dialog)), 'title': dialog.windowTitle(),
               'labels': [w.text() for w in dialog.findChildren(QLabel) if w.isVisible()],
-              'controls': controls, 'install_job_id': owner.active_job.get('job_id')}
+              'controls': controls, 'install_job_id': active.get('job_id')}
     result['dialog_revision'] = digest(json.dumps(result, sort_keys=True).encode())
     return result
 
@@ -81,7 +104,7 @@ def _authorize(owner, params):
     current = state(owner)
     if (not current['installer_open'] or params.get('dialog_id') != current['dialog_id']
             or params.get('dialog_revision') != current['dialog_revision']):
-        raise _InstallerPreflightRefusal('Installer changed. Read installer_state again before selecting an option.')
+        raise _InstallerStateChanged('Installer changed. Read installer_state again before selecting an option.')
     error = _installer_policy_error(owner)
     if error is not None:
         raise _InstallerPreflightRefusal(error)
@@ -126,7 +149,7 @@ def choose(owner, params):
     # never queue a later click against a dialog/revision that may have changed.
     _authorize(owner, params)
     if owner.installer_controls.get(params.get('control_id')) is not widget or sip.isdeleted(widget):
-        raise _InstallerPreflightRefusal('Installer control changed before selection')
+        raise _InstallerStateChanged('Installer control changed before selection')
     if isinstance(widget, QAbstractButton):
         if widget.isCheckable():
             changed = widget.isChecked() != desired
@@ -146,20 +169,21 @@ def choose(owner, params):
 
 
 def accept_quick_install(owner):
-    current = state(owner)
-    if not current['installer_open']:
-        return
-    dialog = installer_widget(owner)
-    if dialog is None or dialog.objectName() != 'SimpleInstallDialog':
-        return
-    combo = dialog.findChild(QComboBox, 'nameCombo')
-    button = dialog.findChild(QAbstractButton, 'okBtn')
-    expected = owner.active_job['params'].get('name')
-    if (combo is not None and button is not None and combo.currentText() == expected
-            and button.isVisible() and button.isEnabled()):
-        try:
+    try:
+        dialog = installer_widget(owner)
+        if dialog is None or dialog.objectName() != 'SimpleInstallDialog':
+            return
+        combo = dialog.findChild(QComboBox, 'nameCombo')
+        button = dialog.findChild(QAbstractButton, 'okBtn')
+        expected = owner.active_job['params'].get('name')
+        if (combo is not None and button is not None and not sip.isdeleted(combo) and not sip.isdeleted(button)
+                and combo.currentText() == expected and not button.isCheckable()
+                and button.isVisible() and button.isEnabled()):
+            current = state(owner)
+            if not current['installer_open'] or owner.installer_dialog is not dialog:
+                return
             choose(owner, {'dialog_id': current['dialog_id'], 'dialog_revision': current['dialog_revision'],
                            'control_id': str(sip.unwrapinstance(button))})
-        except _InstallerPreflightRefusal:
-            # Leave the native dialog available for the user to cancel.
-            return
+    except (_InstallerPreflightRefusal, RuntimeError):
+        # A stale or deleted Qt control must not escape the automatic timer callback.
+        return

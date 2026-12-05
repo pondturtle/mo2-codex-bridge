@@ -8,14 +8,20 @@ import stat
 
 
 _REPARSE_POINT = 0x400
+_FILE_ATTRIBUTE_DIRECTORY = 0x10
+_FILE_TYPE_DISK = 1
 _FILE_BASIC_INFO = 0
+_FILE_STANDARD_INFO = 1
 _FILE_ATTRIBUTE_TAG_INFO = 9
+_FILE_ID_INFO = 18
 _FILE_READ_DATA = 1
 _FILE_READ_ATTRIBUTES = 0x80
 _FILE_SHARE_READ = 1
 _FILE_SHARE_ALL = _FILE_SHARE_READ | 2 | 4
 _OPEN_EXISTING = 3
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_FILETIME_UNIX_EPOCH = 116444736000000000
 
 
 @lru_cache(maxsize=1)
@@ -26,12 +32,19 @@ def windows_files():
     kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
                                    wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel.GetFileType.restype = wintypes.DWORD
     kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int,
                                                     wintypes.LPVOID, wintypes.DWORD]
     kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
     kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
                                                  wintypes.DWORD, wintypes.DWORD]
     kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    kernel.GetVolumeInformationByHandleW.argtypes = [
+        wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPDWORD,
+        wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    kernel.GetVolumeInformationByHandleW.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     return kernel
@@ -47,20 +60,47 @@ class _FileBasicInfo(ctypes.Structure):
                 ("attributes", wintypes.DWORD)]
 
 
+class _FileStandardInfo(ctypes.Structure):
+    _fields_ = [("allocation_size", ctypes.c_int64), ("end_of_file", ctypes.c_int64),
+                ("links", wintypes.DWORD), ("delete_pending", ctypes.c_ubyte),
+                ("directory", ctypes.c_ubyte)]
+
+
+class _FileIdInfo(ctypes.Structure):
+    _fields_ = [("volume", ctypes.c_uint64), ("file_id", ctypes.c_ubyte * 16)]
+
+
 def _lexical(path: str) -> str:
     return os.path.normcase(os.path.normpath(path))
 
 
-def open_windows_file(path: Path, *, access: int, sharing: int) -> int:
+def _raw_windows_file(kernel, path, access, sharing, directory=False):
+    name = "\\\\?\\" + str(path)
+    flags = _FILE_FLAG_OPEN_REPARSE_POINT
+    if directory:
+        flags |= _FILE_FLAG_BACKUP_SEMANTICS
+    handle = kernel.CreateFileW(name, access, sharing, None, _OPEN_EXISTING, flags, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle, name
+
+
+def _verify_windows_path(kernel, handle, name):
+    # Normalization must yield the expected path. Use a short buffer
+    # for ordinary filenames and allow for UTF-16 surrogate pairs.
+    units = len(name.encode("utf-16-le", "surrogatepass")) // 2
+    final = ctypes.create_unicode_buffer(max(260, units + 1))
+    length = kernel.GetFinalPathNameByHandleW(handle, final, len(final), 0)
+    if not 0 < length < len(final) or _lexical(final.value) != _lexical(name):
+        raise ValueError("The download handle did not resolve to its expected local path")
+
+
+def open_windows_file(path: Path, *, access: int, sharing: int, directory: bool = False) -> int:
     """Open an existing non-reparse leaf and verify the actual handle path."""
     import msvcrt
 
     kernel = windows_files()
-    name = "\\\\?\\" + str(path)
-    handle = kernel.CreateFileW(name, access, sharing, None, _OPEN_EXISTING,
-                                _FILE_FLAG_OPEN_REPARSE_POINT, None)
-    if handle in (None, ctypes.c_void_p(-1).value):
-        raise ctypes.WinError(ctypes.get_last_error())
+    handle, name = _raw_windows_file(kernel, path, access, sharing, directory)
     try:
         tag = _FileAttributeTag()
         if not kernel.GetFileInformationByHandleEx(handle, _FILE_ATTRIBUTE_TAG_INFO,
@@ -68,13 +108,9 @@ def open_windows_file(path: Path, *, access: int, sharing: int) -> int:
             raise ctypes.WinError(ctypes.get_last_error())
         if tag.attributes & _REPARSE_POINT:
             raise ValueError("A reparse point cannot be verified as a download file")
-        # Normalization must yield the expected path. Use a short buffer
-        # for ordinary filenames and allow for UTF-16 surrogate pairs.
-        units = len(name.encode("utf-16-le", "surrogatepass")) // 2
-        final = ctypes.create_unicode_buffer(max(260, units + 1))
-        length = kernel.GetFinalPathNameByHandleW(handle, final, len(final), 0)
-        if not 0 < length < len(final) or _lexical(final.value) != _lexical(name):
-            raise ValueError("The download handle did not resolve to its expected local path")
+        if directory and not tag.attributes & _FILE_ATTRIBUTE_DIRECTORY:
+            raise ValueError("The verified directory handle resolved to a file")
+        _verify_windows_path(kernel, handle, name)
         return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:
         kernel.CloseHandle(handle)
@@ -107,6 +143,18 @@ def file_change_time(fd: int) -> int:
     return os.fstat(fd).st_ctime_ns
 
 
+def supports_archive_hash_reuse(fd: int) -> bool:
+    """Check that the pinned file uses the tested Windows change-time semantics."""
+    if os.name != "nt":
+        return True
+    import msvcrt
+
+    filesystem = ctypes.create_unicode_buffer(32)
+    return bool(windows_files().GetVolumeInformationByHandleW(
+        msvcrt.get_osfhandle(fd), None, 0, None, None, None, filesystem, len(filesystem)
+    )) and filesystem.value == "NTFS"
+
+
 def _signature(fd: int) -> tuple[int, ...]:
     info = os.fstat(fd)
     identity = _regular_identity(info)
@@ -118,6 +166,58 @@ def _signature(fd: int) -> tuple[int, ...]:
 def file_handle_signature(fd: int) -> list[str]:
     """Return the exact signature stored for worker-verified file evidence."""
     return [str(value) for value in _signature(fd)]
+
+
+def _pinned_windows_signature(path: Path) -> list[str] | None:
+    """Collect the worker's same six fields directly from a pinned file handle."""
+    kernel = windows_files()
+    access = _FILE_READ_ATTRIBUTES | _FILE_READ_DATA
+    handle, name = _raw_windows_file(kernel, path, access, _FILE_SHARE_READ)
+    try:
+        if kernel.GetFileType(handle) != _FILE_TYPE_DISK:
+            raise ValueError("Linked or nonregular download files cannot be verified")
+        # Obtain the attributes and change time from the same query. No CRT
+        # fd, os.fstat, or second FileBasicInfo query is needed on this path.
+        basic, standard, identity = _FileBasicInfo(), _FileStandardInfo(), _FileIdInfo()
+        read_info = kernel.GetFileInformationByHandleEx
+        if not read_info(handle, _FILE_BASIC_INFO, ctypes.byref(basic), ctypes.sizeof(basic)):
+            return None
+        if basic.change <= 0 or basic.attributes & (_REPARSE_POINT | _FILE_ATTRIBUTE_DIRECTORY):
+            raise ValueError("Linked or nonregular download files cannot be verified")
+        _verify_windows_path(kernel, handle, name)
+        if not read_info(handle, _FILE_STANDARD_INFO, ctypes.byref(standard), ctypes.sizeof(standard)):
+            return None
+        if (standard.directory or standard.delete_pending or standard.links != 1
+                or standard.end_of_file < 0):
+            raise ValueError("Linked or nonregular download files cannot be verified")
+        if not read_info(handle, _FILE_ID_INFO, ctypes.byref(identity), ctypes.sizeof(identity)):
+            return None
+        inode = int.from_bytes(bytes(identity.file_id), "little")
+        if not inode:
+            raise ValueError("The download file does not expose a stable identity")
+        mtime_ns = (basic.write - _FILETIME_UNIX_EPOCH) * 100
+        return [str(value) for value in (identity.volume, inode, standard.end_of_file, mtime_ns,
+                                         standard.links, basic.change)]
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def pinned_path_change_signature(path: Path) -> list[str]:
+    """Recheck a known leaf from a handle that denies concurrent writes and renames."""
+    if os.name != "nt":
+        return path_change_signature(path, deny_writers=True)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("The download file must have an absolute local path")
+    signature = _pinned_windows_signature(path)
+    if signature is not None:
+        return signature
+    # Drivers with missing native metadata must still supply an exact proof
+    # via the same restricted open and existing signature implementation.
+    fd = open_windows_file(path, access=_FILE_READ_ATTRIBUTES | _FILE_READ_DATA, sharing=_FILE_SHARE_READ)
+    try:
+        return file_handle_signature(fd)
+    finally:
+        os.close(fd)
 
 
 def path_change_signature(path: Path, *, deny_writers: bool = False) -> list[str]:

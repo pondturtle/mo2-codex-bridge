@@ -58,6 +58,7 @@ class CommandWrapperTests(unittest.TestCase):
             ops = Operations(None, None, data, None)
             ops.running = self.guard
             ops.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact"})
+            ops._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             ops.install_archive = Mock(return_value={"simulated": True})
             params = {"expected_profile": "Fixture", "expected_revision": "exact"}
             with self.assertRaisesRegex(ValueError, "Close the game") as refusal:
@@ -65,6 +66,7 @@ class CommandWrapperTests(unittest.TestCase):
             self.assertEqual(refusal.exception.bridge_failure["phase"], "preflight")
             self.assertFalse(refusal.exception.bridge_failure["changes_may_have_occurred"])
             self.assertFalse(data.exists())
+            ops._prepare_managed_profile_write.assert_not_called()
             ops.install_archive.assert_not_called()
 
             self.observer.exit(child)
@@ -76,6 +78,7 @@ class CommandWrapperTests(unittest.TestCase):
             self.assertIsNone(self.unrelated_child.ended)
             self.assertTrue(all(prompt.ended is None for prompt in self.unrelated))
             self.assertTrue(ops.dispatch("install_archive", params)["simulated"])
+            ops._prepare_managed_profile_write.assert_called_once()
             ops.install_archive.assert_called_once()
         self.assertEqual([p.pid for p in self.observer.handles], [root.pid])
         self.assertTrue(self.observer.handles[0].closed)

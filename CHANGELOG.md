@@ -2,6 +2,25 @@
 
 Each entry compares a published version with the previous published version.
 
+## 0.3.0
+
+Changes since the published 0.2.0.
+
+### Added
+
+- Resume eligible staged ZIP updates after fresh verification and approval. Find the original job and backup by exact mod or profile, and continue the search through older backups.
+- Compare saved profile lists against live MO2 state. Report job phases and elapsed time, preserve compact terminal receipts, and link large results to recovery data.
+- Report the loaded bridge and connector versions and action differences in `api_capabilities`.
+
+### Fixed
+
+- Protect saved-list baselines before archive changes and removal. Reverify staged payloads before activation, accept a fresh approval after a verified pre-activation expiry, and allow unrelated version notices during staged recovery.
+- Skip redundant backups for already-satisfied regular mod toggles after verifying saved and live state. Verify large removal backups in the background.
+- Continue post-install verification after an early GUI wait return within the original deadline. Defer expensive reads and rename previews during launch or disk blockers, and give approved archive and recovery writes priority over optional disk work.
+- Reuse verified archive checksums where file identity can be proven, reject stale Nexus attribution when Downloads changes, and validate the interpreter for preserved manual connector registrations.
+- Refuse unsafe plugin orders, master disables, and missing profiles before backup. Report conflicting provider evidence as uncertain and reuse valid conflict scan traversal across pages.
+- Improve launch diagnostics for mismatched tool exits and SKSE ancestry, and recover from transient bridge startup failures without retiring another instance’s session.
+
 ## 0.2.0
 
 Changes since the published `0.1.3-local.9-candidate.10`.

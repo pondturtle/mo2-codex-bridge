@@ -76,6 +76,50 @@ class NexusFileIdentityTests(unittest.TestCase):
         finally:
             os.close(fd)
 
+    @unittest.skipUnless(os.name == "nt", "Native handle identity is Windows-specific")
+    def test_pinned_native_signature_matches_worker_with_old_last_write_time(self):
+        value = 1234567890123456700
+        os.utime(self.path, ns=(value, value))
+        with self.path.open("rb") as stream:
+            expected = evidence.file_handle_signature(stream.fileno())
+        self.assertEqual(evidence.pinned_path_change_signature(self.path), expected)
+
+    @unittest.skipUnless(os.name == "nt", "FileIdInfo is Windows-specific")
+    def test_unsupported_native_identity_keeps_restricted_pinned_fallback(self):
+        expected = evidence.path_change_signature(self.path)
+        kernel = evidence.windows_files()
+
+        class NoFileIdInfo:
+            def __getattr__(self, name):
+                return getattr(kernel, name)
+
+            @staticmethod
+            def GetFileInformationByHandleEx(handle, kind, output, size):
+                if kind == evidence._FILE_ID_INFO:
+                    return False
+                return kernel.GetFileInformationByHandleEx(handle, kind, output, size)
+
+        with (patch.object(evidence, "windows_files", return_value=NoFileIdInfo()),
+              patch.object(evidence, "open_windows_file", wraps=evidence.open_windows_file) as fallback):
+            self.assertEqual(evidence.pinned_path_change_signature(self.path), expected)
+            fallback.assert_called_once_with(self.path, access=0x81, sharing=1)
+
+    @unittest.skipUnless(os.name == "nt", "File type query is Windows-specific")
+    def test_pinned_native_signature_rejects_non_disk_handles(self):
+        kernel = evidence.windows_files()
+
+        class NonDisk:
+            def __getattr__(self, name):
+                return getattr(kernel, name)
+
+            @staticmethod
+            def GetFileType(handle):
+                return 3  # FILE_TYPE_PIPE
+
+        with patch.object(evidence, "windows_files", return_value=NonDisk()):
+            with self.assertRaisesRegex(ValueError, "Linked or nonregular"):
+                evidence.pinned_path_change_signature(self.path)
+
     @unittest.skipUnless(os.name == "nt", "File sharing modes are Windows-specific")
     def test_deny_writers_refuses_an_open_writer_then_accepts_the_closed_file(self):
         writer = evidence.open_windows_file(self.path, access=0x40000000, sharing=7)

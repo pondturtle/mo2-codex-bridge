@@ -422,9 +422,9 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
 def native_relationship_order(plan, iterator_order, primary, raw_plugins):
     """Pinned MO2 v2.5.2 pluginlist.cpp 301-342,1518-1599 fingerprint.
 
-    pluginNames exposes m_ESPs iteration order, independent of its mutable
-    priority fields. Only newly discovered names use that order as a seed;
-    all existing priorities come from the immutable preactivation snapshot.
+    pluginNames exposes m_ESPs iteration order independently of its mutable
+    priority fields. Seed priorities come from the activation plan or an
+    explicit order request. Newly discovered names are appended in native order.
     """
     iterator = list(map(plugin_filename_key, iterator_order))
     expected = plan['expected']
@@ -440,7 +440,9 @@ def native_relationship_order(plan, iterator_order, primary, raw_plugins):
     order = seed + [name for name in iterator if name not in seed]
     primary = set(map(plugin_filename_key, primary))
     def master_like(name):
-        return expected[name]['master'] or name.endswith('.esl')
+        # A visible plugin provides the native extension fact. An archive
+        # activation plan only knows the prospective filename and header.
+        return expected[name]['master'] or expected[name].get('light_extension', name.endswith('.esl'))
     def move(name, requested):
         target = max(0,min(len(order)-1,requested))
         if not master_like(name):

@@ -99,6 +99,7 @@ class DirectToolGuardTests(unittest.TestCase):
             operations = Operations(None, None, data, None)
             operations.running = self.guard
             operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact"})
+            operations._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             operations.install_archive = Mock(return_value={"simulated": True})
             params = {"expected_profile": "Fixture", "expected_revision": "exact"}
             with self.assertRaisesRegex(ValueError, "Close the game") as refusal:
@@ -106,10 +107,12 @@ class DirectToolGuardTests(unittest.TestCase):
             self.assertEqual(refusal.exception.bridge_failure["phase"], "preflight")
             self.assertFalse(refusal.exception.bridge_failure["changes_may_have_occurred"])
             self.assertFalse(data.exists())
+            operations._prepare_managed_profile_write.assert_not_called()
             operations.install_archive.assert_not_called()
 
             self.observer.exit(child)
             self.assertTrue(operations.dispatch("install_archive", params)["simulated"])
+            operations._prepare_managed_profile_write.assert_called_once()
             operations.install_archive.assert_called_once()
 
     def test_ambiguous_same_path_roots_keep_guard_after_both_exit(self):

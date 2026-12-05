@@ -192,13 +192,19 @@ class FollowupWritePermissionTests(OperationFixture):
         before = self.ops.snapshot()
         cases = (
             ('restore_order', {'backup_id': checkpoint}, 'restore-mod-priority'),
-            ('remove_mod', {'mod': 'Disposable', 'acknowledge_shared_folder': True}, 'native-remove'),
+            ('remove_mod', {'mod': 'Disposable', 'acknowledge_shared_folder': True}, None),
             ('create_separator', {'name': 'Fixture', 'priority': 0}, 'create-separator'),
         )
         for action, args, stage in cases:
             with self.subTest(action=action):
                 with self.assertRaisesRegex(RuntimeError, 'Changes are disabled') as caught:
                     self.change(action, **args)
-                _, recovery = self.recover(caught.exception, changed=False, stage=stage)
-                self.assertEqual(recovery['completed_steps'], [])
+                if stage is None:
+                    failure = caught.exception.bridge_failure
+                    self.assertEqual(failure['phase'], 'preflight')
+                    self.assertFalse(failure['changes_may_have_occurred'])
+                    self.assertNotIn('backup_id', failure)
+                else:
+                    _, recovery = self.recover(caught.exception, changed=False, stage=stage)
+                    self.assertEqual(recovery['completed_steps'], [])
                 self.assertEqual(self.ops.snapshot(), before)

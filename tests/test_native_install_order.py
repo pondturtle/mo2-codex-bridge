@@ -265,8 +265,9 @@ class CachedProviderIdentityTests(base.OperationFixture):
         self.stale_mod_snapshot(canonical,alias)
         path=self.root/'profile/modlist.txt'
         path.write_text(path.read_text(encoding='utf-8').replace(canonical,alias),encoding='utf-8')
-        with self.assertRaisesRegex(ValueError,'unique saved profile entry'):
+        with self.assertRaisesRegex(RuntimeError,'unique saved profile entry') as caught:
             self.install_change(active=True)
+        self.assertEqual(caught.exception.bridge_failure['reason'], 'saved_profile_baseline_unverified')
         self.assertEqual(self.install_calls,[])
         self.assertTrue((self.root/'mods'/canonical).is_dir())
 
@@ -274,8 +275,10 @@ class CachedProviderIdentityTests(base.OperationFixture):
         canonical,alias=self.rename_fixture_provider()
         self.stale_mod_snapshot(canonical,alias)
         (self.root/'mods'/alias).mkdir()
-        with self.assertRaisesRegex(RuntimeError,'Existing mod identity'):
+        with self.assertRaisesRegex(RuntimeError,'modlist.txt differs') as caught:
             self.install_change(active=True)
+        self.assertEqual(caught.exception.bridge_failure['reason'], 'saved_profile_baseline_unverified')
+        self.assertEqual(self.install_calls,[])
         self.assertTrue((self.root/'mods'/alias).is_dir())
         self.assertTrue((self.root/'mods'/canonical).is_dir())
 
@@ -287,8 +290,9 @@ class CachedProviderIdentityTests(base.OperationFixture):
         def linked(path):
             return path == raw or original(path)
         with mock.patch.object(Path,'is_symlink',linked):
-            with self.assertRaisesRegex(ValueError,'Linked raw provider entry'):
+            with self.assertRaisesRegex(RuntimeError,'Linked raw provider entry') as caught:
                 self.install_change(active=True)
+        self.assertEqual(caught.exception.bridge_failure['reason'], 'saved_profile_baseline_unverified')
         self.assertEqual(self.install_calls,[])
 
     def test_exact_cp1252_utf8_cached_alias_repair_keeps_known_provider_path(self):

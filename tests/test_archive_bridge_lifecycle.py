@@ -1,6 +1,6 @@
 """Archive verification keeps its GUI ownership and connection guards."""
 import ast
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -19,7 +19,7 @@ class ArchiveBridgeLifecycleTests(unittest.TestCase):
         fixture_class = ast.ClassDef(name="TestPlugin", bases=[], keywords=[], body=methods, decorator_list=[])
         fixture = ast.fix_missing_locations(ast.Module(body=[fixture_class], type_ignores=[]))
         self.modal = Mock(return_value=None)
-        namespace = {"contextmanager": contextmanager,
+        namespace = {"ExitStack": ExitStack, "contextmanager": contextmanager,
                      "QApplication": SimpleNamespace(activeModalWidget=self.modal)}
         exec(compile(fixture, "<archive bridge lifecycle fixture>", "exec"), namespace)
         self.owner = namespace["TestPlugin"]()
@@ -59,6 +59,7 @@ class ArchiveBridgeLifecycleTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             self.owner.data = Path(directory)
             self.owner.server = None
+            self.owner.connection_resources = None
             verifier = SimpleNamespace(close=Mock())
             self.owner.ops = SimpleNamespace(archive_verifier=verifier, nexus=None)
             self.owner.stop()

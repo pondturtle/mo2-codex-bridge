@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_operation_fixes as base
+from mo2_codex_bridge.mod_persistence import ModListPersistence
 
 
 class RemovalCacheTransitionTests(base.OperationFixture):
@@ -105,3 +106,77 @@ class RemovalCacheTransitionTests(base.OperationFixture):
             setter.assert_not_called()
         self.assertTrue(caught.exception.bridge_failure['changes_may_have_occurred'])
         self.assertTrue(caught.exception.bridge_failure['recovery_details']['removal_backup_verified'])
+
+
+class RemovalUnchangedPluginTests(base.OperationFixture):
+    def setUp(self):
+        super().setUp()
+        mod = self.organizer.createMod('Disposable')
+        self.organizer.ml.setActive('Disposable', True)
+        self.folder = Path(mod.absolutePath())
+        (self.folder / 'fixture.ini').write_bytes(b'disposable fixture')
+
+    def remove(self):
+        return self.change('remove_mod', mod='Disposable', acknowledge_shared_folder=True)
+
+    def test_exact_native_plugin_lists_reused_without_another_save_signal(self):
+        paths = [self.root / 'profile' / name for name in ('plugins.txt', 'loadorder.txt')]
+        before = [path.read_bytes() for path in paths]
+        with mock.patch.object(self.organizer.pl, 'setPriority', wraps=self.organizer.pl.setPriority) as setter:
+            result = self.remove()
+        setter.assert_not_called()
+        self.assertTrue(result['reused_saved_plugin_lists'])
+        self.assertTrue(result['persisted'] and result['modlist_persisted'])
+        self.assertEqual([path.read_bytes() for path in paths], before)
+        self.assertEqual((Path(result['mod_files_backup']) / 'fixture.ini').read_bytes(), b'disposable fixture')
+
+    def test_missing_inactive_row_still_uses_native_save_signal(self):
+        plugins = self.root / 'profile' / 'plugins.txt'
+        self.organizer.pl.active.remove('Child.esp')
+        self.organizer.pl.refresh_indexes()
+        plugins.write_text('# MO2\n', encoding='utf-8')
+        with mock.patch.object(self.organizer.pl, 'setPriority', wraps=self.organizer.pl.setPriority) as setter:
+            result = self.remove()
+        setter.assert_called_once()
+        self.assertNotIn('reused_saved_plugin_lists', result)
+        self.assertIn('Child.esp', plugins.read_text(encoding='utf-8'))
+        self.assertNotIn('*Child.esp', plugins.read_text(encoding='utf-8'))
+
+    def test_non_ascii_saved_bytes_do_not_use_the_no_write_path(self):
+        plugins = self.root / 'profile' / 'plugins.txt'
+        plugins.write_bytes(b'# Comment encoding is uncertain \xe9\n*Child.esp\n')
+        with mock.patch.object(self.organizer.pl, 'setPriority', wraps=self.organizer.pl.setPriority) as setter:
+            result = self.remove()
+        setter.assert_called_once()
+        self.assertNotIn('reused_saved_plugin_lists', result)
+
+    def test_stale_derived_indexes_still_use_native_save_signal(self):
+        refresh = self.ops.refresh
+
+        def forget_indexes():
+            refresh()
+            self.organizer.pl.derived['Child.esp'] = 99
+
+        self.ops.refresh = forget_indexes
+        with mock.patch.object(self.organizer.pl, 'setPriority', wraps=self.organizer.pl.setPriority) as setter:
+            result = self.remove()
+        setter.assert_called_once()
+        self.assertNotIn('reused_saved_plugin_lists', result)
+        self.assertEqual(self.organizer.pl.derived['Child.esp'], 1)
+
+    def test_late_saved_plugin_edit_reports_partial_removal_and_retains_backup(self):
+        verify = ModListPersistence.verify
+
+        def verify_then_edit(owner, mods, check_live):
+            result = verify(owner, mods, check_live)
+            path = self.root / 'profile' / 'plugins.txt'
+            path.write_bytes(path.read_bytes().replace(b'*Child.esp', b'Child.esp'))
+            return result
+
+        with (mock.patch.object(ModListPersistence, 'verify', verify_then_edit),
+              self.assertRaisesRegex(RuntimeError, 'Saved plugin state changed while verifying removal') as caught):
+            self.remove()
+        failure = caught.exception.bridge_failure['recovery_details']
+        self.assertTrue(failure['changes_may_have_occurred'] and failure['removal_backup_verified'])
+        self.assertFalse(self.folder.exists())
+        self.assertEqual((Path(failure['mod_files_backup']) / 'fixture.ini').read_bytes(), b'disposable fixture')

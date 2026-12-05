@@ -6,7 +6,7 @@ from zipfile import ZipFile
 
 from mo2_codex_bridge import managed_operations
 from mo2_codex_bridge.job_store import JobStore
-from mo2_codex_bridge.staged_recovery import stage_state_digest
+from mo2_codex_bridge.staged_recovery import STAGED_STATE_PROOF_VERSION, stage_state_digest
 import test_operation_fixes as fixtures
 
 
@@ -79,7 +79,8 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         self.assertEqual(journal['proof']['file_count'], 1)
         before = self.ops.snapshot()
         self.assertEqual(journal['verified_revision'], before['revision'])
-        self.assertEqual(journal['state_sha256'], stage_state_digest(before))
+        self.assertEqual(journal['state_proof_version'], STAGED_STATE_PROOF_VERSION)
+        self.assertEqual(journal['state_sha256'], stage_state_digest(before, protected_mods=('B', 'Replacement')))
         saved = self.checkpoint_path().read_bytes()
         self.reopen_receipts()
         with (patch.object(self.organizer, 'installMod') as install,
@@ -140,16 +141,32 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         self.assertTrue(result['installed'])
         self.assertEqual(self.checkpoint()['phase'], 'staged')
         self.assertNotIn('proof', self.checkpoint())
+        self.assertEqual(result['warnings'], ['Staged files do not match the direct ZIP payload'])
         self.assertIn('staged_payload_not_verified', self.preview()['blockers'])
+        self.assertEqual(self.preview()['warnings'], result['warnings'])
+
+    def test_known_direct_zip_mismatch_refuses_activation(self):
+        self.make_plain_archive(payload=b'value=bad\n')
+        with (patch.object(managed_operations, '_move') as move,
+              self.assertRaisesRegex(ValueError, 'Staged files do not match the direct ZIP payload') as refusal):
+            self.start_update(activate=True)
+        move.assert_not_called()
+        self.assertTrue(refusal.exception.bridge_failure['changes_may_have_occurred'])
+        self.assertEqual(refusal.exception.bridge_failure['recovery_details']['stage'], 'verify-staged-payload')
+        self.assertTrue(self.ops.is_active('B'))
+        self.assertFalse(self.ops.is_active('Replacement'))
+        self.assertEqual(self.checkpoint()['phase'], 'staged')
+        self.assertNotIn('proof', self.checkpoint())
+        self.assertEqual(self.checkpoint()['proof_reason'], 'Staged files do not match the direct ZIP payload')
 
     def test_write_revocation_during_payload_verification_stops_activation(self):
         revoked = False
         run = self.ops.archive_verifier.run
 
-        def guarded_run(task, *args):
+        def guarded_run(task, *args, **kwargs):
             nonlocal revoked
-            result = run(task, *args)
-            if task is managed_operations.capture_staged_payload:
+            result = run(task, *args, **kwargs)
+            if task is managed_operations.capture_staged_payload_with_evidence:
                 revoked = True
             return result
 
@@ -171,9 +188,9 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         run = self.ops.archive_verifier.run
         modlist = self.root / 'profile/modlist.txt'
 
-        def guarded_run(task, *args):
-            result = run(task, *args)
-            if task is managed_operations.capture_staged_payload:
+        def guarded_run(task, *args, **kwargs):
+            result = run(task, *args, **kwargs)
+            if task is managed_operations.capture_staged_payload_with_evidence:
                 modlist.write_bytes(modlist.read_bytes() + b'# disposable external edit\n')
             return result
 
@@ -194,6 +211,7 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         self.assertFalse(self.ops.is_active('Replacement'))
         self.assertNotIn('proof', self.checkpoint())
         self.assertFalse(self.preview()['verified'])
+        self.assertNotIn('warnings', result)
 
     def test_completed_activation_does_not_report_a_recoverable_stage(self):
         result = self.start_update(activate=True)

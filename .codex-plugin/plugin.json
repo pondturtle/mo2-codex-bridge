@@ -1,6 +1,6 @@
 {
   "name": "mo2-codex-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Manage a running local Mod Organizer 2 through its plugin interface.",
   "author": {
     "name": "Project contributors"

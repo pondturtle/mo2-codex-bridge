@@ -138,7 +138,6 @@ class DownloadsFixture(TestCase):
         self.bridge.catalog = lambda *_: self.fail("Local lookup contacted the public catalog")
         ops = Operations(self.organizer, None, self.data, None)
         ops.nexus = self.bridge
-        ops.running = {"SkyrimSE.exe"}
         client = SimpleNamespace(call=lambda action, params, timeout: ops.dispatch(action, params))
         request = {"method": "tools/call", "params": {"name": "mo2_inspect", "arguments": {
             "action": "nexus_find_archive", "params": {"url": FILE_URL}}}}
@@ -862,8 +861,11 @@ class DownloadsFixture(TestCase):
             self.assertEqual(check(params)["status"], "ambiguous")
 
     def test_unrelated_zip_arriving_before_handoff_does_not_block_exact_request(self):
+        imported = self.downloads / "manual import.zip"
+
         def revalidate():
-            (self.downloads / "manual import.zip").write_bytes(b"unrelated")
+            if not imported.exists():
+                imported.write_bytes(b"unrelated")
 
         result = self.start(mode="premium", revalidate=revalidate)
         self.assertEqual(result["status"], "tracking_native_request")

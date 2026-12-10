@@ -40,6 +40,8 @@ class ClientLocalPreflightTests(unittest.TestCase):
         self.assertEqual(failure.failure['phase'], 'preflight')
         self.assertFalse(failure.failure['pending'])
         self.assertFalse(failure.failure['changes_may_have_occurred'])
+        self.assertIs(failure.failure['attempt_sent'], False)
+        self.assertIs(failure.failure['attempt_submitted'], False)
         self.assertIsNone(failure.job_id)
         self.assertNotIn('Query this job ID', str(failure))
 
@@ -51,7 +53,7 @@ class ClientLocalPreflightTests(unittest.TestCase):
     def test_closed_mo2_rejects_write_before_transmission(self):
         with patch('client.urllib.request.build_opener') as opener:
             with self.assertRaisesRegex(BridgeOperationError, 'bridge is offline') as raised:
-                self.client.call('set_mod_active', {}, request_id='rejected-at-source')
+                self.client.call('set_mod_active', {})
         self._assert_not_submitted(raised.exception)
         opener.assert_not_called()
 
@@ -71,7 +73,7 @@ class ClientLocalPreflightTests(unittest.TestCase):
                 self.session.write_text(raw, encoding='utf-8')
                 with patch('client.urllib.request.build_opener') as opener:
                     with self.assertRaisesRegex(BridgeOperationError, 'Invalid local bridge session') as raised:
-                        self.client.submit('hide_file', {}, request_id='never-enqueued')
+                        self.client.submit('hide_file', {})
                 self._assert_not_submitted(raised.exception)
                 opener.assert_not_called()
 
@@ -79,9 +81,32 @@ class ClientLocalPreflightTests(unittest.TestCase):
         self._valid_session()
         with patch('client.urllib.request.build_opener') as opener:
             with self.assertRaises(BridgeOperationError) as raised:
-                self.client.submit('write_config', {'text': object()}, request_id='invalid-payload')
+                self.client.submit('write_config', {'text': object()})
         self._assert_not_submitted(raised.exception)
         opener.assert_not_called()
+
+    def test_bad_session_or_payload_cannot_disprove_an_earlier_supplied_id(self):
+        for raw, params in ((None, {}), ('{', {}), ('valid', {'text': object()})):
+            with self.subTest(raw=raw):
+                if raw == 'valid':
+                    self._valid_session()
+                elif raw is not None:
+                    self.session.write_text(raw, encoding='utf-8')
+                with patch('client.urllib.request.build_opener') as opener:
+                    with self.assertRaises(BridgePendingError) as raised:
+                        self.client.submit('write_config', params, request_id='earlier-receipt')
+                self.assertEqual(raised.exception.job_id, 'earlier-receipt')
+                failure = raised.exception.failure
+                self.assertEqual(failure['phase'], 'preflight')
+                self.assertEqual(failure['outcome'], 'unknown')
+                self.assertIs(failure['pending'], True)
+                self.assertIs(failure['changes_may_have_occurred'], True)
+                self.assertIs(failure['attempt_sent'], False)
+                self.assertIs(failure['attempt_submitted'], False)
+                self.assertEqual(failure['next_read_only_check'], {
+                    'tool': 'mo2_job', 'params': {'job_id': 'earlier-receipt'},
+                })
+                opener.assert_not_called()
 
     def test_mcp_returns_definite_offline_failure_for_write(self):
         with patch('client.urllib.request.build_opener') as opener:
@@ -237,13 +262,62 @@ class ClientRecoveryTests(unittest.TestCase):
         self.assertEqual(self.client.request.call_count, 1)
 
     def test_pre_enqueue_auth_rejection_is_not_reported_as_changed(self):
-        self.client.request = Mock(side_effect=BridgeHTTPError('unauthorized local request', 403))
+        payload = {'error': 'Unauthorized local request'}
+        self.client.request = Mock(side_effect=BridgeHTTPError(payload['error'], 403, payload=payload))
         with self.assertRaises(BridgeOperationError) as raised:
-            self.client.submit('hide_file', {}, request_id='rejected-operation')
+            self.client.submit('hide_file', {})
         self.assertNotIsInstance(raised.exception, BridgePendingError)
         self.assertFalse(raised.exception.failure['pending'])
         self.assertFalse(raised.exception.failure['changes_may_have_occurred'])
         self.assertEqual(raised.exception.failure['http_status'], 403)
+        self.assertIsNone(raised.exception.job_id)
+
+    def test_refusals_do_not_disprove_prior_outcome_for_the_supplied_id(self):
+        job_id = 'earlier-receipt'
+        for status, payload, expected in (
+            (403, {'error': 'Unauthorized local request'}, None),
+            (403, {'error': 'Changes are disabled', 'error_code': 'write_permission_denied',
+                   'request_id': job_id, 'submitted': False}, 'write_permission_denied'),
+            (503, {'error': 'Bridge request queue is full', 'error_code': 'queue_full',
+                   'request_id': job_id, 'submitted': False}, 'queue_full'),
+        ):
+            with self.subTest(payload=payload):
+                self.client.request = Mock(side_effect=BridgeHTTPError(payload['error'], status, payload=payload))
+                with self.assertRaises(BridgePendingError) as raised:
+                    self.client.submit('write_config', {}, request_id=job_id)
+                self.assertEqual(raised.exception.job_id, job_id)
+                failure = raised.exception.failure
+                self.assertEqual(failure['http_status'], status)
+                self.assertEqual(failure.get('error_code'), expected)
+                self.assertIs(failure['attempt_sent'], True)
+                self.assertIs(failure['attempt_submitted'], False)
+                self.assertIs(failure['changes_may_have_occurred'], True)
+                self.assertEqual(failure['outcome'], 'unknown')
+                self.client.request.assert_called_once()
+
+    def test_ambiguous_refusals_do_not_claim_this_attempt_was_unsent(self):
+        for status, payload in ((403, None), (403, {'error_code': 'write_permission_denied',
+                                                   'request_id': 'another-job', 'submitted': False}),
+                                (503, {'error_code': 'queue_full', 'request_id': 'earlier-receipt', 'submitted': True})):
+            with self.subTest(status=status, payload=payload):
+                self.client.request = Mock(side_effect=BridgeHTTPError('ambiguous refusal', status, payload=payload))
+                with self.assertRaises(BridgePendingError) as raised:
+                    self.client.submit('write_config', request_id='earlier-receipt')
+                failure = raised.exception.failure
+                self.assertEqual(failure['job_id'], 'earlier-receipt')
+                self.assertIs(failure['changes_may_have_occurred'], True)
+                self.assertNotIn('attempt_submitted', failure)
+
+    def test_invalid_supplied_request_id_is_a_definite_pre_send_failure(self):
+        self.client.request = Mock()
+        for bad_id in ('', '---', 'snow-\u2603', 'has space', 'a' * 81, True):
+            with self.subTest(bad_id=bad_id):
+                with self.assertRaises(BridgeOperationError) as raised:
+                    self.client.submit('write_config', {}, request_id=bad_id)
+                self.assertIsNone(raised.exception.job_id)
+                self.assertIs(raised.exception.failure['attempt_sent'], False)
+                self.assertIs(raised.exception.failure['changes_may_have_occurred'], False)
+        self.client.request.assert_not_called()
 
     def test_http_failures_after_enqueue_remain_uncertain(self):
         for status in (400, 500, 503):
@@ -278,12 +352,49 @@ class ClientRecoveryTests(unittest.TestCase):
         self.assertEqual(raised.exception.failure['phase'], 'poll')
         self.assertEqual(self.client.submit.call_count, 1)
 
-    def test_direct_job_query_failure_keeps_queried_id(self):
-        self.client.request = Mock(side_effect=BridgeHTTPError('Unknown job ID', 404))
-        with self.assertRaises(BridgePendingError) as raised:
-            self.client.job('known-job')
-        self.assertEqual(raised.exception.job_id, 'known-job')
-        self.assertEqual(raised.exception.failure['http_status'], 404)
+    def test_direct_job_query_accepts_legacy_and_current_missing_receipts(self):
+        for payload in ({'error': 'Unknown job ID'}, {'error': 'Unavailable', 'error_code': 'job_not_found'}):
+            with self.subTest(payload=payload):
+                self.client.request = Mock(side_effect=BridgeHTTPError(payload['error'], 404, payload=payload))
+                with self.assertRaises(BridgeOperationError) as raised:
+                    self.client.job('original-job')
+                self.assertNotIsInstance(raised.exception, BridgePendingError)
+                self.assertEqual(raised.exception.job_id, 'original-job')
+                self.assertEqual(raised.exception.failure['http_status'], 404)
+                self.assertEqual(raised.exception.failure['error_code'], 'job_not_found')
+                self.assertEqual(raised.exception.failure['outcome'], 'unknown')
+                self.assertIs(raised.exception.failure['pending'], False)
+                self.assertIs(raised.exception.failure['changes_may_have_occurred'], True)
+                self.client.request.assert_called_once_with('/jobs/original-job')
+
+    def test_ambiguous_poll_failure_remains_pending(self):
+        for error in (BridgeHTTPError('Bad route', 404), BridgeHTTPError('Forbidden', 403),
+                      BridgeHTTPError('Unavailable', 503), TimeoutError('No response yet')):
+            with self.subTest(error=error):
+                self.client.request = Mock(side_effect=error)
+                with self.assertRaises(BridgePendingError) as raised:
+                    self.client.job('original-job')
+                self.assertEqual(raised.exception.job_id, 'original-job')
+                self.assertIs(raised.exception.failure['pending'], True)
+                self.assertIs(raised.exception.failure['changes_may_have_occurred'], True)
+
+    def test_confirmed_missing_job_after_acceptance_does_not_resubmit(self):
+        for action, possible_changes in (('write_config', True), ('snapshot', False)):
+            with self.subTest(action=action):
+                self.client.request = Mock(side_effect=[
+                    {'job_id': 'accepted-job', 'status': 'queued'},
+                    BridgeHTTPError('Unknown job ID', 404, payload={'error': 'Unknown job ID'}),
+                ])
+                with self.assertRaises(BridgeOperationError) as raised:
+                    self.client.call(action, request_id='accepted-job')
+                self.assertEqual(raised.exception.job_id, 'accepted-job')
+                self.assertEqual(raised.exception.failure['action'], action)
+                self.assertIs(raised.exception.failure['pending'], False)
+                self.assertEqual(raised.exception.failure['outcome'], 'unknown')
+                self.assertIs(raised.exception.failure['changes_may_have_occurred'], possible_changes)
+                self.assertEqual([call.args[0] for call in self.client.request.call_args_list], [
+                    '/rpc', '/jobs/accepted-job',
+                ])
 
     def test_installer_helper_failure_keeps_main_and_helper_ids(self):
         self.client.submit = Mock(return_value={'job_id': 'install-job'})
@@ -299,6 +410,27 @@ class ClientRecoveryTests(unittest.TestCase):
         self.assertEqual(failure['phase'], 'installer_helper')
         self.assertTrue(failure['changes_may_have_occurred'])
         self.assertEqual(self.client.submit.call_count, 1)
+
+    def test_missing_installer_helper_receipt_leaves_original_install_pending(self):
+        self.client.request = Mock(side_effect=[
+            {'job_id': 'install-job'},
+            {'job_id': 'install-job', 'status': 'running'},
+            {'job_id': 'helper-job'},
+            BridgeHTTPError('Unknown job ID', 404, payload={'error': 'Unknown job ID'}),
+        ])
+        with patch('client.uuid.uuid4', return_value=types.SimpleNamespace(hex='helper-job')), \
+                self.assertRaises(BridgePendingError) as raised:
+            self.client.call('install_archive', {'name': 'Example'}, request_id='install-job')
+        failure = raised.exception.failure
+        self.assertEqual(failure['job_id'], 'install-job')
+        self.assertEqual(failure['related_job_id'], 'helper-job')
+        self.assertEqual(failure.get('related_error_code'), 'job_not_found')
+        self.assertEqual(failure.get('related_http_status'), 404)
+        self.assertNotIn('error_code', failure)
+        self.assertIs(failure['pending'], True)
+        self.assertEqual([call.args[0] for call in self.client.request.call_args_list], [
+            '/rpc', '/jobs/install-job', '/rpc', '/jobs/helper-job',
+        ])
 
     def quick_install_state(self, job_id='install-job'):
         return {'job_id': 'state-job', 'status': 'done', 'result': {
@@ -449,17 +581,20 @@ class PluginRecoveryTests(unittest.TestCase):
     def setUpClass(cls):
         tree = ast.parse((ROOT/'mo2_codex_bridge/plugin.py').read_text(encoding='utf-8'))
         plugin = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == 'BridgePlugin')
-        names = {'enqueue','get_job','tick','fail_job','audit_job'}
+        names = {'enqueue','get_job','tick','fail_job','audit_job','audit_skse_event'}
         methods = [x for x in plugin.body if isinstance(x, ast.FunctionDef) and x.name in names]
         extracted = ast.ClassDef(name='ExtractedPlugin', bases=[], keywords=[], body=methods, decorator_list=[])
         module = ast.fix_missing_locations(ast.Module(body=[extracted], type_ignores=[]))
         cls.dialogs = types.SimpleNamespace(state=lambda owner:{'installer_open':False},
             choose=lambda owner,params:{'selection_applied':True},accept_quick_install=lambda owner:None)
-        from mo2_codex_bridge.job_store import JobStore, SubmissionQueueFull, public_job
-        ns = dict(json=json,queue=queue,time=time,uuid=uuid,dialogs=cls.dialogs,JobStore=JobStore,public_job=public_job,
+        from threading import Event
+        from mo2_codex_bridge.audit_log import append_audit
+        from mo2_codex_bridge.job_store import JobStore, SubmissionQueueFull, WritePermissionDenied, public_job
+        ns = dict(json=json,os=os,queue=queue,time=time,uuid=uuid,Event=Event,dialogs=cls.dialogs,JobStore=JobStore,public_job=public_job,
             SubmissionQueueFull=SubmissionQueueFull,
+            WritePermissionDenied=WritePermissionDenied,
             WRITE_ACTIONS={'write_config','installer_choose'},
-            QApplication=types.SimpleNamespace(activeModalWidget=lambda:None))
+            QApplication=types.SimpleNamespace(activeModalWidget=lambda:None), append_audit=append_audit)
         exec(compile(module,str(ROOT/'mo2_codex_bridge/plugin.py'),'exec'),ns)
         cls.plugin_type=ns['ExtractedPlugin']
 
@@ -525,10 +660,15 @@ class PluginRecoveryTests(unittest.TestCase):
             client_socket = Mock()
             client_socket.sendall.side_effect = request.extend
             server_socket = Mock()
-            transport.connections[server_socket] = bytearray()
+            transport.connections[server_socket] = module._Request(deadline=0)
+            server_socket.bytesAvailable.side_effect = lambda: len(request)
+            def read(size):
+                data = bytes(request[:size])
+                del request[:size]
+                return data
+            server_socket.read.side_effect = read
             def serve(*args):
                 try:
-                    server_socket.readAll.return_value = bytes(request)
                     transport.receive(server_socket)
                     server_socket.write.assert_called_once()
                     return io.BytesIO(server_socket.write.call_args.args[0])
@@ -562,6 +702,51 @@ class PluginRecoveryTests(unittest.TestCase):
         self.assertFalse((self.owner.data / 'mutation-receipts').exists())
         self.assertEqual(self.owner.pending.qsize(), 64)
 
+    def test_mcp_compact_snapshot_survives_full_inventory_retention_limit(self):
+        import test_bridge
+
+        sandbox = self.owner.data / 'fixture-instance'
+        sandbox.mkdir()
+        organizer = test_bridge.Organizer(sandbox)
+        model = organizer.ml
+        count = 20_000
+        names = [f'Fixture {index:05d} {"x" * 140}' for index in range(count)]
+        positions = dict(zip(names, range(count)))
+        representative = model.mods['A']
+        model.allModsByProfilePriority = lambda: names
+        model.getMod = lambda name: representative
+        model.priority = positions.__getitem__
+        mobase = types.SimpleNamespace(ModState=test_bridge.ModState, PluginState=test_bridge.PluginState)
+        self.owner.ops = test_bridge.Operations(organizer, mobase, self.owner.data, lambda: None)
+        expected_revision = self.owner.ops.snapshot()['revision']
+        client, connections = self._transport_connections()
+        enqueue = self.owner.enqueue
+
+        def finish_after_queue(request):
+            receipt = enqueue(request)
+            self.owner.tick()
+            return receipt
+
+        def request(params):
+            response = mcp_server.dispatch({'method': 'tools/call', 'params': {'name': 'mo2_inspect',
+                'arguments': {'action': 'snapshot', 'params': params}}}, client)
+            return response['isError'], json.loads(response['content'][0]['text'])
+
+        with connections, patch.object(self.owner, 'enqueue', side_effect=finish_after_queue):
+            failed, full_failure = request({})
+            compact_failed, compact = request({'compact': True})
+        self.assertTrue(failed)
+        self.assertEqual(full_failure['error_type'], 'ResultRetentionLimit')
+        self.assertFalse(full_failure['changes_may_have_occurred'])
+        self.assertFalse(compact_failed, compact)
+        self.assertEqual(compact['revision'], expected_revision)
+        self.assertEqual(compact['profile'], 'Test')
+        self.assertEqual(compact['mod_count'], count)
+        self.assertEqual(compact['plugin_count'], 2)
+        self.assertFalse({'mods', 'plugins'} & compact.keys())
+        self.assertLess(len(json.dumps(compact)), 4096)
+        self.assertFalse((self.owner.data / 'mutation-receipts').exists())
+
     def test_full_queue_preserves_existing_mutation_identity_after_restart(self):
         client, connections = self._transport_connections()
         with connections:
@@ -586,12 +771,82 @@ class PluginRecoveryTests(unittest.TestCase):
         self.assertEqual(self.owner.get_job('reserved-before-failure')['status'], 'failed')
 
     def test_pre_dispatch_rejection_reports_no_changes(self):
-        self.owner.organizer.pluginSetting=lambda *args:False
-        self.owner.enqueue({'action':'write_config','request_id':'preflight-rejection'})
-        self.owner.tick()
-        failure=self.owner.get_job('preflight-rejection')['failure']
-        self.assertFalse(failure['changes_may_have_occurred'])
-        self.assertEqual(failure['phase'],'preflight')
+        self.owner.ops.dispatch = Mock()
+        for i, setting in enumerate((False, None, 0, 1, 'false', 'true', [], {})):
+            with self.subTest(setting=setting):
+                job_id = f'preflight-rejection-{i}'
+                self.owner.organizer.pluginSetting = Mock(return_value=True)
+                self.owner.enqueue({'action': 'write_config', 'request_id': job_id})
+                self.owner.organizer.pluginSetting.return_value = setting
+                self.owner.tick()
+                job = self.owner.get_job(job_id)
+                self.assertEqual(job['status'], 'failed')
+                failure = job['failure']
+                self.assertIs(failure['changes_may_have_occurred'], False)
+                self.assertEqual(failure['phase'], 'preflight')
+        self.owner.ops.dispatch.assert_not_called()
+
+    def test_unknown_permission_refuses_new_writes_at_connector_without_claim_and_allows_reads(self):
+        client, connections = self._transport_connections()
+        self.owner.organizer.pluginSetting = Mock()
+        with connections, patch.object(self.dialogs, 'choose', wraps=self.dialogs.choose) as choose:
+            for i, setting in enumerate((False, None, 0, 1, 'false', 'true', [], {})):
+                self.owner.organizer.pluginSetting.return_value = setting
+                for action in ('write_config', 'installer_choose'):
+                    with self.subTest(setting=setting, action=action):
+                        request_id = f'{action.replace("_", "-")}-{i}'
+                        with patch('client.uuid.uuid4', return_value=types.SimpleNamespace(hex=request_id)):
+                            with self.assertRaises(BridgeOperationError) as raised:
+                                client.submit(action)
+                        self.assertEqual(raised.exception.failure['error_code'], 'write_permission_denied')
+                        self.assertEqual(raised.exception.failure['http_status'], 403)
+                        self.assertIs(raised.exception.failure['pending'], False)
+                        self.assertIs(raised.exception.failure['changes_may_have_occurred'], False)
+                        self.assertIs(raised.exception.failure['attempt_submitted'], False)
+                        self.assertIsNone(self.owner.get_job(request_id))
+            self.assertEqual(self.owner.pending.qsize(), 0)
+            self.assertFalse((self.owner.data / 'mutation-receipts').exists())
+            self.assertEqual(client.submit('snapshot', request_id='inspect-only')['status'], 'queued')
+            self.assertEqual(client.job('inspect-only')['status'], 'queued')
+            self.owner.tick()
+            self.assertEqual(client.job('inspect-only')['status'], 'done')
+            self.assertEqual(client.call('installer_state'), {'installer_open': False})
+        choose.assert_not_called()
+
+    def test_revocation_leaves_same_id_and_durable_mutation_receipt_readable(self):
+        client, connections = self._transport_connections()
+        self.owner.ops.dispatch = Mock(return_value={'saved': True})
+        with connections:
+            client.submit('write_config', {'text': 'owned'}, 'original-write')
+            self.owner.tick()
+            self.owner.jobs = {}
+            self.owner.organizer.pluginSetting = Mock(return_value=None)
+            self.assertEqual(client.submit('write_config', {'text': 'owned'}, 'original-write')['status'], 'done')
+            self.assertEqual(client.job('original-write')['result'], {'saved': True})
+        self.owner.ops.dispatch.assert_called_once_with('write_config', {'text': 'owned'})
+
+    def test_expired_read_receipt_is_terminal_unknown_through_mcp_and_transport(self):
+        client, connections = self._transport_connections()
+        with connections as connect:
+            client.submit('snapshot', request_id='fixture-expired')
+            self.assertEqual(client.job('fixture-expired')['status'], 'queued')
+            self.owner.tick()
+            self.assertEqual(client.job('fixture-expired')['status'], 'done')
+            clock = self.owner.jobs.clock
+            self.owner.jobs.clock = lambda: clock() + self.owner.jobs.read_ttl + 1
+            reply = mcp_server.dispatch({'method': 'tools/call', 'params': {
+                'name': 'mo2_job', 'arguments': {'job_id': 'fixture-expired'},
+            }}, client)
+        self.assertEqual(connect.call_count, 4)
+        self.assertTrue(reply['isError'])
+        failure = json.loads(reply['content'][0]['text'])
+        self.assertEqual(failure['job_id'], 'fixture-expired')
+        self.assertEqual(failure.get('error_code'), 'job_not_found')
+        self.assertEqual(failure['outcome'], 'unknown')
+        self.assertEqual(failure['http_status'], 404)
+        self.assertIs(failure['pending'], False)
+        self.assertIs(failure['changes_may_have_occurred'], True)
+        self.assertIn('before retrying', failure['message'])
 
     def test_queue_expiration_has_structured_no_change_outcome(self):
         self.owner.enqueue({'action':'write_config','request_id':'expired-operation'})
@@ -617,12 +872,8 @@ class PluginRecoveryTests(unittest.TestCase):
 
 
     def test_post_selection_audit_failure_preserves_success_and_warning(self):
-        original_open = Path.open
-        def fail_audit(path, *args, **kwargs):
-            if path.name == 'audit.jsonl':
-                raise PermissionError('simulated audit write denial')
-            return original_open(path, *args, **kwargs)
-        with patch.object(Path, 'open', fail_audit):
+        fail_audit = Mock(side_effect=PermissionError('simulated audit write denial'))
+        with patch.dict(self.owner.audit_job.__func__.__globals__, append_audit=fail_audit):
             receipt = self.owner.enqueue({'action':'installer_choose','request_id':'selected-before-audit-failed'})
         self.assertEqual(receipt['status'], 'done')
         job = self.owner.get_job(receipt['job_id'])
@@ -646,12 +897,8 @@ class PluginRecoveryTests(unittest.TestCase):
         def dispatch(*args): raise error
         self.owner.ops.dispatch=dispatch
         self.owner.enqueue({'action':'write_config','request_id':'partial-before-audit-failed'})
-        original_open = Path.open
-        def fail_audit(path, *args, **kwargs):
-            if path.name == 'audit.jsonl':
-                raise OSError('simulated full audit disk')
-            return original_open(path, *args, **kwargs)
-        with patch.object(Path, 'open', fail_audit):
+        fail_audit = Mock(side_effect=OSError('simulated full audit disk'))
+        with patch.dict(self.owner.audit_job.__func__.__globals__, append_audit=fail_audit):
             self.owner.tick()
         job=self.owner.get_job('partial-before-audit-failed')
         self.assertEqual(job['status'],'failed')

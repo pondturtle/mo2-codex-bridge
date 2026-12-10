@@ -804,7 +804,7 @@ def inspect_existing_nexus_archive(downloads_root, target, *, cancelled=None, di
         # This scan is explicitly for existing files. It has no pre-request names
         # and never creates or updates a download reservation.
         baseline = {"root": str(root), "root_identity": identity, "names": []}
-        result = _inspect_archive(root, target, baseline, cancelled, digests)
+        result = _inspect_archive(root, target, baseline, cancelled, digests, verify_initial_scan=True)
         if result["status"] == "waiting":
             result.update(_result("not_found", "No local archive with matching readable MO2 Nexus metadata was found."))
             result["_classification_proof"]["status"] = "not_found"
@@ -850,7 +850,7 @@ def _hash_payload(stream, size, cancelled):
     return digest.hexdigest()
 
 
-def _inspect_archive(downloads_root, target, baseline, cancelled, digests):
+def _inspect_archive(downloads_root, target, baseline, cancelled, digests, *, verify_initial_scan=False):
     _check_cancelled(cancelled)
     selector = _selector(target)
     root, identity = _matching_root(downloads_root, baseline)
@@ -881,8 +881,8 @@ def _inspect_archive(downloads_root, target, baseline, cancelled, digests):
     _check_cancelled(cancelled)
     try:
         # Pin the archive and its exact final metadata together while
-        # checking both identities. Re-scan after hashing for newly competing
-        # candidates and unfinished transfers before handing off the path.
+        # checking both identities. Verify the metadata bytes and inventory
+        # after hashing before handing off the path.
         with _stable_read(path, _MAX_ARCHIVE_BYTES) as (stream, size):
             with _stable_read(meta, _MAX_META_BYTES) as (meta_stream, meta_size):
                 _check_cancelled(cancelled)
@@ -903,23 +903,30 @@ def _inspect_archive(downloads_root, target, baseline, cancelled, digests):
                     return digest
 
                 if digests is not None and supports_archive_hash_reuse(stream.fileno()):
-                    key = (tuple(identity), _lexical(path), tuple(signature), tuple(metadata["file"]),
-                           metadata["sha256"])
+                    # The digest describes the pinned payload only. The sidecar
+                    # still needs fresh attribution and handoff validation below.
+                    key = (tuple(identity), _lexical(path), tuple(signature))
                     digest = digests.resolve(key, hash_pinned_file, lambda: _check_cancelled(cancelled))
                 else:
                     digest = hash_pinned_file()
 
-                # Reuse only the payload digest. Each request still obtains
-                # current evidence of its archive, metadata and competitors.
-                mark = _directory_signature(root, identity)
-                sidecars = {}
-                scanned, seen = _scan(root, selector, cancelled=cancelled, proof=sidecars)
-                if (seen != rows or sidecars.get(meta.name.casefold()) != metadata
-                        or not _metadata_matches(root, scanned, sidecars, cancelled=cancelled)
-                        or not _finish_inventory_check(root, identity, mark, scanned, cancelled=cancelled)
+                if not verify_initial_scan:
+                    # A tracked transfer still takes a fresh classification.
+                    before = _directory_signature(root, identity)
+                    sidecars = {}
+                    files, seen = _scan(root, selector, cancelled=cancelled, proof=sidecars)
+                    if seen != rows:
+                        raise ValueError("Download evidence changed during archive verification")
+                # The read-only lookup can reuse its initial classification
+                # only while every sidecar byte proof and the inventory agree.
+                if (sidecars.get(meta.name.casefold()) != metadata
+                        or not _metadata_matches(root, files, sidecars, cancelled=cancelled)
+                        or not _finish_inventory_check(root, identity, before, files, cancelled=cancelled)
                         or _handle_signature(stream) != signature):
+                    if verify_initial_scan:
+                        return _result("unverified", "Archive evidence changed during the check. Repeat the exact lookup.")
                     raise ValueError("Download evidence changed during archive verification")
-                proof = {"directory": mark, "archive": signature, "metadata": metadata, "sidecars": sidecars}
+                proof = {"directory": before, "archive": signature, "metadata": metadata, "sidecars": sidecars}
     except (OSError, ValueError):
         return _result("unverified", "The matching archive or metadata could not be read and verified safely.")
     _check_cancelled(cancelled)

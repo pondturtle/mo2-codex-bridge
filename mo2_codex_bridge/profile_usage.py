@@ -5,12 +5,14 @@ trimmed + (enabled), - (disabled), * (foreign) and legacy bare names (enabled).
 No profile object is constructed, switched, refreshed, saved or flushed here.
 """
 import hashlib
+import json
 import os
 import stat
+from collections import Counter
 from itertools import islice
 from pathlib import Path
 
-from .plugin_identity import plugin_filename_key
+from .plugin_identity import plugin_filename_key, windows_name_key
 
 MAX_PROFILES = 128
 MAX_PROFILE_ENTRIES = 256
@@ -96,7 +98,7 @@ def _aliases(name):
         try:
             value = name.encode(source).decode(target)
             if value != name:
-                result.add(value.casefold())
+                result.add(windows_name_key(value))
         except UnicodeError:
             pass
     return result
@@ -125,11 +127,11 @@ def _saved_state(data, target):
         # begin with + or *. Do not apply regular-folder validation to them.
         if not name or len(name) > 1024 or any(ord(char) < 32 for char in name):
             raise ValueError('Saved modlist contains an invalid or empty name')
-        key = name.casefold()
+        key = windows_name_key(name)
         if key in entries:
             raise ValueError('Saved modlist contains duplicate or case-alias names')
         entries[key] = (name, marker)
-    target_key = target.casefold()
+    target_key = windows_name_key(target)
     target_aliases = _aliases(target)
     if any(key in target_aliases or target_key in _aliases(name)
            for key, (name, _) in entries.items()):
@@ -191,7 +193,7 @@ def _current_plugins(ops, target, root):
                 if not isinstance(winner, str) or not Path(winner).is_absolute():
                     raise ValueError('Current VFS winner is unavailable')
                 winner_matches = _lexical(winner) == _lexical(root / name)
-                origin_matches = facts[name]['origin'].casefold() == target.casefold()
+                origin_matches = windows_name_key(facts[name]['origin']) == windows_name_key(target)
                 if winner_matches != origin_matches:
                     raise ValueError('Native origin and current VFS winner disagree for the selected mod')
                 if not winner_matches:
@@ -217,20 +219,23 @@ def _current_plugins(ops, target, root):
     return result
 
 
-def report_mod_profile_usage(ops, params):
-    """Report saved usage without changing or instantiating any MO2 profile."""
-    if not isinstance(params, dict) or set(params) != {'mod'} or not _plain_name(params['mod']):
-        raise ValueError('Parameters must contain only an exact native mod name: mod')
-    target = params['mod']
+def _regular_mod(ops, target):
+    if not _plain_name(target):
+        raise ValueError('An unambiguous exact native mod name is required')
     ml = ops.o.modList()
     names = _bounded(ml.allMods(), MAX_MODS, 'Native mod inventory')
-    matches = [name for name in names if isinstance(name, str) and name.casefold() == target.casefold()]
+    target_key = windows_name_key(target)
+    matches = [name for name in names if isinstance(name, str) and windows_name_key(name) == target_key]
     if matches != [target]:
         raise ValueError('An unambiguous exact native mod name is required')
     mod = ml.getMod(target)
     if (mod is None or mod.name() != target or mod.isForeign() or mod.isBackup()
             or mod.isOverwrite() or mod.isSeparator()):
         raise ValueError('Profile usage requires an exact regular MO2-managed mod')
+    return ml, mod
+
+
+def _saved_profile_usage(ops, target, ml):
     context = (str(ops.o.profileName()), str(ops.o.profilePath()))
     current_path = Path(context[1])
     if not context[0] or not current_path.is_absolute():
@@ -265,13 +270,12 @@ def report_mod_profile_usage(ops, params):
                 directories.append((entry.name, True))
         if len(directories) > MAX_PROFILES:
             raise ValueError('Profile directories exceed the report limit')
-        duplicate_names = {name.casefold() for name, _ in directories
-                           if sum(other.casefold() == name.casefold() for other, _ in directories) > 1}
-        for name, linked in sorted(directories, key=lambda item: item[0].casefold()):
+        counts = Counter(windows_name_key(name) for name, _ in directories)
+        for name, linked in sorted(directories, key=lambda item: windows_name_key(item[0])):
             path = root / name
             row = {'name': name, 'path': str(path), 'current': _lexical(path) == _lexical(current_path)}
             try:
-                if linked or name.casefold() in duplicate_names or not _plain_name(name):
+                if linked or counts[windows_name_key(name)] > 1 or not _plain_name(name):
                     raise ValueError('Linked or ambiguous profile directory is not read')
                 _safe_stat(path, directory=True)
                 data = _read_saved(path / 'modlist.txt', budget)
@@ -288,14 +292,66 @@ def report_mod_profile_usage(ops, params):
     result['current_profile']['saved'] = saved
     result['current_profile']['live_saved_agree'] = (live == saved['state']
         if live in {'enabled', 'disabled'} and saved['state'] in {'enabled', 'disabled'} else None)
+    result['saved_usage_complete'] = (result['discovery']['complete'] and len(current_rows) == 1
+                                      and saved['state'] != 'unknown' and bool(result['profiles'])
+                                      and all(row['saved']['state'] != 'unknown' for row in result['profiles']))
+    return result
+
+
+def _same_profile(ops, usage):
+    current = usage['current_profile']
+    return (str(ops.o.profileName()), str(ops.o.profilePath())) == (current['name'], current['path'])
+
+
+def _removal_scope(ops, mod, usage):
+    if not usage['saved_usage_complete'] or usage['current_profile']['live_saved_agree'] is not True:
+        raise ValueError('Removal requires complete saved profile usage and agreement with the active profile')
+    if not _same_profile(ops, usage):
+        raise ValueError('The active profile changed while checking removal scope')
+    name = usage['mod']
+    target = Path(mod.absolutePath())
+    mods = Path(ops.o.modsPath())
+    if (not target.is_absolute() or not mods.is_absolute() or '..' in target.parts or '..' in mods.parts
+            or target.name != name or _lexical(target.parent) != _lexical(mods)):
+        raise ValueError('Removal requires the exact direct child of the configured Mods folder')
+    identity = _safe_stat(target, directory=True)
+    if not identity.st_ino:
+        raise ValueError('Removal target directory identity is unavailable')
+    scope = {'mod': name, 'path': str(target),
+             'directory_identity': [str(identity.st_dev), str(identity.st_ino)],
+             'profiles': [{'name': row['name'], 'path': row['path'], 'current': row['current'],
+                           'state': row['saved']['state']} for row in usage['profiles']]}
+    # Bind the underlying lists as well as their displayed usage, without
+    # returning a token that gives authority on its own or storing file data.
+    binding = ['removal-scope-v1', _lexical(ops.data), scope,
+               [row['saved']['sha256'] for row in usage['profiles']]]
+    scope['revision'] = hashlib.sha256(json.dumps(binding, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    return scope
+
+
+def capture_removal_scope(ops, target):
+    """Verify the shared folder and bounded saved profile evidence for removal."""
+    ml, mod = _regular_mod(ops, target)
+    return _removal_scope(ops, mod, _saved_profile_usage(ops, target, ml))
+
+
+def report_mod_profile_usage(ops, params):
+    """Report saved usage without changing or instantiating any MO2 profile."""
+    if not isinstance(params, dict) or set(params) != {'mod'} or not _plain_name(params['mod']):
+        raise ValueError('Parameters must contain only an exact native mod name: mod')
+    target = params['mod']
+    ml, mod = _regular_mod(ops, target)
+    result = _saved_profile_usage(ops, target, ml)
     result['current_active_plugins'] = _current_plugins(ops, target, Path(mod.absolutePath()))
-    if (str(ops.o.profileName()), str(ops.o.profilePath())) != context:
+    if not _same_profile(ops, result):
         result['discovery'].update(complete=False, reason='Current profile changed during observation')
         result['current_profile']['live_state'] = 'unknown'
         result['current_profile']['live_saved_agree'] = None
         result['current_active_plugins'] = {'status': 'unknown', 'provided_by_mod': [],
                                             'reason': 'Current profile changed during observation'}
-    result['saved_usage_complete'] = (result['discovery']['complete'] and len(current_rows) == 1
-                                      and saved['state'] != 'unknown' and bool(result['profiles'])
-                                      and all(row['saved']['state'] != 'unknown' for row in result['profiles']))
+        result['saved_usage_complete'] = False
+    try:
+        result['removal_scope'] = _removal_scope(ops, mod, result)
+    except (OSError, ValueError) as error:
+        result['removal_scope'] = {'status': 'unavailable', 'reason': str(error)}
     return result

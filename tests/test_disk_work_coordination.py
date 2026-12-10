@@ -2,7 +2,6 @@
 
 from concurrent.futures import Future
 from hashlib import sha256
-from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -105,10 +104,10 @@ class DiskCoordinationTests(OperationFixture):
         self.ops.wait_until = wait
         self.ops.report_job_phase = phase
         result = self.remove_fixture()
-        self.assertIn('preserving-removal-backup', phases)
-        self.assertTrue(result['removal_backup_verified'])
-        self.assertEqual((Path(result['mod_files_backup']) / 'options.ini').read_bytes(),
-                         b'irreplaceable disposable bytes')
+        self.assertIn('validating-removal-target', phases)
+        self.assertTrue(result['removed'])
+        self.assertFalse(result['payload_backup_created'])
+        self.assertTrue((recovery / result['backup_id'] / 'saved-profile' / 'modlist.txt').is_file())
         self.assertFalse(self.fixture_mod.exists())
         self.assertEqual(len(list(recovery.iterdir())), 1)
         self.assertIsNone(self.ops.disk_work.priority_action)

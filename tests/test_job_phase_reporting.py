@@ -22,8 +22,9 @@ class JobPhaseReportingTests(unittest.TestCase):
 
     def test_existing_job_action_reports_the_current_phase_and_exact_poll(self):
         job = self.job("remove_mod", "fixture-removal", mutation=True)
-        self.store.report_phase(job, "preserving-removal-backup")
-        self.store.report_phase(job, "rechecking-removal-backup")
+        self.store.report_phase(job, "validating-removal-target")
+        self.assertEqual(public_job(job)["operation_phase"]["name"], "validating-removal-target")
+        self.store.report_phase(job, "refreshing-after-removal")
 
         store = self.store
 
@@ -37,7 +38,7 @@ class JobPhaseReportingTests(unittest.TestCase):
         self.assertFalse(response["isError"])
         payload = json.loads(response["content"][0]["text"])
         self.assertEqual(payload["status"], "running")
-        self.assertEqual(payload["operation_phase"]["name"], "rechecking-removal-backup")
+        self.assertEqual(payload["operation_phase"]["name"], "refreshing-after-removal")
         self.assertEqual(payload["operation_phase"]["next_read_only_check"],
                          {"tool": "mo2_job", "params": {"job_id": job["job_id"]}})
         self.assertNotIn("params", payload)
@@ -57,7 +58,7 @@ class JobPhaseReportingTests(unittest.TestCase):
 
     def test_terminal_and_recovered_jobs_do_not_show_old_active_progress(self):
         job = self.job("remove_mod", "fixture-interrupted", mutation=True)
-        self.store.report_phase(job, "preserving-removal-backup")
+        self.store.report_phase(job, "removing-mod")
         recovered = public_job(JobStore(self.root)[job["job_id"]])
         self.assertTrue(recovered["recovery_required"])
         self.assertNotIn("operation_phase", recovered)
@@ -74,15 +75,15 @@ class JobPhaseReportingTests(unittest.TestCase):
         now = [10.0]
         self.store = JobStore(self.root, clock=lambda: now[0])
         job = self.job("remove_mod", "fixture-timed-removal", mutation=True)
-        self.store.report_phase(job, "preserving-removal-backup")
+        self.store.report_phase(job, "removing-mod")
         now[0] = 10.25
-        self.store.report_phase(job, "preserving-removal-backup")
+        self.store.report_phase(job, "removing-mod")
         self.assertEqual(public_job(job, clock=self.store.clock)["operation_phase"]["elapsed_ms"], 250)
         self.assertNotIn("phase_timings_ms", public_job(job))
         now[0] = 10.5
-        self.store.report_phase(job, "rechecking-removal-backup")
+        self.store.report_phase(job, "refreshing-after-removal")
         now[0] = 10.625
-        self.store.report_phase(job, "preserving-removal-backup")
+        self.store.report_phase(job, "removing-mod")
         now[0] = 10.75
         self.store.finish_phase(job)
         job.update(status="done", result={"removed": True})
@@ -91,7 +92,7 @@ class JobPhaseReportingTests(unittest.TestCase):
         recovered = public_job(JobStore(self.root)[job["job_id"]])
         self.assertNotIn("operation_phase", recovered)
         self.assertEqual(recovered["phase_timings_ms"], {
-            "preserving-removal-backup": 625, "rechecking-removal-backup": 125,
+            "removing-mod": 625, "refreshing-after-removal": 125,
         })
 
     def test_nexus_timings_do_not_follow_other_operations_or_child_polls(self):

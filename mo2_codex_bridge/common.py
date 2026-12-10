@@ -6,7 +6,7 @@ import re
 import tempfile
 from pathlib import Path
 
-VERSION = '0.3.0'
+VERSION = '0.3.6'
 TEXT_EXTENSIONS = {'.ini', '.json', '.toml', '.xml', '.txt', '.yaml', '.yml', '.cfg'}
 PROTECTED = {'meta.ini', 'modlist.txt', 'plugins.txt', 'loadorder.txt', 'archives.txt',
              'lockedorder.txt', 'settings.ini', 'modorganizer.ini'}
@@ -20,6 +20,27 @@ _EXISTING_WINDOWS_DEVICES = _WINDOWS_DEVICES | {
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def mod_rows_without_version_notices(rows):
+    # MO2 refreshes its remote version notices independently of installed state.
+    return [{key: value for key, value in row.items() if key != 'latest_known_version'} for row in rows]
+
+
+def snapshot_revision(snapshot):
+    state = {key: value for key, value in snapshot.items() if key != 'revision'}
+    state['mods'] = mod_rows_without_version_notices(state['mods'])
+    return digest(json.dumps(['profile-revision-v2', state], sort_keys=True).encode())
+
+
+def legacy_snapshot_revision(snapshot):
+    state = {key: value for key, value in snapshot.items() if key != 'revision'}
+    return digest(json.dumps(state, sort_keys=True).encode())
+
+
+def snapshot_for_backup(snapshot):
+    # Keep the existing on-disk checksum format so an older bridge can recover this backup.
+    return {**snapshot, 'revision': legacy_snapshot_revision(snapshot)}
 
 
 def atomic_write(path, data, *, before_replace=None):
@@ -76,9 +97,8 @@ def safe_existing_name(value):
     return value
 
 
-def contained_path(root, relative, *, text_only=False, existing=False):
-    """Contain a relative path, with existing-name rules for read-only VFS queries."""
-    root = Path(root).resolve()
+def relative_path_parts(relative, *, existing=False):
+    """Validate a relative path without looking up filesystem components."""
     if not isinstance(relative, str) or not relative:
         raise ValueError('A relative file path is required')
     normalized = relative.replace('\\', '/')
@@ -87,9 +107,16 @@ def contained_path(root, relative, *, text_only=False, existing=False):
     parts = normalized.split('/')
     if any(p in {'', '.', '..'} or p.endswith((' ', '.')) for p in parts):
         raise ValueError('Invalid relative path')
-    validate_component = _validate_existing_component if existing and not text_only else safe_name
+    validate_component = _validate_existing_component if existing else safe_name
     for part in parts:
         validate_component(part)
+    return parts
+
+
+def contained_path(root, relative, *, text_only=False, existing=False):
+    """Contain a relative path, with existing-name rules for read-only VFS queries."""
+    root = Path(root).resolve()
+    parts = relative_path_parts(relative, existing=existing and not text_only)
     candidate = root.joinpath(*parts)
     check = root
     for part in parts:

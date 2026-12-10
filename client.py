@@ -17,6 +17,7 @@ MUTATING_ACTIONS = {'create_separator', 'set_mod_priority', 'set_mod_active',
                     'unhide_file', 'restore_order', 'remove_empty_separator',
                     'installer_choose', 'remove_mod', 'select_profile', 'place_mod', 'rename_mod',
                     'nexus_download', 'nexus_download_retry', 'resume_staged_update'}
+_QUICK_INSTALL_PROBE_INTERVAL = 0.75
 
 
 class BridgeOperationError(RuntimeError):
@@ -36,7 +37,11 @@ class BridgeOperationError(RuntimeError):
 
 
 class BridgePendingError(BridgeOperationError):
-    """The connection failed while an accepted operation may still be running."""
+    """A submission or receipt is uncertain and the original job may still run."""
+
+
+class BridgeJobNotFoundError(BridgeOperationError):
+    """The bridge has no status record for this job ID."""
 
 
 class BridgePreSendError(RuntimeError):
@@ -84,6 +89,11 @@ def failure_details(error):
     result.setdefault('message', str(error))
     result.setdefault('error_type', type(error).__name__)
     return result
+
+
+def valid_request_id(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 80
+            and value.isascii() and value.replace('-', '').isalnum())
 
 
 class BridgeClient:
@@ -145,38 +155,55 @@ class BridgeClient:
         related_id = details.get('job_id')
         if related_id and related_id != job_id:
             details['related_job_id'] = related_id
+            if isinstance(error, BridgeJobNotFoundError):
+                details['related_error_code'] = details.pop('error_code')
+                details['related_http_status'] = details.pop('http_status')
+                details.pop('outcome')
+                details['message'] = 'The installer helper job status is unavailable. The original installation may still be running.'
         details.update(job_id=job_id, action=action, phase=phase, pending=True,
                        changes_may_have_occurred=action in MUTATING_ACTIONS)
         if isinstance(error, BridgeHTTPError):
             details['http_status'] = error.status
         return BridgePendingError(details)
 
+    def _not_submitted_error(self, error, request_id, action, *, sent, refusal=None):
+        details = failure_details(error)
+        details.update(action=action, phase='submit' if sent else 'preflight',
+                       attempt_sent=sent, attempt_submitted=False, pending=request_id is not None,
+                       changes_may_have_occurred=request_id is not None and action in MUTATING_ACTIONS)
+        if isinstance(error, BridgeHTTPError):
+            details['http_status'] = error.status
+        if refusal:
+            details['error_code'] = refusal
+        if request_id is None:
+            return BridgeOperationError(details)
+        details.update(
+            job_id=request_id, outcome='unknown',
+            message=(details['message'] + ' This attempt did not submit the operation. '
+                     'The outcome of an earlier submission under this ID is unknown.'),
+            next_read_only_check={'tool': 'mo2_job', 'params': {'job_id': request_id}},
+        )
+        return BridgePendingError(details)
+
     def submit(self, action, params=None, request_id=None):
+        if request_id is not None and not valid_request_id(request_id):
+            error = ValueError('Invalid request ID. Use 1 to 80 ASCII letters, digits or hyphens, with at least one letter or digit.')
+            raise self._not_submitted_error(error, None, action, sent=False)
         job_id = uuid.uuid4().hex if request_id is None else request_id
         try:
             receipt = self.request('/rpc', {'action': action, 'params': params or {}, 'request_id': job_id})
         except BridgePreSendError as error:
-            if request_id is not None and isinstance(error, _BridgeConnectRefusedError):
-                # The supplied ID may already identify an earlier submission.
-                raise self._pending_error(error, job_id, action, 'submit') from None
-            details = failure_details(error)
-            details.update(action=action, phase='preflight', pending=False, changes_may_have_occurred=False)
-            raise BridgeOperationError(details) from None
+            raise self._not_submitted_error(error, request_id, action, sent=False) from None
         except BridgeHTTPError as error:
             payload = error.payload
-            if (error.status == 503 and isinstance(payload, dict) and payload.get('error_code') == 'queue_full'
+            refusal = {403: 'write_permission_denied', 503: 'queue_full'}.get(error.status)
+            if (refusal and isinstance(payload, dict) and payload.get('error_code') == refusal
                     and payload.get('request_id') == job_id and payload.get('submitted') is False):
-                details = failure_details(error)
-                details.update(action=action, phase='submit', error_code='queue_full', pending=False,
-                               changes_may_have_occurred=False, http_status=error.status)
-                raise BridgeOperationError(details) from None
-            if error.status != 403:
-                # Other HTTP failures may occur after enqueue, or reference an existing ID.
-                raise self._pending_error(error, job_id, action, 'submit') from None
-            details = failure_details(error)
-            details.update(job_id=job_id, action=action, phase='submit', pending=False,
-                           changes_may_have_occurred=False, http_status=error.status)
-            raise BridgeOperationError(details) from None
+                raise self._not_submitted_error(error, request_id, action, sent=True, refusal=refusal) from None
+            if error.status == 403 and payload == {'error': 'Unauthorized local request'}:
+                raise self._not_submitted_error(error, request_id, action, sent=True) from None
+            # Unrecognized HTTP failures may occur after enqueue, or reference an existing ID.
+            raise self._pending_error(error, job_id, action, 'submit') from None
         except Exception as error:
             raise self._pending_error(error, job_id, action, 'submit') from None
         if not isinstance(receipt, dict) or receipt.get('job_id') != job_id:
@@ -190,6 +217,16 @@ class BridgeClient:
             return self.request('/jobs/' + job_id)
         except Exception as error:
             details = failure_details(error)
+            if isinstance(error, BridgeHTTPError) and error.status == 404 and isinstance(error.payload, dict):
+                code = error.payload.get('error_code')
+                if code == 'job_not_found' or (code is None and error.payload.get('error') == 'Unknown job ID'):
+                    details.update(
+                        job_id=job_id, phase='poll', error_code='job_not_found', http_status=404,
+                        outcome='unknown', pending=False, changes_may_have_occurred=True,
+                        message='No job status is available for this ID. Its original outcome is unknown. '
+                                'Check the original operation and its recovery records before retrying.',
+                    )
+                    raise BridgeJobNotFoundError(details) from None
             details.update(job_id=job_id, phase='poll', pending=True)
             if isinstance(error, BridgeHTTPError):
                 details['http_status'] = error.status
@@ -210,7 +247,9 @@ class BridgeClient:
     def call(self, action, params=None, timeout=30, request_id=None):
         receipt = self.submit(action, params, request_id)
         job_id = receipt['job_id']
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
+        next_installer_probe = started
         while time.monotonic() < deadline:
             try:
                 job = self.job(job_id)
@@ -227,6 +266,9 @@ class BridgeClient:
                     raise ValueError('Invalid job status')
                 if status == 'done':
                     result = job['result']
+            except BridgeJobNotFoundError as error:
+                details = dict(error.failure, action=action, changes_may_have_occurred=action in MUTATING_ACTIONS)
+                raise BridgeJobNotFoundError(details) from None
             except Exception as error:
                 raise self._pending_error(error, job_id, action, 'poll') from None
             if status == 'done':
@@ -234,10 +276,15 @@ class BridgeClient:
             if status == 'failed':
                 raise self._failed_job(job, action)
             if action in {'install_archive', 'update_archive'} and status == 'running':
-                try:
-                    self.advance_quick_install((params or {}).get('name'), install_job_id=job_id)
-                except Exception as error:
-                    raise self._pending_error(error, job_id, action, 'installer_helper') from None
+                now = time.monotonic()
+                if now >= next_installer_probe:
+                    # The native observer stays independent. The client fallback
+                    # need not enumerate and audit the dialog at every status poll.
+                    next_installer_probe = now + _QUICK_INSTALL_PROBE_INTERVAL
+                    try:
+                        self.advance_quick_install((params or {}).get('name'), install_job_id=job_id)
+                    except Exception as error:
+                        raise self._pending_error(error, job_id, action, 'installer_helper') from None
             time.sleep(0.15)
         return {'pending': True, 'job_id': job_id,
                 'message': 'Operation may still run. Query this job ID; do not submit a duplicate.'}

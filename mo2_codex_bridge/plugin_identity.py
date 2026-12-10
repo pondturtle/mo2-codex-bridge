@@ -1,4 +1,4 @@
-"""Case-insensitive plugin filename identity for Windows."""
+"""Case-insensitive file and directory name identity for Windows."""
 import os
 from functools import lru_cache
 
@@ -25,8 +25,11 @@ def _ordinal_case(character):
     return upper.lower() if upper.isascii() else upper
 
 
-def plugin_filename_key(name):
-    """Keep distinct filenames such as Straße.esm and Strasse.esm separate."""
+def windows_name_key(name):
+    """Keep distinct Windows names such as Straße and Strasse separate."""
     if name.isascii():
         return name.lower()
     return ''.join(map(_ordinal_case, name))
+
+
+plugin_filename_key = windows_name_key

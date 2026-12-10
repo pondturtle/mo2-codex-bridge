@@ -9,6 +9,8 @@ import json
 import ntpath
 import re
 
+from .plugin_identity import windows_name_key
+
 
 _MAX_MODS = 10000
 _MAX_PAGE = 200
@@ -122,7 +124,7 @@ def _associate(backup, names, root):
     if (backup['isForeign'] or backup['isOverwrite'] or backup['isSeparator']
             or not _direct_child(backup, root)):
         return dict(result, status='invalid_mapping', reason='Backup metadata does not identify a direct managed Mods child')
-    candidates = names.get(inferred.casefold(), [])
+    candidates = names.get(windows_name_key(inferred), [])
     if not candidates:
         return dict(result, status='missing_target', reason='The inferred original is absent from the native mod model')
     if len(candidates) > 1:
@@ -131,7 +133,7 @@ def _associate(backup, names, root):
                     candidate_count=len(candidates), candidates_truncated=len(candidates) > 20)
     target = candidates[0]
     if target['name'] != inferred:
-        return dict(result, reason='Only a case-folded name candidate exists; exact association is unverified',
+        return dict(result, reason='Only a Windows case-equivalent name exists; exact association is unverified',
                     candidate_target_names=[target['name']])
     if (any(target[flag] for flag in ('isBackup', 'isForeign', 'isOverwrite', 'isSeparator'))
             or not _direct_child(target, root)):
@@ -182,7 +184,7 @@ def browse_native_mod_backups(organizer, params):
         raise ValueError('Native backup inventory changed between pages; start again')
     names = {}
     for entry in model['entries']:
-        names.setdefault(entry['name'].casefold(), []).append(entry)
+        names.setdefault(windows_name_key(entry['name']), []).append(entry)
     backups = []
     for entry in model['entries']:
         if entry['isBackup']:
@@ -195,7 +197,7 @@ def browse_native_mod_backups(organizer, params):
     matched = backups
     if selected is not None:
         exact = [entry for entry in model['entries'] if entry['name'] == selected]
-        selection['status'] = 'resolved' if (exact and len(names[selected.casefold()]) == 1
+        selection['status'] = 'resolved' if (exact and len(names[windows_name_key(selected)]) == 1
             and not any(exact[0][flag] for flag in ('isBackup', 'isForeign', 'isOverwrite', 'isSeparator'))
             and not _ordinary_name_problem(selected) and _direct_child(exact[0], model['mods_root'])) else 'unresolved'
         selection['reason'] = ('Exact ordinary mod name exists in the native model; backup associations remain inferred'
@@ -206,7 +208,7 @@ def browse_native_mod_backups(organizer, params):
             inferred = association['inferred_mod_name']
             return (selected in (inferred, association['target_mod_name'])
                     or (inferred is not None and any(candidate['name'] == selected
-                        for candidate in names.get(inferred.casefold(), []))))
+                        for candidate in names.get(windows_name_key(inferred), []))))
         matched = [entry for entry in backups if matches(entry)]
     page = matched[offset:offset + limit]
     return {'read_only': True, 'scope': 'Native MO2 mod-content backup metadata; not bridge snapshots or external backups',

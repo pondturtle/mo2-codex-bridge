@@ -271,7 +271,8 @@ class NexusFinalDiskCoordinationTests(TestCase):
                 result = f.ops.dispatch('nexus_find_archive', f.lookup)
             self.assertEqual(cancelled_at_drain, [True])
             self.assertEqual(len(removals), 1)
-            self.assertTrue(removals[0]['removal_backup_verified'])
+            self.assertTrue(removals[0]['removed'])
+            self.assertFalse(removals[0]['payload_backup_created'])
             self.assertEqual(result['status'], 'unverified', result)
             self.assertFalse(f.ops.disk_work.recheck_active)
         finally:

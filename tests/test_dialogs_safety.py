@@ -293,6 +293,38 @@ class InstallerChoiceTests(unittest.TestCase):
         self.assertEqual(button.clicks, 1)
         with self.assertRaisesRegex(ValueError, 'target name is fixed'):
             dialogs.choose(self.owner, self.request(combo, index=0))
+
+    def test_unknown_permission_blocks_manual_and_automatic_installer_inputs(self):
+        self.dialog._name = 'SimpleInstallDialog'
+        name, ok = Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')
+        self.dialog.children = [name, ok]
+        for setting in (False, None, 0, 1, 'false', 'true', [], {}):
+            with self.subTest(setting=setting):
+                self.allow = setting
+                self.assertTrue(dialogs.state(self.owner)['installer_open'])
+                with self.assertRaisesRegex(ValueError, 'Changes are disabled') as refused:
+                    dialogs.choose(self.owner, self.request(ok))
+                self.assertIs(refused.exception.bridge_failure['changes_may_have_occurred'], False)
+                dialogs.accept_quick_install(self.owner)
+        self.assertEqual(ok.clicks, 0)
+        self.allow = True
+        dialogs.accept_quick_install(self.owner)
+        self.assertEqual(ok.clicks, 1)
+
+    def test_installer_permission_is_checked_again_immediately_before_click(self):
+        self.dialog._name = 'SimpleInstallDialog'
+        name, ok = Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')
+        self.dialog.children = [name, ok]
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic):
+                permissions = iter((True, None))
+                self.owner.organizer.pluginSetting = lambda _, key: next(permissions) if key == 'allow_changes' else True
+                if automatic:
+                    dialogs.accept_quick_install(self.owner)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Changes are disabled'):
+                        dialogs.choose(self.owner, self.request(ok))
+                self.assertEqual(ok.clicks, 0)
     def test_regular_combo_validates_and_verifies_index(self):
         combo = Combo()
         self.dialog.children = [combo]

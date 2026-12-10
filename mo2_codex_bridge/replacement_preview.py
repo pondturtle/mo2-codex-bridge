@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from .mod_placement import checked_mod_folder, ordered_mods
-from .plugin_identity import plugin_filename_key
+from .plugin_identity import plugin_filename_key, windows_name_key
 from .planned_profile_state import check_saved_plugins, expected_modlist, modlist_rows, read_profile_files
 from .profile_usage import MAX_MODS, MAX_PLUGINS, _plain_name
 from .prospective_plugins import (
@@ -22,7 +22,7 @@ def _plugin_view(row):
 def _after_view(row, projection, replacement, header):
     if projection is None:
         return None
-    source = header if projection["origin"] == replacement.casefold() else row
+    source = header if projection["origin"] == windows_name_key(replacement) else row
     return {**_plugin_view(source), "active": projection["active"]}
 
 
@@ -37,7 +37,7 @@ def preview_mod_replacement(ops, params):
     if set(params) != {"mod", "replacement"} or not all(_plain_name(value) for value in params.values()):
         raise ValueError("Specify exact mod and replacement names")
     previous, replacement = params["mod"], params["replacement"]
-    if previous.casefold() == replacement.casefold():
+    if windows_name_key(previous) == windows_name_key(replacement):
         raise ValueError("The active mod and staged replacement must be different")
     before = ops.snapshot()
     if len(before["mods"]) > MAX_MODS or len(before["plugins"]) > MAX_PLUGINS:
@@ -62,9 +62,10 @@ def preview_mod_replacement(ops, params):
     snapshot = {**before, "mods": mods}
     headers = _read_evidence(ops, replacement)
     original = {plugin_filename_key(row["name"]): row for row in before["plugins"]}
-    old_key = previous.casefold()
+    old_key = windows_name_key(previous)
     current_facts = {key: facts(row, mods, ops.o.resolvePath) for key, row in original.items()}
-    if any(row["origin"] == replacement.casefold() for row in current_facts.values()):
+    replacement_key = windows_name_key(replacement)
+    if any(row["origin"] == replacement_key for row in current_facts.values()):
         raise ValueError("MO2 reports a disabled replacement as a current plugin provider")
     old_plugins = {key for key, row in current_facts.items() if row["origin"] == old_key}
     provider_keys = activation_provider_keys(ops, mods, original, current_facts, headers, previous)

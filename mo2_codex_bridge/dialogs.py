@@ -87,7 +87,7 @@ def state(owner):
 
 
 def _installer_policy_error(owner):
-    if owner.organizer.pluginSetting(owner.name(), 'allow_changes') is False:
+    if owner.organizer.pluginSetting(owner.name(), 'allow_changes') is not True:
         return 'Changes are disabled in bridge settings'
     enabled = owner.organizer.pluginSetting(owner.name(), 'enabled')
     if getattr(owner, 'stopping', False) or (enabled is not None and not enabled):

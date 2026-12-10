@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_client_recovery as existing
+from mo2_codex_bridge.audit_log import append_audit
 from mo2_codex_bridge.common import VERSION
 from mo2_codex_bridge.job_store import JobStore, CACHE_BYTES
 from mo2_codex_bridge.running_apps import RunningApplications, WindowsProcessObserver
@@ -34,7 +35,7 @@ class JobRetentionTests(unittest.TestCase):
         plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef))
         method = next(node for node in plugin.body if isinstance(node, ast.FunctionDef)
                       and node.name == "audit_skse_event")
-        namespace = {"json": json, "os": os, "time": time}
+        namespace = {"append_audit": append_audit, "os": os, "time": time}
         module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
         exec(compile(module, "<SKSE diagnostic audit>", "exec"), namespace)
         namespace["audit_skse_event"](self.owner, event)
@@ -342,6 +343,7 @@ class RunningApplicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             operations = mock.Mock(return_value=types.SimpleNamespace())
             namespace = {"Path": Path, "__file__": str(Path(folder) / "candidate/mo2_codex_bridge/plugin.py"),
+                         "acquire_bridge_owner": mock.Mock(return_value=123),
                          "Operations": operations, "mobase": object(),
                          "JobStore": JobStore, "RunningApplications": lambda **kwargs: self.guard}
             exec(compile(module, "<init guard>", "exec"), namespace)
@@ -354,6 +356,7 @@ class RunningApplicationTests(unittest.TestCase):
             organizer = types.SimpleNamespace(onAboutToRun=lambda _: False, onFinishedRun=lambda _: True,
                                               onUserInterfaceInitialized=lambda _: True)
             self.assertTrue(namespace["init"](owner, organizer))
+            namespace["acquire_bridge_owner"].assert_called_once_with(owner.data)
             self.assertIs(operations.call_args.kwargs["archive_prepare_rearm"], owner.deliver_pending_quit)
             owner.active_job = {"job_id": "active job fixture"}
             backup = Path(folder) / "backup fixture"

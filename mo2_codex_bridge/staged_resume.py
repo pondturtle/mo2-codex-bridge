@@ -7,13 +7,14 @@ from pathlib import Path
 import re
 from time import monotonic_ns
 
-from .common import contained_path, write_json
+from .common import contained_path, snapshot_revision, write_json
 from .job_store import _BACKUP_ID
 from .managed_operations import (
     _Change, _apply_update_activation, _plan_update_activation, _verify_update_result,
 )
 from .mod_persistence import ModListPersistence
 from .nexus_archive import _root
+from .order_recovery import validate_backup_snapshot
 from .persistence import PluginPersistence
 from .staged_recovery import (
     RESUME_ACTION, RESUME_CLAIM, RESUME_EXPIRED_PHASE, RESUME_EXPIRED_REASON, RESUME_JOURNAL,
@@ -98,7 +99,8 @@ def _own_backup(ops, backup, current):
             or job.get('status') != 'running'):
         raise ValueError('The staged resume has no linked running job')
     before, before_raw = _read_document(folder, 'before.json')
-    if before != current:
+    validate_backup_snapshot(before)
+    if snapshot_revision(before) != current['revision']:
         raise ValueError('The staged resume backup does not represent the approved live state')
 
     def recheck():
@@ -165,12 +167,13 @@ def _resume(ops, params, backup):
         approve(auth)
         change.guard(unchanged=True)
         claim = {**auth, 'schema': 2, 'action': RESUME_ACTION, 'phase': 'activation_claimed',
+                 'revision': journal['verified_revision'],
                  'resume_job_id': resume_job_id, 'resume_backup_id': backup.name,
                  'resume_backup_identity': resume_backup_identity}
         if journal.get('state_proof_version') == STAGED_STATE_PROOF_VERSION:
             # The claim pins both the original stage and the separately
             # approved current revision. The original checkpoint stays intact.
-            claim.update(revision=journal['verified_revision'], approval_revision=auth['revision'])
+            claim['approval_revision'] = auth['revision']
         stage.recheck_claim_slot(None)
         recheck_claim = _claim_stage(stage.claim_slot, claim)
         own_journal = contained_path(backup, RESUME_JOURNAL)

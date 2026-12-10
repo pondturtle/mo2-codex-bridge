@@ -81,7 +81,7 @@ class ProfileUsageTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='profile-usage-')
         self.root = Path(self.temp.name)
         self.o = FakeOrganizer(self.root)
-        self.ops = types.SimpleNamespace(o=self.o, m=types.SimpleNamespace(
+        self.ops = types.SimpleNamespace(o=self.o, data=self.root / 'bridge-data', m=types.SimpleNamespace(
             ModState=types.SimpleNamespace(ACTIVE=1), PluginState=types.SimpleNamespace(ACTIVE=1)))
         self.saved('Current', b'# Native\r\n+A\r\n-OtherMod\r\n')
         self.saved('Other', b'-A\n+OtherMod\n')
@@ -130,6 +130,32 @@ class ProfileUsageTests(unittest.TestCase):
         result = self.report()
         self.assertEqual(self.row(result, 'Missing')['saved']['state'], 'unknown')
         self.assertFalse(result['saved_usage_complete'])
+
+    def test_removal_scope_binds_exact_folder_and_other_profiles(self):
+        approved = self.report()['removal_scope']
+        self.assertEqual(approved, usage.capture_removal_scope(self.ops, 'A'))
+        self.assertEqual(approved['path'], str(self.o.mods_root / 'A'))
+        self.assertEqual(approved['profiles'], [
+            {'name': 'Current', 'path': str(self.o.profile_root / 'Current'), 'current': True, 'state': 'enabled'},
+            {'name': 'Other', 'path': str(self.o.profile_root / 'Other'), 'current': False, 'state': 'disabled'},
+        ])
+        self.saved('Other', b'+A\n+OtherMod\n')
+        observed = usage.capture_removal_scope(self.ops, 'A')
+        self.assertNotEqual(observed['revision'], approved['revision'])
+        self.assertEqual(observed['profiles'][1]['state'], 'enabled')
+
+    def test_removal_scope_refuses_missing_profile_and_unsaved_active_state(self):
+        with self.subTest(state='unreadable'):
+            path = self.o.profile_root / 'Missing'
+            path.mkdir()
+            self.assertEqual(self.report()['removal_scope']['status'], 'unavailable')
+            with self.assertRaisesRegex(ValueError, 'complete saved profile usage'):
+                usage.capture_removal_scope(self.ops, 'A')
+            path.rmdir()
+        self.saved('Current', b'-A\n')
+        self.assertEqual(self.report()['removal_scope']['status'], 'unavailable')
+        with self.assertRaisesRegex(ValueError, 'agreement with the active profile'):
+            usage.capture_removal_scope(self.ops, 'A')
 
     def test_pinned_byte_trim_foreign_colon_labels_and_one_marker(self):
         self.saved('Current', b' \t*DLC: Dragonborn\t\r\n\t +A\t \r\n')

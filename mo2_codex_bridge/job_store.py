@@ -25,13 +25,14 @@ RECEIPT_BYTES = 128 * 1024
 _DETAIL_JOURNAL_BYTES = 2 * 1024 * 1024
 _BACKUP_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{8}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
+_REMOVAL_RECOVERY_FLAGS = ("payload_backup_created", "restoring_mod_files_requires_user_backup")
 _RESULT_FLAGS = ("persisted", "modlist_persisted", "exact_match", "installed", "removed", "active", "resumed",
                  "previous_mod_preserved", "previous_mod_active", "update_activated", "pending",
-                 "changes_may_have_occurred", "removal_backup_verified", "verified")
+                 "changes_may_have_occurred", "verified", *_REMOVAL_RECOVERY_FLAGS)
 _RESULT_TEXT = ("status", "name", "mod", "plugin", "previous_mod", "payload_sha256", "archive_sha256",
                 "original_job_id", "original_backup_id", "resume_job_id", "resume_backup_id")
 _FAILURE_FLAGS = ("changes_may_have_occurred", "automatic_rollback_attempted", "error_recorded",
-                  "removal_backup_verified")
+                  *_REMOVAL_RECOVERY_FLAGS)
 _FAILURE_TEXT = ("phase", "reason", "error_type", "stage", "original_job_id", "original_backup_id",
                  "resume_job_id", "resume_backup_id")
 _NEXUS_PHASES = {
@@ -42,8 +43,7 @@ _OPERATION_PHASES = {
     "nexus_find_archive": _NEXUS_PHASES,
     "nexus_download_status": _NEXUS_PHASES,
     "remove_mod": {
-        "preserving-removal-backup": "Copying and verifying the mod in its recovery folder.",
-        "rechecking-removal-backup": "Checking that the mod and its verified recovery copy are still current.",
+        "validating-removal-target": "Checking the mod folder before native removal.",
         "removing-mod": "Waiting for MO2 to remove the mod.",
         "refreshing-after-removal": "Waiting for MO2 to refresh its mod and plugin models.",
         "verifying-removal-saved-state": "Verifying the saved mod and plugin lists.",
@@ -63,6 +63,10 @@ _OPERATION_PHASES = {
 
 class SubmissionQueueFull(ValueError):
     """The request ID was checked and no job was reserved."""
+
+
+class WritePermissionDenied(ValueError):
+    """A new write was refused before its job was reserved."""
 
 
 def request_fingerprint(action, params):
@@ -99,6 +103,39 @@ def _unique_pairs(items):
             raise ValueError("Duplicate mutation receipt metadata key")
         result[key] = value
     return result
+
+
+def _decode_receipt(raw, job_id=None):
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    if (not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1
+            or (job_id is not None and value.get("job_id") != job_id)
+            or not isinstance(value.get("fingerprint"), str) or len(value["fingerprint"]) != 64
+            or any(c not in "0123456789abcdef" for c in value["fingerprint"])
+            or not isinstance(value.get("action"), str)
+            or value.get("state") not in {"claimed", "terminal"}):
+        raise ValueError("Mutation receipt identity is invalid; refusing request ID reuse")
+    if "backup_id" in value and (
+            not isinstance(value["backup_id"], str) or not _BACKUP_ID.fullmatch(value["backup_id"])):
+        raise ValueError("Mutation receipt backup ID is invalid; refusing request ID reuse")
+    if value["state"] == "terminal":
+        outcome = value.get("outcome")
+        if (not isinstance(outcome, dict) or outcome.get("job_id") != value.get("job_id")
+                or outcome.get("action") != value["action"] or outcome.get("status") not in TERMINAL):
+            raise ValueError("Mutation receipt outcome is invalid; refusing request ID reuse")
+        if outcome.get("receipt_compacted") is True:
+            key = "result" if outcome["status"] == "done" else "failure"
+            summary = outcome.get(key)
+            backup_id = value.get("backup_id")
+            if (not isinstance(summary, dict) or summary.get("receipt_compacted") is not True
+                    or outcome.get("backup_id") != backup_id or summary.get("backup_id") != backup_id):
+                raise ValueError("Compact mutation receipt identity is invalid; refusing request ID reuse")
+            if "receipt_details" in summary:
+                journal = "result.json" if key == "result" else "error.json"
+                detail_hash = summary.get("receipt_details_sha256")
+                if (backup_id is None or summary["receipt_details"] != {"backup_id": backup_id, "file": journal}
+                        or not isinstance(detail_hash, str) or not _SHA256.fullmatch(detail_hash)):
+                    raise ValueError("Compact mutation receipt backup link is invalid; refusing request ID reuse")
+    return value
 
 
 def _short_fields(value, flags, text):
@@ -222,35 +259,7 @@ class JobStore(MutableMapping):
             raw = stream.read(RECEIPT_BYTES + 1)
         if len(raw) > RECEIPT_BYTES:
             raise ValueError("Mutation receipt exceeds its size limit")
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
-        if (not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1 or value.get("job_id") != job_id
-                or not isinstance(value.get("fingerprint"), str) or len(value["fingerprint"]) != 64
-                or any(c not in "0123456789abcdef" for c in value["fingerprint"])
-                or not isinstance(value.get("action"), str)
-                or value.get("state") not in {"claimed", "terminal"}):
-            raise ValueError("Mutation receipt identity is invalid; refusing request ID reuse")
-        if "backup_id" in value and (
-                not isinstance(value["backup_id"], str) or not _BACKUP_ID.fullmatch(value["backup_id"])):
-            raise ValueError("Mutation receipt backup ID is invalid; refusing request ID reuse")
-        if value["state"] == "terminal":
-            outcome = value.get("outcome")
-            if (not isinstance(outcome, dict) or outcome.get("job_id") != job_id
-                    or outcome.get("action") != value["action"] or outcome.get("status") not in TERMINAL):
-                raise ValueError("Mutation receipt outcome is invalid; refusing request ID reuse")
-            if outcome.get("receipt_compacted") is True:
-                key = "result" if outcome["status"] == "done" else "failure"
-                summary = outcome.get(key)
-                backup_id = value.get("backup_id")
-                if (not isinstance(summary, dict) or summary.get("receipt_compacted") is not True
-                        or outcome.get("backup_id") != backup_id or summary.get("backup_id") != backup_id):
-                    raise ValueError("Compact mutation receipt identity is invalid; refusing request ID reuse")
-                if "receipt_details" in summary:
-                    journal = "result.json" if key == "result" else "error.json"
-                    detail_hash = summary.get("receipt_details_sha256")
-                    if (backup_id is None or summary["receipt_details"] != {"backup_id": backup_id, "file": journal}
-                            or not isinstance(detail_hash, str) or not _SHA256.fullmatch(detail_hash)):
-                        raise ValueError("Compact mutation receipt backup link is invalid; refusing request ID reuse")
-        return value
+        return _decode_receipt(raw, job_id)
 
     def get(self, job_id, default=None):
         with self.lock:

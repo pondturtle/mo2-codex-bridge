@@ -1,5 +1,7 @@
+from contextlib import contextmanager
 import importlib.util
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -7,6 +9,7 @@ import types
 import unittest
 from enum import IntFlag, Enum
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 package = types.ModuleType('mo2_codex_bridge')
@@ -14,6 +17,7 @@ package.__path__ = [str(ROOT / 'mo2_codex_bridge')]
 sys.modules['mo2_codex_bridge'] = package
 from mo2_codex_bridge.common import contained_path, safe_name, digest
 from mo2_codex_bridge.operations import Operations
+from mo2_codex_bridge import profile_usage
 
 
 class ModState(IntFlag):
@@ -158,16 +162,84 @@ class BridgeTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.organizer = Organizer(self.root)
         self.ops = Operations(self.organizer, types.SimpleNamespace(ModState=ModState, PluginState=PluginState, GuessedString=str), self.root / 'data', lambda: None, wait_until=lambda check, timeout: check())
+        self.ops.removal_policy_guard = lambda: True
+        fixture_root = self.root
+
+        class FixtureProfileOS:
+            def __getattr__(self, attr):
+                return getattr(os, attr)
+
+            @staticmethod
+            @contextmanager
+            def scandir(path):
+                with os.scandir(path) as iterator:
+                    if Path(path) == fixture_root:
+                        # The legacy fixture's profile and storage folders share
+                        # a parent. Real profiles each sit under a profiles root.
+                        storage = {'mods', 'downloads', 'overwrite', 'data', 'game'}
+                        yield (entry for entry in iterator if entry.name not in storage)
+                    else:
+                        yield iterator
+
+        self.enterContext(patch.object(profile_usage, 'os', FixtureProfileOS()))
     def tearDown(self):
         self.temporary.cleanup()
     def change(self, action, **params):
         snapshot = self.ops.snapshot()
         params.update(expected_profile=snapshot['profile'], expected_revision=snapshot['revision'])
+        if action == 'remove_mod' and params.get('acknowledge_shared_folder') is True and 'expected_removal_scope' not in params:
+            params['expected_removal_scope'] = profile_usage.capture_removal_scope(self.ops, params['mod'])['revision']
         return self.ops.dispatch(action, params)
     def test_snapshot_reads_current_api_state(self):
         self.assertEqual(self.ops.dispatch('snapshot', {})['profile'], 'Test')
         self.organizer.ml.active.discard('A')
         self.assertFalse(self.ops.snapshot()['mods'][0]['active'])
+
+    def test_compact_snapshot_is_explicit_and_shares_full_write_context(self):
+        full = self.ops.dispatch('snapshot', {})
+        self.assertEqual(self.ops.dispatch('snapshot', {'compact': False}), full)
+        compact = self.ops.dispatch('snapshot', {'compact': True})
+        inventory = {'mods', 'plugins'}
+        self.assertEqual(compact, {
+            **{key: value for key, value in full.items() if key not in inventory},
+            'compact': True, 'mod_count': len(full['mods']), 'plugin_count': len(full['plugins']),
+        })
+        for value in (None, 'true', 1, [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'compact must be a boolean'):
+                self.ops.dispatch('snapshot', {'compact': value})
+
+    def test_remote_notice_does_not_invalidate_write_but_is_protected_in_recovery_snapshot(self):
+        from mo2_codex_bridge.order_recovery import validate_backup_snapshot
+
+        compact = self.ops.dispatch('snapshot', {'compact': True})
+        self.organizer.ml.mods['A'].newestVersion = lambda: types.SimpleNamespace(displayString=lambda: '2.0')
+        refreshed = self.ops.snapshot()
+        self.assertEqual(refreshed['mods'][0]['latest_known_version'], '2.0')
+        self.assertEqual(refreshed['revision'], compact['revision'])
+        changed = self.ops.dispatch('set_mod_active', {'mod': 'B', 'active': False,
+            'expected_profile': compact['profile'], 'expected_revision': compact['revision']})
+        before_path = self.ops.data / 'backups' / changed['backup_id'] / 'before.json'
+        before = json.loads(before_path.read_bytes())
+        validate_backup_snapshot(before)
+        original_recovery_digest = digest(json.dumps({key: value for key, value in before.items()
+            if key != 'revision'}, sort_keys=True).encode())
+        self.assertEqual(before['revision'], original_recovery_digest)
+        self.assertNotEqual(before['revision'], compact['revision'])
+        self.assertEqual(before['mods'][0]['latest_known_version'], '2.0')
+        self.assertFalse(self.ops.is_active('B'))
+        before['mods'][0]['latest_known_version'] = 'changed after backup'
+        with self.assertRaisesRegex(ValueError, 'integrity check failed'):
+            validate_backup_snapshot(before)
+
+    def test_installed_version_invalidates_compact_revision_before_backup(self):
+        compact = self.ops.dispatch('snapshot', {'compact': True})
+        self.organizer.ml.mods['A'].version = lambda: types.SimpleNamespace(displayString=lambda: '2.0')
+        with self.assertRaisesRegex(ValueError, 'state changed') as error:
+            self.ops.dispatch('set_mod_active', {'mod': 'B', 'active': False,
+                'expected_profile': compact['profile'], 'expected_revision': compact['revision']})
+        self.assertFalse(error.exception.bridge_failure['changes_may_have_occurred'])
+        self.assertTrue(self.ops.is_active('B'))
+        self.assertEqual(list((self.ops.data / 'backups').glob('*')), [])
     def test_traversal_absolute_ads_and_protected_files(self):
         for path in ['../outside.ini', '/outside.ini', 'C:/outside.ini', 'file.ini:payload', 'a/../file.ini', 'meta.ini', 'sub/modlist.txt', 'script.py', 'a\\..\\bad.ini']:
             with self.subTest(path=path), self.assertRaises(ValueError):
@@ -231,15 +303,20 @@ class BridgeTests(unittest.TestCase):
         report = self.ops.dispatch('file_conflict', {'path': 'textures/example.dds'})
         self.assertEqual(report['origins_in_priority_order'], ['A', 'B'])
         self.assertIn('/B/', report['winning_physical_path'].replace('\\', '/'))
-    def test_removal_preserves_complete_mod_folder(self):
+    def test_removal_requires_acknowledgement_and_saves_only_profile_metadata(self):
         path = self.root / 'mods/B/options.ini'
         path.write_bytes(b'irreplaceable user configuration')
+        scope = profile_usage.capture_removal_scope(self.ops, 'B')['revision']
         with self.assertRaisesRegex(ValueError, 'every profile'):
-            self.change('remove_mod', mod='B')
+            self.change('remove_mod', mod='B', expected_removal_scope=scope)
         self.assertTrue(path.exists())
         result = self.change('remove_mod', mod='B', acknowledge_shared_folder=True)
         self.assertFalse(path.exists())
-        self.assertEqual((Path(result['mod_files_backup']) / 'options.ini').read_bytes(), b'irreplaceable user configuration')
+        self.assertIs(result['payload_backup_created'], False)
+        self.assertIs(result['restoring_mod_files_requires_user_backup'], True)
+        backup = self.ops.data / 'backups' / result['backup_id']
+        self.assertTrue((backup / 'saved-profile' / 'modlist.txt').is_file())
+        self.assertFalse((backup / 'removed-mod').exists())
     def test_separator_removal_refreshes_live_model(self):
         created = self.change('create_separator', name='Empty')
         calls = []

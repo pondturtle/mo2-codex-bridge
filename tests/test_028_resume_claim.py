@@ -6,7 +6,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from mo2_codex_bridge import staged_resume
-from mo2_codex_bridge.common import write_json
+from mo2_codex_bridge.common import legacy_snapshot_revision, write_json
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.staged_recovery import (
     RESUME_CLAIM, RESUME_EXPIRED_PHASE, RESUME_EXPIRED_REASON, RESUME_JOURNAL, _resume_claim_state,
@@ -261,7 +261,9 @@ class StagedResumeExpiryTests(fixtures.OperationFixture):
         checkpoint = self.original_backup / 'staged-update.json'
         record = json.loads(checkpoint.read_bytes())
         record.pop('state_proof_version', None)
-        record['state_sha256'] = stage_state_digest(self.ops.snapshot())
+        current = self.ops.snapshot()
+        record['state_sha256'] = stage_state_digest(current)
+        record['verified_revision'] = legacy_snapshot_revision(current)
         write_json(checkpoint, record)
         preview = self.preview()
         expired_backup = self.expire_claim(preview)

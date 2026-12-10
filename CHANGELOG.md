@@ -2,6 +2,22 @@
 
 Each entry compares a published version with the previous published version.
 
+## 3.6
+
+Changes since 0.3.0. The bridge and installer report `0.3.6`.
+
+### Added
+
+- Report recovery storage use and preview which older bridge backups could be reviewed for cleanup.
+- Add a separate, default-off permission for permanent mod removal. Removal checks the approved folder and its profile usage and keeps only profile and job records.
+- Offer a compact profile snapshot and let callers choose a job ID before submitting a write so they can recover its exact outcome after a lost reply.
+
+### Improved
+
+- Reduce repeated disk reads and background verification overhead across archive checks, recovery history, and cleanup previews.
+- Make file-conflict reports more reliable when paging large mods or when unrelated files exist in Overwrite.
+- Enforce write permissions more consistently, prevent two bridge processes from sharing one instance, and report when a job receipt is unavailable.
+
 ## 0.3.0
 
 Changes since the published 0.2.0.

@@ -1,6 +1,7 @@
 """Preview and named priority changes through fake MO2 and real fixture files."""
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import mcp_server
@@ -157,6 +158,36 @@ class PlannedModChangeTests(unittest.TestCase):
         self.assertEqual(self.modlist.active, self.original_active)
         self.assertEqual((pl.order, pl.active), plugin_state)
         self.assertEqual(self.profile_bytes(), before)
+
+    def test_newest_version_refresh_during_native_placement_does_not_trigger_uncertain_result(self):
+        plan = self.preview()
+        native = self.modlist.setPriority
+
+        def place_and_publish_notice(*args):
+            result = native(*args)
+            self.modlist.mods['B'].newestVersion = lambda: SimpleNamespace(displayString=lambda: '2.0')
+            return result
+
+        with patch.object(self.modlist, 'setPriority', side_effect=place_and_publish_notice) as move:
+            applied = self.apply(plan)
+        move.assert_called_once_with('A', 3)
+        self.assertTrue(applied['changed'])
+        self.assert_saved_order(['B', 'Group_separator', 'C', 'A'])
+
+    def test_installed_version_mid_placement_preserves_uncertain_receipt(self):
+        plan = self.preview()
+        native = self.modlist.setPriority
+
+        def place_and_change_installed_version(*args):
+            result = native(*args)
+            self.modlist.mods['B'].version = lambda: SimpleNamespace(displayString=lambda: '2.0')
+            return result
+
+        with (patch.object(self.modlist, 'setPriority', side_effect=place_and_change_installed_version) as move,
+              self.assertRaisesRegex(RuntimeError, 'differs from the placement plan') as failed):
+            self.apply(plan)
+        move.assert_called_once_with('A', 3)
+        self.assert_recoverable_failure(failed.exception)
 
     def test_adjacent_target_noop_never_invokes_native_move(self):
         before = self.profile_bytes()

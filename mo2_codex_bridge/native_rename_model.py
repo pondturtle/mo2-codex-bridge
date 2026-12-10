@@ -3,6 +3,7 @@
 import re
 
 from .common import safe_name
+from .plugin_identity import windows_name_key
 
 
 def rename_in_mod_model(organizer, old_name, new_name):
@@ -11,8 +12,8 @@ def rename_in_mod_model(organizer, old_name, new_name):
         raise ValueError('Native mod renaming is supported on MO2 2.5.2 only')
 
     old_name, new_name = safe_name(old_name), safe_name(new_name)
-    new_key = new_name.casefold()
-    if new_key == old_name.casefold():
+    old_key, new_key = windows_name_key(old_name), windows_name_key(new_name)
+    if new_key == old_key:
         raise ValueError('Use a distinct mod name. Case-only renames are unavailable.')
     if (' '.join(new_name.split()) != new_name or new_key == 'overwrite'
             or new_key.endswith('_separator') or re.search(r'backup[0-9]*\Z', new_key)):
@@ -48,10 +49,10 @@ def rename_in_mod_model(organizer, old_name, new_name):
     mods = organizer.modList()
     names = list(mods.allMods())
     matching = [(row, name) for row, name in enumerate(names)
-                if isinstance(name, str) and name.casefold() == old_name.casefold()]
+                if isinstance(name, str) and windows_name_key(name) == old_key]
     if len(matching) != 1 or matching[0][1] != old_name or model.rowCount() != len(names):
         raise RuntimeError('The exact source mod could not be matched to the MO2 model')
-    if any(isinstance(name, str) and name.casefold() == new_key for name in names):
+    if any(isinstance(name, str) and windows_name_key(name) == new_key for name in names):
         raise ValueError('The new mod name is already in use')
     source = mods.getMod(old_name)
     if (source is None or source.name() != old_name or source.isForeign()

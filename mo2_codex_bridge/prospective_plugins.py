@@ -7,7 +7,7 @@ from pathlib import Path
 from .common import contained_path, safe_name
 from .optional_plugin_preview import _provider, _verify_provider_location
 from .order_recovery import SKYRIM_SE_FULL_PLUGIN_LIMIT, validate_plugin_state
-from .plugin_identity import plugin_filename_key
+from .plugin_identity import plugin_filename_key, windows_name_key
 from .nexus_archive import _stable_read
 from .profile_usage import _bounded, _lexical, _plain_name, _safe_stat
 
@@ -155,7 +155,8 @@ def comparison_mods(ops, mods, proofs=None, *, saved_modlist=None):
             entries = [line[1:] for line in text.splitlines() if line[:1] in {'+','-','*'}]
             if entries.count(decoded) != 1 or item['name'] in entries:
                 raise ValueError('Cached mod spelling lacks a unique saved profile entry')
-            if any(other is not item and other['name'].casefold() == decoded.casefold() for other in mods):
+            decoded_key = windows_name_key(decoded)
+            if any(other is not item and windows_name_key(other['name']) == decoded_key for other in mods):
                 raise ValueError('Cached mod spelling has an ambiguous canonical identity')
             row.update(name=decoded,path=os.path.normcase(os.path.normpath(str(target))))
             if proofs is not None:
@@ -163,14 +164,15 @@ def comparison_mods(ops, mods, proofs=None, *, saved_modlist=None):
                                'canonical_name':decoded,'canonical_path':str(target),
                                'proof':'raw folder absent; canonical direct child exists; saved profile entry unique'})
         result.append(row)
-    if len({item['name'].casefold() for item in result}) != len(result):
+    if len({windows_name_key(item['name']) for item in result}) != len(result):
         raise ValueError('Comparison mod identity is ambiguous')
     return result
 
 
 def provider_identity(plugin, mods, resolver=None):
     origin = plugin['origin']
-    matches = [item for item in mods if item['name'].casefold() == origin.casefold()]
+    origin_key = windows_name_key(origin)
+    matches = [item for item in mods if windows_name_key(item['name']) == origin_key]
     alias = False
     if not matches:
         try:
@@ -181,7 +183,7 @@ def provider_identity(plugin, mods, resolver=None):
             matches = [item for item in mods if item['name'] == decoded]
             alias = bool(matches)
     if not matches:
-        return {'origin':origin.casefold(),'origin_path':None}
+        return {'origin':origin_key,'origin_path':None}
     if len(matches) != 1:
         raise ValueError('Plugin provider identity is ambiguous: '+plugin['name'])
     mod = matches[0]
@@ -193,7 +195,7 @@ def provider_identity(plugin, mods, resolver=None):
         if (Path(plugin['name']).name != plugin['name'] or winner != root/plugin['name']
                 or not winner.is_file()):
             raise ValueError('Cached provider alias differs from current VFS winner: '+plugin['name'])
-    return {'origin':mod['name'].casefold(),'origin_path':str(root).casefold()}
+    return {'origin': windows_name_key(mod['name']), 'origin_path': _lexical(root)}
 
 
 def facts(plugin, mods, resolver=None):
@@ -216,11 +218,11 @@ def activation_provider_keys(ops, mods, original, identities, headers, previous)
     """Find existing names an activation or deactivation could affect."""
     keys = set(headers) & original.keys()
     if previous is not None:
-        old_key = previous.casefold()
+        old_key = windows_name_key(previous)
         keys.update(key for key, row in identities.items() if row['origin'] == old_key)
         # A stale origin can name a different winner for a file physically in
         # the retiring mod, including one omitted by the incoming archive.
-        old = next((row for row in mods if row['name'].casefold() == old_key), None)
+        old = next((row for row in mods if windows_name_key(row['name']) == old_key), None)
         if old is None:
             raise ValueError('The retiring mod is absent from the activation snapshot')
         expected = _managed_provider_folder(ops.o, old)
@@ -236,17 +238,17 @@ def activation_providers(ops, original, identities, mods, keys):
         return {}
     organizer = ops.o
     plugin_list = organizer.pluginList()
-    mod_rows = {row['name'].casefold(): row for row in mods}
+    mod_rows = {windows_name_key(row['name']): row for row in mods}
     result = {}
     for key in keys:
         plugin = original[key]
-        name, raw_origin = plugin['name'], plugin['origin'].casefold()
+        name, raw_origin = plugin['name'], windows_name_key(plugin['origin'])
         proved_origin = identities[key]['origin']
 
         def origin_key(origin):
             # provider_identity has already required physical path proof for
             # the cached alias. Accept either spelling for this provider only.
-            folded = origin.casefold()
+            folded = windows_name_key(origin)
             return proved_origin if folded == raw_origin else folded
 
         evidence = _provider(organizer, plugin_list, name, origin_key=origin_key)
@@ -357,14 +359,17 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
     expected = {key:{**facts(item,before['mods'],ops.o.resolvePath),'active':item['active']} for key,item in original.items()}
     provider_keys = activation_provider_keys(ops, before['mods'], original, expected, headers, disabling)
     _require_activation_providers(ops, original, expected, before['mods'], provider_keys)
-    mod_order = [item['name'].casefold() for item in sorted(current['mods'],key=lambda item:item['priority'])]
+    new_key = windows_name_key(new_name)
+    mod_order = [windows_name_key(item['name']) for item in sorted(current['mods'], key=lambda item: item['priority'])]
+    if len(set(mod_order)) != len(mod_order):
+        raise ValueError('Prospective mod identities are ambiguous')
     if target_priority is not None:
-        mod_order.remove(new_name.casefold())
-        mod_order.insert(target_priority,new_name.casefold())
+        mod_order.remove(new_key)
+        mod_order.insert(target_priority, new_key)
     priorities = {name:index for index,name in enumerate(mod_order)}
-    new_priority = priorities[new_name.casefold()]
+    new_priority = priorities[new_key]
     primary = set(map(plugin_filename_key, ops.o.managedGame().primaryPlugins()))
-    disabled = disabling.casefold() if disabling else None
+    disabled = windows_name_key(disabling) if disabling else None
     old_owned = {key for key,item in expected.items() if item['origin']==disabled}
     if old_owned-set(headers):
         raise ValueError('Updated contents omit an existing plugin identity; explicit review required')

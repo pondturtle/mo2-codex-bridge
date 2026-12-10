@@ -49,20 +49,21 @@ class RemovalCacheTransitionTests(base.OperationFixture):
         self.assertEqual(self.refresh_calls,1)
         self.assertEqual(self.invalid_snapshot_attempts,0)
         self.assertFalse(self.folder.exists())
-        self.assertTrue(result['removal_backup_verified'])
+        self.assertIs(result['payload_backup_created'], False)
         for name,content in self.original_lists.items():
             self.assertEqual((self.root/'profile'/name).read_bytes(),content)
 
-    def test_refresh_failure_preserves_verified_folder_and_original_error(self):
+    def test_refresh_failure_preserves_profile_metadata_and_original_error(self):
         self.fail_refresh=True
         with self.assertRaisesRegex(OSError,'controlled native refresh failure') as caught: self.remove()
         failure=caught.exception.bridge_failure
         self.assertEqual(failure['recovery_details']['stage'],'refresh-after-native-remove')
         self.assertTrue(failure['changes_may_have_occurred'])
-        self.assertTrue(failure['recovery_details']['removal_backup_verified'])
+        self.assertIs(failure['recovery_details']['restoring_mod_files_requires_user_backup'], True)
         self.assertIn('controlled invalid mod index',failure['observation_error'])
-        copy=Path(failure['recovery_details']['mod_files_backup'])
-        self.assertEqual((copy/'options.ini').read_bytes(),b'irreplaceable disposable bytes')
+        backup=self.ops.data/'backups'/failure['backup_id']
+        self.assertIn(b'+Disposable', (backup/'saved-profile/modlist.txt').read_bytes())
+        self.assertFalse((backup/'removed-mod').exists())
         self.assertFalse(self.folder.exists())
         self.assertFalse(failure['recovery_details']['automatic_rollback_attempted'])
 
@@ -71,7 +72,7 @@ class RemovalCacheTransitionTests(base.OperationFixture):
         with self.assertRaisesRegex(RuntimeError,'Profile or instance changed') as caught: self.remove()
         self.assertEqual(self.refresh_calls,0)
         self.assertTrue(caught.exception.bridge_failure['changes_may_have_occurred'])
-        self.assertTrue(caught.exception.bridge_failure['recovery_details']['removal_backup_verified'])
+        self.assertIs(caught.exception.bridge_failure['recovery_details']['payload_backup_created'], False)
 
     def test_root_identity_change_after_remove_blocks_refresh_without_enumeration(self):
         self.after_remove=lambda:setattr(self.organizer,'modsPath',lambda:str(self.root/'SyntheticOtherMods'))
@@ -105,7 +106,7 @@ class RemovalCacheTransitionTests(base.OperationFixture):
             with self.assertRaisesRegex(RuntimeError,'controlled invalid mod index') as caught: self.remove()
             setter.assert_not_called()
         self.assertTrue(caught.exception.bridge_failure['changes_may_have_occurred'])
-        self.assertTrue(caught.exception.bridge_failure['recovery_details']['removal_backup_verified'])
+        self.assertIs(caught.exception.bridge_failure['recovery_details']['payload_backup_created'], False)
 
 
 class RemovalUnchangedPluginTests(base.OperationFixture):
@@ -128,7 +129,8 @@ class RemovalUnchangedPluginTests(base.OperationFixture):
         self.assertTrue(result['reused_saved_plugin_lists'])
         self.assertTrue(result['persisted'] and result['modlist_persisted'])
         self.assertEqual([path.read_bytes() for path in paths], before)
-        self.assertEqual((Path(result['mod_files_backup']) / 'fixture.ini').read_bytes(), b'disposable fixture')
+        self.assertIs(result['payload_backup_created'], False)
+        self.assertFalse(self.folder.exists())
 
     def test_missing_inactive_row_still_uses_native_save_signal(self):
         plugins = self.root / 'profile' / 'plugins.txt'
@@ -166,6 +168,7 @@ class RemovalUnchangedPluginTests(base.OperationFixture):
 
     def test_late_saved_plugin_edit_reports_partial_removal_and_retains_backup(self):
         verify = ModListPersistence.verify
+        original = (self.root / 'profile/plugins.txt').read_bytes()
 
         def verify_then_edit(owner, mods, check_live):
             result = verify(owner, mods, check_live)
@@ -177,6 +180,8 @@ class RemovalUnchangedPluginTests(base.OperationFixture):
               self.assertRaisesRegex(RuntimeError, 'Saved plugin state changed while verifying removal') as caught):
             self.remove()
         failure = caught.exception.bridge_failure['recovery_details']
-        self.assertTrue(failure['changes_may_have_occurred'] and failure['removal_backup_verified'])
+        self.assertTrue(failure['changes_may_have_occurred'])
+        self.assertIs(failure['payload_backup_created'], False)
         self.assertFalse(self.folder.exists())
-        self.assertEqual((Path(failure['mod_files_backup']) / 'fixture.ini').read_bytes(), b'disposable fixture')
+        backup = self.ops.data / 'backups' / failure['backup_id']
+        self.assertEqual((backup / 'saved-profile/plugins.txt').read_bytes(), original)

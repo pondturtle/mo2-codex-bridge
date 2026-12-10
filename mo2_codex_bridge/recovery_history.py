@@ -1,16 +1,21 @@
 """Find interrupted or staged archive updates from bounded recovery metadata."""
 
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 import hmac
 import json
 import ntpath
 import os
 import secrets
+from time import monotonic
 
 from .common import contained_path, safe_existing_name
 from .conflict_scan import _TreeWatch
 from .job_store import _BACKUP_ID, _unique_pairs
 from .nexus_archive import _directory_signature, _root, _stable_read
+from .nexus_file_identity import open_windows_file, supports_archive_hash_reuse
 from .order_recovery import _path_key, validate_backup_snapshot
+from .plugin_identity import windows_name_key
 from .staged_recovery import (
     _ACTION, _DOCUMENTS, _JOB_ID, _PHASES, _is_hash, _job_info, staged_resume_outcome,
 )
@@ -24,10 +29,80 @@ _MAX_LIMIT = 50
 _LINK_KEYS = {'schema', 'job_id', 'action', 'backup_id'}
 _CURSOR_KEY = secrets.token_bytes(32)
 _NAME_CHANGES = 0x001 | 0x002
+_LISTING_TTL_SECONDS = 60
+_FILE_LIST_DIRECTORY = 1
+_FILE_SHARE_READ_WRITE = 3
 
 
 class _ReadLimitReached(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class _HistoryListing:
+    key: tuple
+    directory: list
+    names: tuple
+    watch: _TreeWatch
+    expires: float
+
+
+class RecoveryHistoryListings:
+    """Keep one bounded, names-only listing per bridge session."""
+
+    def __init__(self):
+        self._entry = None
+        self._session = secrets.token_hex(16)
+
+    def context(self, organizer):
+        return (self._session, str(organizer.profileName()), str(organizer.profilePath()))
+
+    def _discard(self):
+        entry, self._entry = self._entry, None
+        if entry is not None:
+            entry.watch.close()
+
+    def prune(self):
+        if self._entry is not None and self._entry.expires <= monotonic():
+            self._discard()
+
+    def close(self):
+        self._discard()
+        self._session = secrets.token_hex(16)
+
+    def take(self, key):
+        self.prune()
+        if self._entry is not None and self._entry.key == key:
+            entry, self._entry = self._entry, None
+            return entry
+        self._discard()
+        return None
+
+    def remember(self, key, directory, names, watch):
+        self._discard()
+        self._entry = _HistoryListing(key, directory, tuple(names), watch, monotonic() + _LISTING_TTL_SECONDS)
+
+
+@contextmanager
+def _pin_listing_root(root, identity):
+    """Require fresh directory access and local NTFS proof to keep a listing."""
+    fd, reusable = None, False
+    try:
+        if os.name == 'nt':
+            try:
+                fd = open_windows_file(root, access=_FILE_LIST_DIRECTORY, sharing=_FILE_SHARE_READ_WRITE,
+                                       directory=True)
+                info = os.fstat(fd)
+                reusable = [str(info.st_dev), str(info.st_ino)] == identity and supports_archive_hash_reuse(fd)
+            except (OSError, ValueError):
+                pass
+        if not reusable and fd is not None:
+            rejected, fd = fd, None
+            os.close(rejected)
+        yield reusable
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _read_record(folder, name, budget):
@@ -65,9 +140,10 @@ def _match_snapshot(before, journal, original, replacement):
     snapshot_mods = before['mods']
     if not isinstance(snapshot_mods, list):
         raise ValueError('Invalid pre-update mod inventory')
-    original_rows = [row for row in snapshot_mods if row['name'].casefold() == original.casefold()]
+    original_key, replacement_key = windows_name_key(original), windows_name_key(replacement)
+    original_rows = [row for row in snapshot_mods if windows_name_key(row['name']) == original_key]
     if (len(original_rows) != 1 or original_rows[0]['name'] != original
-            or any(row['name'].casefold() == replacement.casefold() for row in snapshot_mods)):
+            or any(windows_name_key(row['name']) == replacement_key for row in snapshot_mods)):
         raise ValueError('Ambiguous pre-update mod identity')
     original_before = original_rows[0]
     root = _path_key(before['paths']['mods'])
@@ -113,15 +189,16 @@ def _match_backup(ops, root, backup_id, mod, profile, coverage, budget):
     if journal is not None:
         original = safe_existing_name(journal['original']['name'])
         replacement = safe_existing_name(journal['replacement']['name'])
-        if original.casefold() == replacement.casefold():
+        original_key, replacement_key = windows_name_key(original), windows_name_key(replacement)
+        if original_key == replacement_key:
             raise ValueError('Original and replacement name are ambiguous')
-        if mod and mod not in (original.casefold(), replacement.casefold()):
+        if mod and mod not in (original_key, replacement_key):
             return None
 
     before = _read_record(folder, 'before.json', budget)
     validate_backup_snapshot(before)
     recorded_profile = safe_existing_name(before['profile'])
-    if profile and profile != recorded_profile.casefold():
+    if profile and profile != windows_name_key(recorded_profile):
         return None
     if journal is None:
         if mod:
@@ -201,15 +278,15 @@ def _scan_page(ops, root, names, start, mod, profile, limit, history, coverage):
     return stop
 
 
-def search_recovery_history(ops, params):
+def search_recovery_history(ops, params, *, listings=None):
     """Report metadata only. Inspect the exact job before considering recovery."""
     if set(params) - {'mod', 'profile', 'limit', 'cursor'} or not {'mod', 'profile'} & set(params):
         raise ValueError('Specify an exact mod and/or profile name, optionally with a limit and cursor')
     limit = params.get('limit', _DEFAULT_LIMIT)
     if type(limit) is not int or not 1 <= limit <= _MAX_LIMIT:
         raise ValueError(f'History limit must be an integer from 1 to {_MAX_LIMIT}')
-    mod = safe_existing_name(params['mod']).casefold() if 'mod' in params else None
-    profile = safe_existing_name(params['profile']).casefold() if 'profile' in params else None
+    mod = windows_name_key(safe_existing_name(params['mod'])) if 'mod' in params else None
+    profile = windows_name_key(safe_existing_name(params['profile'])) if 'profile' in params else None
     cursor = params.get('cursor')
     if 'cursor' in params and (not isinstance(cursor, str) or not cursor.isascii() or len(cursor) != 89):
         raise ValueError('Use the exact recovery history cursor returned by the previous page')
@@ -225,37 +302,55 @@ def search_recovery_history(ops, params):
                 'next_cursor': None}
 
     def stale_cursor():
-        return {**response, 'status': 'unavailable', 'reason': 'recovery_cursor_stale_or_mismatched',
+        return {**response, 'status': 'unavailable', 'history': [], 'reason': 'recovery_cursor_stale_or_mismatched',
                 'next_read_only_check': {'action': 'search_recovery_history', 'params': filters}}
 
     if not callable(ops.recovery_job):
         return {**response, 'status': 'unavailable', 'reason': 'job_store_unavailable'}
+    context = listings.context(ops.o) if listings is not None else ()
     try:
         root, identity = _root(ops.data / 'backups')
     except FileNotFoundError:
+        if listings is not None:
+            listings.take(None)
         return response if cursor is None else stale_cursor()
     except (OSError, ValueError):
+        if listings is not None:
+            listings.take(None)
         return {**response, 'status': 'unavailable', 'reason': 'backup_root_unreadable'}
 
-    watch = None
+    key = (root, *identity, mod, profile, *context)
+    entry = listings.take(key if cursor is not None else None) if listings is not None else None
+    watch = entry.watch if entry is not None else None
     try:
-        if os.name == 'nt':
-            watch = _TreeWatch(root, changes=_NAME_CHANGES)
-        directory = _directory_signature(root, identity)
-        names = _backup_names(root, coverage)
-        scope = [str(root), identity, mod, profile, names]
-        start = 0
-        if cursor is not None:
-            if coverage['directory_limit_reached']:
-                return {**response, 'status': 'partial', 'continuation_blocker': 'directory_limit_reached'}
-            position, _, _ = cursor.partition('.')
-            if position not in names or not hmac.compare_digest(cursor, _history_cursor(position, scope)):
+        access = _pin_listing_root(root, identity) if listings is not None else nullcontext(False)
+        with access as reusable:
+            directory = _directory_signature(root, identity)
+            if entry is not None and (not reusable or directory != entry.directory or not watch.current()):
+                watch.close()
+                watch = None
+                entry = None
+            if entry is None and os.name == 'nt':
+                watch = _TreeWatch(root, changes=_NAME_CHANGES)
+            names = entry.names if entry is not None else _backup_names(root, coverage)
+            scope = [str(root), identity, mod, profile, names, *context]
+            start = 0
+            if cursor is not None:
+                if coverage['directory_limit_reached']:
+                    return {**response, 'status': 'partial', 'continuation_blocker': 'directory_limit_reached'}
+                position, _, _ = cursor.partition('.')
+                if position not in names or not hmac.compare_digest(cursor, _history_cursor(position, scope)):
+                    return stale_cursor()
+                start = names.index(position)
+            next_index = _scan_page(ops, root, names, start, mod, profile, limit, history, coverage)
+            if (_directory_signature(root, identity) != directory
+                    or (watch is not None and not watch.current())):
+                raise ValueError('Backup root changed during the scan')
+            if listings is not None and listings.context(ops.o) != context:
                 return stale_cursor()
-            start = names.index(position)
-        next_index = _scan_page(ops, root, names, start, mod, profile, limit, history, coverage)
-        if (_directory_signature(root, identity) != directory
-                or (watch is not None and not watch.current())):
-            raise ValueError('Backup root changed during the scan')
+            if reusable and watch is not None and not coverage['directory_limit_reached'] and next_index < len(names):
+                listings.remember(key, directory, names, watch)
+                watch = None
     except (OSError, ValueError):
         return {**response, 'status': 'unavailable', 'history': [], 'reason': 'backup_root_changed_or_unreadable'}
     finally:

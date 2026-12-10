@@ -1,7 +1,9 @@
 """One traversal per stable conflict scan and invalidation on real file changes."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -42,17 +44,22 @@ class ConflictPagingTests(unittest.TestCase):
                 (path / name).touch()
                 expected.append(f'{folder:03d}/{name}')
 
-        real_walk = os.walk
-        walks, entries, returned = [], [], []
+        real_scan = os.scandir
+        directories, entries, returned = [], [], []
 
-        def count_walk(*args, **kwargs):
-            walks.append(1)
-            for folder, dirs, names in real_walk(*args, **kwargs):
-                entries.append(len(dirs) + len(names))
-                yield folder, dirs, names
+        @contextmanager
+        def count_scan(folder):
+            directories.append(Path(folder))
+            with real_scan(folder) as listing:
+                def counted_entries():
+                    for entry in listing:
+                        entries.append(1)
+                        yield entry
+
+                yield counted_entries()
 
         offset = 0
-        with patch('mo2_codex_bridge.conflict_scan.os.walk', count_walk):
+        with patch('mo2_codex_bridge.conflict_scan.os.scandir', count_scan):
             for page in range(20):
                 result = self.scan(offset=offset)
                 self.assertEqual(result['scanned'], 300)
@@ -60,9 +67,25 @@ class ConflictPagingTests(unittest.TestCase):
                 returned.extend(row['path'] for row in result['conflicts'])
                 offset = result['next_offset']
         self.assertEqual(returned, expected)
-        self.assertEqual(len(walks), 1)
-        self.assertEqual(sum(entries), 6060)
+        self.assertEqual(directories, [self.mod_folder, *(self.mod_folder / f'{i:03d}' for i in range(60))])
+        self.assertEqual(len(entries), 6060)
         self.assertFalse(self.ops.conflict_scans._scans)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows subtree change evidence')
+    def test_remote_version_notice_preserves_cursor_but_installed_version_invalidates(self):
+        for name in ('a.dds', 'b.dds', 'c.dds'):
+            self.file(name)
+        first = self.scan(max_files=1)
+        mod = self.organizer.ml.mods['B']
+        mod.newestVersion = lambda: SimpleNamespace(displayString=lambda: 'Available 2.0')
+        second = self.scan(max_files=1, scan_id=first['scan_id'], offset=first['next_offset'])
+        self.assertEqual(second.get('scan_id'), first['scan_id'], second)
+        self.assertEqual([row['path'] for row in second['conflicts']], ['b.dds'])
+
+        mod.version = lambda: SimpleNamespace(displayString=lambda: 'Installed 2.0')
+        changed = self.scan(max_files=1, scan_id=first['scan_id'], offset=second['next_offset'])
+        self.assertEqual(changed['status'], 'restart_required')
+        self.assertNotIn('conflicts', changed)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows subtree change evidence')
     def test_nested_addition_with_restored_last_write_time_requires_restart(self):
@@ -131,7 +154,8 @@ class ConflictPagingTests(unittest.TestCase):
         self.file('b.dds')
         with patch('mo2_codex_bridge.conflict_scan.time.monotonic', return_value=100):
             first = self.scan(max_files=1)
-        cursor = self.ops.conflict_scans._scans['b']
+        cursor = next(iter(self.ops.conflict_scans._scans.values()))
+        self.assertEqual(cursor.token, first['scan_id'])
         with patch('mo2_codex_bridge.conflict_scan.time.monotonic', return_value=300):
             result = self.scan(offset=first['next_offset'], max_files=1, scan_id=first['scan_id'])
         self.assertEqual(result['status'], 'restart_required')
@@ -143,7 +167,11 @@ class ConflictPagingTests(unittest.TestCase):
         self.file('b.dds')
         with patch('mo2_codex_bridge.conflict_scan._open_watch', return_value=None):
             first = self.scan(max_files=1)
-            second = self.scan(offset=first['next_offset'], max_files=1)
+            self.assertEqual(first.get('continuation'), 'stateless_offset')
+            check = first['next_read_only_check']
+            self.assertEqual(check['action'], 'mod_conflicts')
+            self.assertEqual(check['params'], {'mod': 'B', 'max_files': 1, 'offset': 1})
+            second = self.ops.dispatch(check['action'], check['params'])
         self.assertNotIn('scan_id', first)
         self.assertFalse(self.ops.conflict_scans._scans)
         self.assertEqual([row['path'] for row in second['conflicts']], ['b.dds'])

@@ -1,23 +1,24 @@
 """Validated native mod operations with verified saved state and recovery evidence."""
-from contextlib import nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext
 import json
 import re
 from pathlib import Path
 
 from .archive_worker import (
     ArchiveEvidenceChanged, ArchiveVerificationError, archive_identity, archive_path,
-    validate_archive, verify_archive_identity,
+    pin_install_archive, require_matching_archive_identity, validate_archive, verify_archive_identity,
 )
 from .common import contained_path, digest, safe_name, write_json
 from .mod_persistence import ModListPersistence
 from .persistence import PluginPersistence
 from .order_recovery import recovery_context, validate_plugin_state
-from .plugin_identity import plugin_filename_key
+from .plugin_identity import plugin_filename_key, windows_name_key
+from .profile_usage import capture_removal_scope
 from .prospective_plugins import (
     comparison_mods, native_relationship_order, plan_activation, provider_identity, read_headers,
     verify_activation, verify_activation_providers,
 )
-from .removal_backup import confirm_removal_backup, prepare_removal_backup
+from .removal_target import observe_removal_target, validate_removal_target
 from .staged_payload import (
     StagedPayloadEvidenceChanged, StagedPayloadMismatch, capture_staged_payload_with_evidence,
     confirm_staged_payload_current, staged_directory_identity,
@@ -118,8 +119,8 @@ def _new_name(ops, value, *, separator=False):
     if separator and not name.endswith('_separator'):
         name += '_separator'
     name = safe_name(name)
-    known = {item.casefold() for item in ops.o.modList().allMods()}
-    if name.casefold() in known or (Path(ops.o.modsPath()) / name).exists():
+    known = set(map(windows_name_key, ops.o.modList().allMods()))
+    if windows_name_key(name) in known or (Path(ops.o.modsPath()) / name).exists():
         raise ValueError('A mod or separator with this name already exists')
     return name
 
@@ -176,6 +177,7 @@ def _approved_archive_state(change, params):
     change.ops.check_write_policy()
 
 
+@contextmanager
 def _install_plan(ops, params):
     _fields(params, _ARCHIVE_OPTIONS | {'active'})
     _boolean(params, 'active')
@@ -187,24 +189,29 @@ def _install_plan(ops, params):
     name = _new_name(ops, params['name'])
     priority = _priority(ops, params['priority'], creating=True) if 'priority' in params else None
     archive = archive_path(params['archive'])
-    identity = _archive_hash(ops, archive)
-    plan = {'name': name, 'archive': archive, 'archive_identity': identity,
-            'active': params.get('active'), 'priority': priority}
-    if expected_hash is not None:
-        if identity['sha256'] != expected_hash:
-            raise ValueError('Source archive does not match expected_sha256. Review its current checksum before retrying.')
-        plan['expected_sha256'] = expected_hash
-    return plan
+    with ExitStack() as source_pin:
+        pinned = source_pin.enter_context(pin_install_archive(archive))
+        identity = _archive_hash(ops, archive)
+        if pinned is not None:
+            require_matching_archive_identity(pinned, identity)
+        plan = {'name': name, 'archive': archive, 'archive_identity': identity,
+                'active': params.get('active'), 'priority': priority}
+        if expected_hash is not None:
+            if identity['sha256'] != expected_hash:
+                raise ValueError('Source archive does not match expected_sha256. Review its current checksum before retrying.')
+            plan['expected_sha256'] = expected_hash
+        yield plan, source_pin.close if pinned is not None else None
 
 
 def _facts(items, *, skip=(), permit_active=(), provider_mods=None, resolver=None):
-    skip, permit = {x.casefold() for x in skip}, {x.casefold() for x in permit_active}
+    skip, permit = set(map(windows_name_key, skip)), set(map(windows_name_key, permit_active))
     result = []
     for item in sorted(items, key=lambda value:value['priority']):
-        if item['name'].casefold() in skip:
+        key = windows_name_key(item['name'])
+        if key in skip:
             continue
         row = {key:value for key,value in item.items() if key not in {'priority','display_name','version','latest_known_version','nexus_id','load_order'}}
-        if item['name'].casefold() in permit:
+        if key in permit:
             row.pop('active', None)
         if provider_mods is not None:
             row.update(provider_identity(item,provider_mods,resolver))
@@ -215,16 +222,17 @@ def _facts(items, *, skip=(), permit_active=(), provider_mods=None, resolver=Non
 def _existing_preserved(change, current, new_name, *, permit_active=()):
     before_mods = change.comparison_before['mods']
     current_mods = comparison_mods(change.ops,current['mods'])
-    old_names = {item['name'].casefold() for item in before_mods}
-    observed = [item for item in current_mods if item['name'].casefold() in old_names]
+    old_names = {windows_name_key(item['name']) for item in before_mods}
+    observed = [item for item in current_mods if windows_name_key(item['name']) in old_names]
     if _facts(observed, permit_active=permit_active) != _facts(before_mods, permit_active=permit_active):
         raise RuntimeError('Existing mod identity, activation or relative order changed during the operation')
-    if {item['name'].casefold() for item in current_mods} != old_names | {new_name.casefold()}:
+    if {windows_name_key(item['name']) for item in current_mods} != old_names | {windows_name_key(new_name)}:
         raise RuntimeError('Unexpected mod inventory change during the operation')
 
 
 def _mod_snapshot(current, name):
-    found = [item for item in current['mods'] if item['name'].casefold() == name.casefold()]
+    key = windows_name_key(name)
+    found = [item for item in current['mods'] if windows_name_key(item['name']) == key]
     if len(found) != 1:
         raise RuntimeError('New mod identity is missing or ambiguous: ' + name)
     return found[0]
@@ -336,13 +344,14 @@ def _commit_activation_order(change, activation, *, permit_active=()):
     verify_activation(ops,activation,change.guard())
 
 
-def _install(change, plan, *, check_saved_profile, checkpoint=None):
+def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoint=None):
     ops = change.ops
     saved = ModListPersistence(ops.o, ops.wait_until)
     PluginPersistence(ops.o, ops.m, ops.wait_until)
     change.guard(unchanged=True)
     archive, proof = plan['archive'], plan['archive_identity']
-    _same_archive(ops, archive, proof)
+    if release_source_pin is None:
+        _same_archive(ops, archive, proof)
     change.guard(unchanged=True)
     _new_name(ops, plan['name'])
     write_json(change.backup / 'archive-install-plan.json', {
@@ -352,6 +361,9 @@ def _install(change, plan, *, check_saved_profile, checkpoint=None):
     with installer():
         check_saved_profile()
         verify_archive_identity(archive, proof)
+        if release_source_pin is not None:
+            # Native MO2 receives the path with its original sharing behavior.
+            release_source_pin()
         change.step('native-install', mutating=True)
         created = ops.o.installMod(str(archive), plan['name'])
     if created is None:
@@ -427,7 +439,9 @@ def _install(change, plan, *, check_saved_profile, checkpoint=None):
 def install_archive(ops, params, backup, *, check_saved_profile):
     with _Change(ops, backup, 'install_archive') as change:
         _approved_archive_state(change, params)
-        return _install(change, _install_plan(ops, params), check_saved_profile=check_saved_profile)
+        with _install_plan(ops, params) as (plan, release_source_pin):
+            return _install(change, plan, check_saved_profile=check_saved_profile,
+                            release_source_pin=release_source_pin)
 
 
 def _update_mod_record(row):
@@ -618,7 +632,7 @@ def _verify_update_result(change, name, original, activate, activation, saved):
             'scope': 'New version preserved separately; enabled-state changes affect only the current profile'}
 
 
-def update_archive(ops, params, backup, *, check_saved_profile):
+def update_archive(ops, params, backup, *, check_saved_profile, backup_revision):
     with _Change(ops,backup,'update_archive') as change:
         _approved_archive_state(change, params)
         _fields(params, _ARCHIVE_OPTIONS | {'mod', 'activate_update'})
@@ -638,17 +652,18 @@ def update_archive(ops, params, backup, *, check_saved_profile):
         change.progress['previous_mod'] = {'name': old_name, 'was_active': old_record['active']}
         options = {key: params[key] for key in _ARCHIVE_OPTIONS if key in params}
         options['active']=False
-        plan = _install_plan(ops,options)
-        checkpoint = {
-            'schema': 1, 'action': 'update_archive', 'backup_id': change.backup.name,
-            'before_revision': change.before['revision'], 'original': _update_mod_record(old_record),
-            'original_identity': original_identity, 'activate_update': activate,
-            'archive_sha256': plan['archive_identity']['sha256'],
-            'replacement': {'name': plan['name'], 'path': str(Path(change.before['paths']['mods']) / plan['name'])},
-        }
-        change.guard(unchanged=True)
-        _write_update_checkpoint(change, checkpoint, 'intent')
-        result = _install(change, plan, checkpoint=checkpoint, check_saved_profile=check_saved_profile)
+        with _install_plan(ops,options) as (plan, release_source_pin):
+            checkpoint = {
+                'schema': 1, 'action': 'update_archive', 'backup_id': change.backup.name,
+                'before_revision': backup_revision, 'original': _update_mod_record(old_record),
+                'original_identity': original_identity, 'activate_update': activate,
+                'archive_sha256': plan['archive_identity']['sha256'],
+                'replacement': {'name': plan['name'], 'path': str(Path(change.before['paths']['mods']) / plan['name'])},
+            }
+            change.guard(unchanged=True)
+            _write_update_checkpoint(change, checkpoint, 'intent')
+            result = _install(change, plan, checkpoint=checkpoint, check_saved_profile=check_saved_profile,
+                              release_source_pin=release_source_pin)
         if not result['installed']:
             return result
         saved=ModListPersistence(ops.o,ops.wait_until)
@@ -678,10 +693,10 @@ def _removal_plan(change, name):
     primary = set(map(plugin_filename_key, change.ops.o.managedGame().primaryPlugins()))
     removed = set()
     for plugin in before['plugins']:
-        if provider_identity(plugin,before['mods'],change.ops.o.resolvePath)['origin'] != name.casefold():
+        if provider_identity(plugin,before['mods'],change.ops.o.resolvePath)['origin'] != windows_name_key(name):
             continue
         origins = change.ops.o.getFileOrigins(plugin['name'])
-        if not isinstance(origins,(list,tuple)) or {item.casefold() for item in origins} != {name.casefold()}:
+        if not isinstance(origins,(list,tuple)) or set(map(windows_name_key, origins)) != {windows_name_key(name)}:
             raise ValueError('Alternate plugin providers prevent safe removal: ' + plugin['name'])
         if plugin_filename_key(plugin['name']) in primary:
             raise ValueError('Primary game plugins cannot be removed')
@@ -704,50 +719,48 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
             if reporter is not None:
                 reporter(phase)
 
-        _fields(params, {'mod','acknowledge_shared_folder'})
+        recovery = {'payload_backup_created': False, 'restoring_mod_files_requires_user_backup': True}
+        change.progress.update(recovery)
+        _fields(params, {'mod', 'acknowledge_shared_folder', 'expected_removal_scope'})
         if params.get('acknowledge_shared_folder') is not True:
             raise ValueError('Removing a mod affects every profile. Explicitly acknowledge_shared_folder=true.')
-        mod = ops.mod(params['mod'], writable=True)
-        if mod.isSeparator():
-            raise ValueError('Use remove_empty_separator for a separator')
-        name = mod.name()
-        root = Path(mod.absolutePath())
-        if root.resolve() == Path(ops.o.modsPath()).resolve():
-            raise ValueError('Removal target is the shared Mods root')
+        ops.check_removal_policy()
+        name = params['mod']
+        scope = capture_removal_scope(ops, name)
+        if params.get('expected_removal_scope') != scope['revision']:
+            raise ValueError('Removal scope changed or was not supplied. Review mod_profile_usage before removing.')
+        root = Path(scope['path'])
+        identity = scope['directory_identity']
         plan = _removal_plan(change, name)
         saved = ModListPersistence(ops.o, ops.wait_until)
         PluginPersistence(ops.o, ops.m, ops.wait_until)
-        change.step('preserve-removal-folder')
-        report('preserving-removal-backup')
-        evidence = ops.archive_verifier.run(prepare_removal_backup, root, change.backup, name, change.context)
-        copy = change.backup / 'removed-mod'
-        change.guard(unchanged=True)
-        mod = ops.mod(name, writable=True)
-        if mod.name() != name or Path(mod.absolutePath()) != root or mod.isSeparator():
-            raise ValueError('Removal target changed before native removal')
-        report('rechecking-removal-backup')
-        profile_refusal = None
-
-        def recheck_profile():
-            nonlocal profile_refusal
-            try:
-                check_saved_profile()
-            except Exception as error:
-                # The profile may refuse the operation while the removal copy
-                # still verifies. Finish the watched file checks for recovery.
-                profile_refusal = error
-
-        confirm_removal_backup(root, change.backup, evidence, check_saved_profile=recheck_profile)
-        change.progress.update(mod_files_backup=str(copy), removal_backup_verified=True)
-        if profile_refusal is not None:
-            raise profile_refusal
-        change.guard_context()
-        report('removing-mod')
-        change.step('native-remove', mutating=True)
-        removed = ops.o.modList().removeMod(mod)
+        write_json(change.backup / 'removal-intent.json', {'schema': 1, 'action': 'remove_mod',
+                                                          'scope': scope, **recovery})
+        change.step('validate-removal-target')
+        report('validating-removal-target')
+        with observe_removal_target(root, identity) as verify_current:
+            evidence = ops.archive_verifier.run(validate_removal_target, root, identity)
+            change.guard(unchanged=True)
+            check_saved_profile()
+            change.guard_context()
+            current_scope = capture_removal_scope(ops, name)
+            if current_scope != scope:
+                raise ValueError('Removal scope changed before native removal; review mod_profile_usage again')
+            mod = ops.mod(name, writable=True)
+            if mod.name() != name or Path(mod.absolutePath()) != root or mod.isSeparator():
+                raise ValueError('Removal target changed before native removal')
+            mods = ops.o.modList()
+            report('removing-mod')
+            change.step('native-remove')
+            ops.check_removal_policy()
+            verify_current(evidence)
+            # Only native removal can change state. Checks above may refuse
+            # permission or a scope change without changing any mod files.
+            change.progress['changes_may_have_occurred'] = True
+            removed = mods.removeMod(mod)
         change.completed(native_remove_returned=bool(removed),mod=name)
         if not removed:
-            raise RuntimeError('MO2 did not confirm mod removal; inspect the retained recovery copy')
+            raise RuntimeError('MO2 did not confirm mod removal; inspect the folder and saved state before retrying')
         change.guard_context()
         change.step('refresh-after-native-remove')
         report('refreshing-after-removal')
@@ -757,8 +770,15 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
         report('verifying-removal-saved-state')
         def check():
             current = change.guard()
-            if any(item['name'].casefold()==name.casefold() for item in current['mods']) or root.exists():
+            key = windows_name_key(name)
+            if any(windows_name_key(item['name']) == key for item in current['mods']):
                 raise RuntimeError('Removed mod is still present')
+            try:
+                root.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise RuntimeError('Removed mod folder is still present')
             if _facts(comparison_mods(ops,current['mods'])) != plan['mods']:
                 raise RuntimeError('Other mod identity, order or enabled state changed during removal')
             if _facts(current['plugins'],provider_mods=comparison_mods(ops,current['mods']),resolver=ops.o.resolvePath) != plan['plugins']:
@@ -783,8 +803,8 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
             matches, reason = plugin_save.saved_matches(plan['order'], plan['states'])
         if not matches:
             raise RuntimeError('Saved plugin state changed while verifying removal: ' + reason)
-        return {'removed':True,'name':name,'mod_files_backup':str(copy),
-                'removal_backup_verified':True,'removed_plugins':plan['removed_plugins'],
+        return {'removed': True, 'name': name, 'removed_plugins': plan['removed_plugins'],
+                **recovery, 'approved_removal_scope': scope['revision'],
                 **persistence,**mod_save,
                 'verified_files':persistence['verified_files']+['modlist.txt'],
-                'scope':'Removed from shared Mods folder; every profile is affected'}
+                'scope': 'Shared Mods folder. Recovery records preserve profile state only.'}

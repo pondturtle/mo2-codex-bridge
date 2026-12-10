@@ -607,7 +607,8 @@ class NexusDownloads:
             except Exception:
                 return recheck("unverified", "The existing-archive check could not be completed.")
             if result["status"] != "verified":
-                return dict(public, **{name: value for name, value in result.items() if not name.startswith("_")},
+                response = pending if result["status"] == "unverified" else public
+                return dict(response, **{name: value for name, value in result.items() if not name.startswith("_")},
                             archive_timings_ms=timings)
             return dict(public, status="verified", archive=dict(result["archive"]),
                         archive_timings_ms=timings,

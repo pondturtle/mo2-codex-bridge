@@ -27,13 +27,15 @@ _UNSPECIFIED = object()
 REQUIRED = {'__init__.py', 'common.py', 'dialogs.py', 'operations.py', 'persistence.py', 'plugin.py', 'transport.py',
             'session_file.py', 'conflict_scan.py',
             'config_recovery.py', 'mod_persistence.py', 'order_recovery.py', 'configuration_encoding.py',
-            'managed_operations.py', 'removal_backup.py', 'job_store.py', 'running_apps.py', 'steam_bootstrap.py', 'launch_command.py',
+            'managed_operations.py', 'removal_target.py', 'job_store.py', 'running_apps.py', 'steam_bootstrap.py', 'launch_command.py',
             'archive_worker.py', 'log_diagnostics.py',
             'native_backups.py', 'profile_usage.py', 'optional_plugin_preview.py', 'replacement_preview.py', 'nexus_links.py', 'nexus_catalog.py',
             'nexus_native.py', 'nexus_archive.py', 'nexus_downloads.py', 'nexus_file_identity.py',
             'mod_change_previews.py', 'mod_placement.py', 'planned_profile_state.py',
             'mod_rename.py', 'native_rename_model.py', 'staged_payload.py', 'staged_recovery.py',
-            'staged_resume.py', 'recovery_history.py', 'profile_state_diff.py', 'disk_work.py'}
+            'staged_resume.py', 'recovery_history.py', 'recovery_storage.py', 'recovery_retention.py',
+            'recovery_retention_policy.py', 'recovery_retention_ledger.py', 'recovery_saved_profile.py', 'audit_log.py',
+            'profile_state_diff.py', 'disk_work.py'}
 
 
 class SetupInstallError(RuntimeError):

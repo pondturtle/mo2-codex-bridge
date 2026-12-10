@@ -44,10 +44,10 @@ def _directory_stamp(path):
 
 
 class _TreeWatch:
-    def __init__(self, path, *, changes=_TREE_CHANGES):
+    def __init__(self, path, *, changes=_TREE_CHANGES, subtree=True):
         self._handle = None
         self._kernel = _notifications()
-        self._handle = self._kernel.FindFirstChangeNotificationW('\\\\?\\' + str(path), True, changes)
+        self._handle = self._kernel.FindFirstChangeNotificationW('\\\\?\\' + str(path), subtree, changes)
         if self._handle in (None, _INVALID_HANDLE):
             self._handle = None
             raise ctypes.WinError(ctypes.get_last_error())
@@ -81,8 +81,8 @@ class ConflictScanChanged(ValueError):
 
 
 class _ConflictScan:
-    def __init__(self, root, scope, expires):
-        self.root, self.scope, self.expires = root, scope, expires
+    def __init__(self, name, root, scope, expires):
+        self.name, self.root, self.scope, self.expires = name, root, scope, expires
         self.token = secrets.token_hex(16)
         self.watch = None
         try:
@@ -96,10 +96,27 @@ class _ConflictScan:
     def _reset_walk(self):
         self.position = 0
         self.walked_entries = 0
+        self.entry_limit_reached = False
         self.buffered_file = None
         self.warnings = []
         self.warnings_truncated = False
         self.walk = self._entries()
+
+    def _scan_directory(self, folder):
+        directories, files = [], []
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                self.walked_entries += 1
+                if self.walked_entries > _MAX_RETAINED_ENTRIES:
+                    self.entry_limit_reached = True
+                    return None
+                try:
+                    is_directory = entry.is_dir()
+                except OSError:
+                    # Preserve os.walk's treatment of a failed classification.
+                    is_directory = False
+                (directories if is_directory else files).append(entry.name)
+        return directories, files
 
     def _entries(self):
         def skipped_directory(directory, reason):
@@ -109,28 +126,39 @@ class _ConflictScan:
             else:
                 self.warnings_truncated = True
 
-        def walk_error(error):
-            directory = Path(error.filename) if error.filename is not None else self.root
-            skipped_directory(directory, 'Directory could not be enumerated')
-
-        for folder, dirs, names in os.walk(self.root, followlinks=False, onerror=walk_error):
-            self.walked_entries += len(dirs) + len(names)
-            safe_dirs = []
-            for name in sorted(dirs):
-                directory = Path(folder) / name
-                try:
-                    linked = directory.is_symlink() or directory.is_junction()
-                except OSError:
-                    skipped_directory(directory, 'Directory path is unavailable')
-                    continue
-                if linked:
+        def plain_directory(directory):
+            try:
+                if directory.is_symlink() or directory.is_junction():
                     skipped_directory(directory, 'Linked directory was skipped')
-                else:
-                    safe_dirs.append(name)
-            dirs[:] = safe_dirs
-            for filename in sorted(names):
+                    return False
+            except OSError:
+                skipped_directory(directory, 'Directory path is unavailable')
+                return False
+            return True
+
+        pending = [self.root]
+        while pending:
+            folder = pending.pop()
+            # A queued child can change while a caller is between pages.
+            if folder != self.root and not plain_directory(folder):
+                continue
+            try:
+                listing = self._scan_directory(folder)
+            except OSError:
+                skipped_directory(folder, 'Directory could not be enumerated')
+                continue
+            if listing is None:
+                return
+            dirs, names = listing
+            dirs.sort()
+            children = (folder / name for name in dirs)
+            safe_dirs = [child for child in children if plain_directory(child)]
+            pending.extend(reversed(safe_dirs))
+            # The scandir handle is closed before any result can pause the walk.
+            names.sort()
+            for filename in names:
                 if filename.lower() != 'meta.ini' and not filename.endswith('.mohidden'):
-                    yield (Path(folder) / filename).relative_to(self.root).as_posix()
+                    yield (folder / filename).relative_to(self.root).as_posix()
 
     def current(self, scope):
         if self.scope != scope:
@@ -170,53 +198,59 @@ class _ConflictScan:
 
 
 class ConflictScans:
-    """Keep a few in-memory cursors. The legacy offset can also be used alone."""
+    """Bound independent continuations and keep one legacy offset cursor per mod."""
 
     def __init__(self):
         self._scans = {}
+        self._legacy = {}
 
     def close(self):
         for scan in self._scans.values():
             scan.close()
         self._scans.clear()
+        self._legacy.clear()
 
-    def _drop(self, name):
-        scan = self._scans.pop(name, None)
+    def _drop(self, token):
+        scan = self._scans.pop(token, None)
         if scan is not None:
+            if self._legacy.get(scan.name) == token:
+                del self._legacy[scan.name]
             scan.close()
 
     def get(self, name, root, scope, offset, token):
         now = time.monotonic()
-        scan = self._scans.get(name)
-        if token is not None and (scan is None or scan.token != token):
+        scan_id = token if token is not None else (self._legacy.get(name) if offset else None)
+        scan = self._scans.get(scan_id)
+        if token is not None and (scan is None or scan.name != name):
             raise ConflictScanChanged('The conflict scan is unavailable')
+        for expired in [key for key, entry in self._scans.items() if entry.expires <= now]:
+            self._drop(expired)
         if scan is not None:
-            if not offset and token is None:
-                self._drop(name)
-            elif scan.expires <= now or scan.root != root or not scan.current(scope):
-                self._drop(name)
+            if scan.expires <= now or scan.root != root or not scan.current(scope):
+                self._drop(scan.token)
                 raise ConflictScanChanged('The conflict scan changed or expired')
-            else:
-                return scan
-        for old in [old for old, entry in self._scans.items() if entry.expires <= now]:
-            self._drop(old)
-        return _ConflictScan(root, scope, now + _SCAN_TTL_SECONDS)
+            return scan
+        # A new first page owns the next tokenless request. Earlier explicit
+        # tokens stay valid until their own invalidation, expiry, or eviction.
+        self._legacy.pop(name, None)
+        return _ConflictScan(name, root, scope, now + _SCAN_TTL_SECONDS)
 
-    def finish(self, name, scan, scope, next_offset):
+    def finish(self, scan, scope, next_offset):
         if not scan.current(scope):
-            self.discard(name, scan)
+            self.discard(scan)
             raise ConflictScanChanged('Files or the MO2 profile changed during the conflict scan')
-        if (next_offset is None or scan.watch is None
-                or scan.walked_entries > _MAX_RETAINED_ENTRIES):
-            self.discard(name, scan)
+        if next_offset is None or scan.watch is None:
+            self.discard(scan)
             return None
-        self._scans.pop(name, None)
+        if self._scans.pop(scan.token, None) is None:
+            self._legacy[scan.name] = scan.token
         if len(self._scans) >= _MAX_SCANS:
             self._drop(next(iter(self._scans)))
-        self._scans[name] = scan
+        self._scans[scan.token] = scan
         return scan.token
 
-    def discard(self, name, scan):
-        if self._scans.get(name) is scan:
-            self._scans.pop(name)
+    def discard(self, scan):
+        if self._scans.get(scan.token) is scan:
+            self._drop(scan.token)
+            return
         scan.close()

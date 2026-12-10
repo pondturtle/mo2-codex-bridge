@@ -444,7 +444,7 @@ class SetupSafetyTests(unittest.TestCase):
     def test_missing_new_critical_helper_refused_before_any_component_change(self):
         expected = self.legacy()
         for module in ('managed_operations.py', 'session_file.py', 'conflict_scan.py',
-                       'removal_backup.py', 'nexus_file_identity.py'):
+                       'removal_target.py', 'nexus_file_identity.py'):
             with self.subTest(module=module):
                 path = self.package / module
                 contents = path.read_bytes()

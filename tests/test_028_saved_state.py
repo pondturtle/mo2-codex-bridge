@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from mo2_codex_bridge import managed_operations
 from mo2_codex_bridge.planned_profile_state import PROFILE_FILES
+from mo2_codex_bridge.profile_usage import capture_removal_scope
 from test_operation_fixes import OperationFixture
 
 
@@ -13,6 +14,7 @@ class ManagedSavedStateTests(OperationFixture):
     def setUp(self):
         super().setUp()
         self.make_disposable()
+        self.removal_scope = capture_removal_scope(self.ops, 'Disposable')['revision']
         self.profile = self.root / 'profile'
         self.backups = self.ops.data / 'backups'
 
@@ -38,7 +40,8 @@ class ManagedSavedStateTests(OperationFixture):
             return self.install_change(active=False)
         if action == 'update_archive':
             return self.change(action, mod='B', archive=str(self.archive), name='Updated', activate_update=True)
-        return self.change(action, mod='Disposable', acknowledge_shared_folder=True)
+        return self.change(action, mod='Disposable', acknowledge_shared_folder=True,
+                           expected_removal_scope=self.removal_scope)
 
     def assert_preflight_refusal(self, action, reason):
         with (patch.object(self.organizer.ml, 'removeMod', wraps=self.organizer.ml.removeMod) as remove,
@@ -91,43 +94,37 @@ class ManagedSavedStateTests(OperationFixture):
 
     def test_install_and_update_recheck_after_archive_work_without_overwriting_later_edit(self):
         before = self.read_lists()
-        hash_archive = self.ops.archive_verifier.hash
+        write_json = managed_operations.write_json
         for action in ('install_archive', 'update_archive'):
             with self.subTest(action=action):
-                calls = []
-
-                def hash_and_edit(path, **kwargs):
-                    result = hash_archive(path, **kwargs)
-                    calls.append(path)
-                    if len(calls) == 2:
+                def write_and_edit(path, data):
+                    write_json(path, data)
+                    # The plan is recorded after archive preparation in both the pinned and fallback paths.
+                    if path.name == 'archive-install-plan.json':
                         self.edit_saved_choice('plugins.txt')
-                    return result
 
-                with patch.object(self.ops.archive_verifier, 'hash', side_effect=hash_and_edit):
+                with patch.object(managed_operations, 'write_json', side_effect=write_and_edit):
                     failure = self.assert_preflight_refusal(action, 'saved_profile_changed_before_native_write')
-                self.assertEqual(len(calls), 2)
                 self.assertEqual(self.read_lists(self.backups / failure['backup_id'] / 'saved-profile'), before)
                 self.assertEqual((self.profile / 'plugins.txt').read_bytes(),
                                  self.disabled_choice(before['plugins.txt'], 'plugins.txt'))
                 (self.profile / 'plugins.txt').write_bytes(before['plugins.txt'])
 
-    def test_remove_rechecks_after_confirming_its_file_backup(self):
+    def test_remove_rechecks_saved_lists_after_target_verification(self):
         before = self.read_lists()
-        confirm = managed_operations.confirm_removal_backup
+        run = self.ops.archive_verifier.run
 
-        def confirm_and_edit(*args, check_saved_profile):
-            def edit_and_check():
-                self.edit_saved_choice('modlist.txt')
-                check_saved_profile()
+        def verify_and_edit(*args, **kwargs):
+            result = run(*args, **kwargs)
+            self.edit_saved_choice('modlist.txt')
+            return result
 
-            confirm(*args, check_saved_profile=edit_and_check)
-
-        with patch.object(managed_operations, 'confirm_removal_backup', side_effect=confirm_and_edit):
+        with patch.object(self.ops.archive_verifier, 'run', side_effect=verify_and_edit):
             failure = self.assert_preflight_refusal('remove_mod', 'saved_profile_changed_before_native_write')
         backup = self.backups / failure['backup_id']
-        self.assertTrue(failure['recovery_details']['removal_backup_verified'])
+        self.assertFalse(failure['recovery_details']['payload_backup_created'])
         self.assertEqual(self.read_lists(backup / 'saved-profile'), before)
-        self.assertTrue((backup / 'removed-mod/options.ini').is_file())
+        self.assertFalse((backup / 'removed-mod').exists())
         self.assertEqual((self.profile / 'modlist.txt').read_bytes(), self.disabled_choice(before['modlist.txt'], 'modlist.txt'))
 
     @unittest.skipUnless(os.name == 'nt', 'Windows removal change notifications')
@@ -154,9 +151,9 @@ class ManagedSavedStateTests(OperationFixture):
         remove.assert_not_called()
         self.assertEqual(len(seen), 2)
         self.assertFalse(caught.exception.bridge_failure['changes_may_have_occurred'])
-        self.assertNotIn('removal_backup_verified', caught.exception.bridge_failure['recovery_details'])
+        self.assertFalse(caught.exception.bridge_failure['recovery_details']['payload_backup_created'])
         backup = self.backups / caught.exception.bridge_failure['backup_id']
-        self.assertEqual((backup / 'removed-mod/options.ini').read_bytes(), original)
+        self.assertFalse((backup / 'removed-mod').exists())
         self.assertEqual(source.read_bytes(), later)
         self.assertEqual(self.read_lists(), before)
 
@@ -165,6 +162,8 @@ class ManagedSavedStateTests(OperationFixture):
                                    ('remove_mod', 'removed')):
             with self.subTest(action=action):
                 before = self.read_lists()
+                if action == 'remove_mod':
+                    self.removal_scope = capture_removal_scope(self.ops, 'Disposable')['revision']
                 result = self.execute(action)
                 self.assertTrue(result[result_key])
                 self.assertEqual(self.read_lists(self.backups / result['backup_id'] / 'saved-profile'), before)
@@ -215,7 +214,7 @@ class ManagedSavedStateTests(OperationFixture):
         self.assertEqual(self.read_lists(other), before_other)
         self.assertFalse(self.backups.exists())
 
-    def test_failed_byte_copy_to_backup_never_calls_native_removal(self):
+    def test_failed_saved_profile_copy_never_calls_native_removal(self):
         before = self.read_lists()
         with (patch('mo2_codex_bridge.operations.keep_profile_files', side_effect=OSError('Fixture backup failure')),
               patch.object(self.organizer.ml, 'removeMod', wraps=self.organizer.ml.removeMod) as remove,

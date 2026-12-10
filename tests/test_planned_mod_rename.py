@@ -172,6 +172,44 @@ class PlannedModRenameTests(unittest.TestCase):
             for name, data in before.items()
         })
 
+    def test_newest_version_refresh_after_preview_keeps_rename_plan_valid(self):
+        plan = self.preview()
+        self.ml.mods['B'].newestVersion = lambda: SimpleNamespace(displayString=lambda: '2.0')
+        with patch(self.native_target, side_effect=self.fake_native_rename) as native:
+            applied = self.apply(plan)
+        native.assert_called_once_with(self.organizer, self.old_name, self.new_name)
+        self.assertTrue(applied['changed'])
+        self.assertIn(b'-A Updated\r\n', (self.secondary / 'modlist.txt').read_bytes())
+
+    def test_newest_version_refresh_during_native_rename_does_not_trigger_uncertain_result(self):
+        plan = self.preview()
+        def rename_with_notice(*args):
+            result = self.fake_native_rename(*args)
+            self.ml.mods[self.new_name].newestVersion = lambda: SimpleNamespace(displayString=lambda: '3.0')
+            return result
+
+        with patch(self.native_target, side_effect=rename_with_notice) as native:
+            applied = self.apply(plan)
+        native.assert_called_once_with(self.organizer, self.old_name, self.new_name)
+        self.assertTrue(applied['changed'])
+        self.assertTrue(self.destination.is_dir())
+        self.assertFalse(self.original.exists())
+        self.assertIn(b'-A Updated\r\n', (self.secondary / 'modlist.txt').read_bytes())
+
+    def test_installed_version_change_after_native_rename_preserves_uncertain_receipt(self):
+        plan = self.preview()
+
+        def rename_with_version_change(*args):
+            result = self.fake_native_rename(*args)
+            self.ml.mods[self.new_name].version = lambda: SimpleNamespace(displayString=lambda: '3.0')
+            return result
+
+        with (patch(self.native_target, side_effect=rename_with_version_change) as native,
+              self.assertRaisesRegex(RuntimeError, 'differs after the native rename') as failed):
+            self.apply(plan)
+        native.assert_called_once_with(self.organizer, self.old_name, self.new_name)
+        self.assert_uncertain_result(failed.exception)
+
     def test_rename_requires_explicit_shared_folder_acknowledgement(self):
         plan = self.preview()
         before = self.file_bytes(self.profiles)

@@ -8,7 +8,6 @@ from unittest import mock
 
 import test_bridge
 from mo2_codex_bridge import managed_operations as managed
-from mo2_codex_bridge import removal_backup
 from mo2_codex_bridge.configuration_encoding import encode_configuration
 from mo2_codex_bridge.common import digest
 
@@ -363,14 +362,16 @@ class RemovalPersistenceTests(OperationFixture):
         folder,baseline=self.make_disposable()
         result=self.change('remove_mod',mod='Disposable',acknowledge_shared_folder=True)
         self.assertFalse(folder.exists())
-        self.assertTrue(result['persisted'] and result['modlist_persisted'] and result['removal_backup_verified'])
+        self.assertTrue(result['persisted'] and result['modlist_persisted'])
+        self.assertIs(result['payload_backup_created'], False)
         self.assertEqual(result['removed_plugins'],['owned.esp'])
-        backup=Path(result['mod_files_backup'])
-        self.assertEqual((backup/'options.ini').read_bytes(),b'irreplaceable disposable bytes')
+        backup=self.ops.data/'backups'/result['backup_id']
+        self.assertIn(b'+Disposable', (backup/'saved-profile/modlist.txt').read_bytes())
+        self.assertFalse((backup/'removed-mod').exists())
         for name,data in baseline.items(): self.assertEqual((self.root/'profile'/name).read_bytes(),data)
         self.assertEqual(self.organizer.pl.order,['Master.esm','Child.esp'])
 
-    def test_active_dependent_refuses_before_folder_copy_or_native_remove(self):
+    def test_active_dependent_refuses_before_native_remove(self):
         folder,_=self.make_disposable()
         self.registry['A']['Child.esp']['masters']=['Master.esm','Owned.esp']
         self.refresh()
@@ -389,20 +390,7 @@ class RemovalPersistenceTests(OperationFixture):
             self.change('remove_mod',mod='Disposable',acknowledge_shared_folder=True)
         self.assertTrue(folder.exists())
 
-    def test_corrupt_folder_copy_refuses_without_removing_original(self):
-        folder,_=self.make_disposable()
-        real=removal_backup._copy_file
-        def corrupt(src,dst,*args):
-            real(src,dst,*args)
-            if src == folder / 'options.ini':
-                dst.write_bytes(b'X' * dst.stat().st_size)
-        with mock.patch.object(removal_backup,'_copy_file',side_effect=corrupt):
-            with self.assertRaisesRegex(ValueError,'copied removal file did not verify') as caught:
-                self.change('remove_mod',mod='Disposable',acknowledge_shared_folder=True)
-        self.assertTrue(folder.exists())
-        self.assertFalse(caught.exception.bridge_failure['changes_may_have_occurred'])
-
-    def test_tool_start_after_backup_blocks_native_remove(self):
+    def test_tool_start_after_target_verification_blocks_native_remove(self):
         folder,_=self.make_disposable()
         real=self.ops.archive_verifier.run
         def starts(*args,**kwargs):
@@ -414,8 +402,9 @@ class RemovalPersistenceTests(OperationFixture):
                 self.change('remove_mod',mod='Disposable',acknowledge_shared_folder=True)
         self.assertTrue(folder.exists())
 
-    def test_native_failure_after_removal_keeps_verified_complete_copy(self):
+    def test_native_failure_after_removal_keeps_original_profile_records(self):
         folder,_=self.make_disposable()
+        original=(self.root/'profile/modlist.txt').read_bytes()
         real=self.organizer.ml.removeMod
         def remove_then_fail(mod):
             real(mod)
@@ -425,8 +414,12 @@ class RemovalPersistenceTests(OperationFixture):
                 self.change('remove_mod',mod='Disposable',acknowledge_shared_folder=True)
         self.assertFalse(folder.exists())
         details=caught.exception.bridge_failure['recovery_details']
-        self.assertTrue(details['changes_may_have_occurred'] and details['removal_backup_verified'])
-        self.assertEqual((Path(details['mod_files_backup'])/'options.ini').read_bytes(),b'irreplaceable disposable bytes')
+        self.assertTrue(details['changes_may_have_occurred'])
+        self.assertIs(details['restoring_mod_files_requires_user_backup'], True)
+        self.assertIs(details['payload_backup_created'], False)
+        backup=self.ops.data/'backups'/details['backup_id']
+        self.assertEqual((backup/'saved-profile/modlist.txt').read_bytes(),original)
+        self.assertFalse((backup/'removed-mod').exists())
 
     def test_save_signal_failure_reports_partial_removal_without_rollback(self):
         folder,_=self.make_disposable()
@@ -437,7 +430,8 @@ class RemovalPersistenceTests(OperationFixture):
         details=caught.exception.bridge_failure['recovery_details']
         self.assertTrue(details['changes_may_have_occurred'])
         self.assertFalse(details['automatic_rollback_attempted'])
-        self.assertTrue(Path(details['mod_files_backup']).is_dir())
+        self.assertTrue((self.ops.data/'backups'/details['backup_id']/'saved-profile/modlist.txt').is_file())
+        self.assertIs(details['restoring_mod_files_requires_user_backup'], True)
 
 
 class DiagnosticsPaginationTests(OperationFixture):

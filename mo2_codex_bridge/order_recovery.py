@@ -11,7 +11,7 @@ import ntpath
 from pathlib import Path
 
 from .common import contained_path, digest
-from .plugin_identity import plugin_filename_key
+from .plugin_identity import plugin_filename_key, windows_name_key
 
 PLUGIN_SUFFIXES = {'.esp', '.esm', '.esl'}
 SKYRIM_SE_FULL_PLUGIN_LIMIT = 254
@@ -78,7 +78,7 @@ def _same_context(saved, current):
         raise ValueError('The backup belongs to another profile, root or MO2 instance')
 
 
-def _named(items, label, *, key_for=str.casefold):
+def _named(items, label, *, key_for=windows_name_key):
     if not isinstance(items, list):
         raise ValueError('Invalid ' + label + ' inventory')
     result = {}
@@ -143,7 +143,7 @@ def _plugin_fingerprint(plugins, *, headers_only=False):
             raise ValueError('Current plugin provider information is unavailable: ' + item['name'])
         if type(item.get('master')) is not bool or type(item.get('light')) is not bool:
             raise ValueError('Current plugin header flags are unavailable: ' + item['name'])
-        fact = {'name': plugin_filename_key(item['name']), 'origin': item['origin'].casefold(),
+        fact = {'name': plugin_filename_key(item['name']), 'origin': windows_name_key(item['origin']),
                 'masters': list(map(plugin_filename_key, masters)),
                 'master': item['master'], 'light': item['light']}
         if not headers_only:
@@ -224,8 +224,8 @@ def _provider_evidence(plugins, plugin_origins):
             raise ValueError('Plugin provider proof is unavailable: ' + item['name']) from error
         if not isinstance(origins, (list, tuple)) or any(not isinstance(n, str) or not n for n in origins):
             raise ValueError('Plugin provider proof is unavailable: ' + item['name'])
-        keys = {name.casefold() for name in origins}
-        if len(keys) != 1 or item['origin'].casefold() not in keys:
+        keys = set(map(windows_name_key, origins))
+        if len(keys) != 1 or windows_name_key(item['origin']) not in keys:
             raise ValueError('Ambiguous plugin providers prevent safe mod priority recovery: ' + item['name'])
         result[plugin_filename_key(item['name'])] = sorted(keys)
     return result
@@ -274,7 +274,7 @@ def build_restore_plan(before, current, primary_plugins, *, plugin_origins=None,
     model_order = [mod['name'] for mod in _ordered(mods, 'mod')]
     moves = []
     for old in managed:
-        name = mods[old['name'].casefold()]['name']
+        name = mods[windows_name_key(old['name'])]['name']
         priority = old['priority']
         if not 0 <= priority < len(model_order):
             raise ValueError('Backup mod priority is not available: ' + name)
@@ -301,7 +301,7 @@ def build_restore_plan(before, current, primary_plugins, *, plugin_origins=None,
             if files:
                 raise ValueError('Plugin-bearing mod enabled-state recovery needs prospective headers; no changes made: ' + mod['name'])
             # Even a claimed plugin-free proof must agree with the current model.
-            if any(item['origin'].casefold() == key for item in plugins.values()):
+            if any(windows_name_key(item['origin']) == key for item in plugins.values()):
                 raise ValueError('Mod plugin inventory disagrees with visible providers: ' + mod['name'])
             changed_states.append((mod['name'], desired))
             if key not in old_mods and not desired:
@@ -352,7 +352,7 @@ def revalidate_restore_plan(plan, current, *, plugin_origins=None, primary_plugi
     if [item['name'] for item in _ordered(mods, 'mod')] != plan['mod_order']:
         raise ValueError('MO2 did not apply the planned complete mod order')
     for name, active in plan['target_mod_active'].items():
-        if mods[name.casefold()]['active'] != active:
+        if mods[windows_name_key(name)]['active'] != active:
             raise ValueError('MO2 did not apply the planned mod enabled state: ' + name)
     plugins = _named(current.get('plugins'), 'plugin', key_for=plugin_filename_key)
     plugin_order = [item['name'] for item in _ordered(plugins, 'plugin')]

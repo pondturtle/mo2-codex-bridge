@@ -6,7 +6,7 @@ import re
 import stat
 from pathlib import Path
 
-from .common import safe_name, write_json
+from .common import mod_rows_without_version_notices, safe_name, write_json
 from .mod_change_previews import ModChangePlan
 from .mod_placement import checked_mod_folder, ordered_mods, require_same_context
 from .native_rename_model import rename_in_mod_model
@@ -14,6 +14,7 @@ from .planned_profile_state import (
     PROFILE_FILES, check_saved_plugins, expected_modlist, keep_profile_files,
     modlist_rows, profile_file_hashes, read_profile_files,
 )
+from .plugin_identity import plugin_filename_key, windows_name_key
 from .profile_usage import (
     MAX_PROFILES, MAX_PROFILE_ENTRIES, MAX_TOTAL_BYTES, _aliases, _bounded, _lexical,
     _plain_name, _read_saved, _safe_stat, _signature,
@@ -26,8 +27,8 @@ PGLITE_RULES = 'SKSE/Plugins/PGLite/modrules.json'
 
 def checked_destination(ops, folder, name, new_name):
     new_name = safe_name(new_name)
-    key = new_name.casefold()
-    if name.casefold() == key:
+    key = windows_name_key(new_name)
+    if windows_name_key(name) == key:
         raise ValueError('Use a distinct mod name; case-only renames are unavailable')
     first_component = new_name.split('.')[0].rstrip().upper()
     if (' '.join(new_name.split()) != new_name or key == 'overwrite'
@@ -41,7 +42,7 @@ def checked_destination(ops, folder, name, new_name):
     names = _bounded(ops.o.modList().allMods(), MAX_RENAME_ENTRIES, 'Native mod inventory')
     if not all(isinstance(entry, str) for entry in names):
         raise ValueError('Unknown mod inventory identity')
-    if any(entry.casefold() == key for entry in names):
+    if any(windows_name_key(entry) == key for entry in names):
         raise ValueError('The new mod name is already in use')
     try:
         destination.lstat()
@@ -109,13 +110,13 @@ def read_profiles(before):
         entries = _bounded(stream, MAX_PROFILE_ENTRIES, 'Saved profile root')
     profiles, seen = {}, set()
     budget = [MAX_TOTAL_BYTES]
-    for entry in sorted(entries, key=lambda item: item.name.casefold()):
+    for entry in sorted(entries, key=lambda item: windows_name_key(item.name)):
         info = entry.stat(follow_symlinks=False)
         if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             raise ValueError('A linked profile entry prevents safe all-profile verification')
         if not stat.S_ISDIR(info.st_mode):
             continue
-        key = entry.name.casefold()
+        key = windows_name_key(entry.name)
         if len(profiles) >= MAX_PROFILES or key in seen or not _plain_name(entry.name):
             raise ValueError('Saved profile names are ambiguous or exceed the verification limit')
         seen.add(key)
@@ -137,10 +138,10 @@ def read_profiles(before):
 
 def planned_profile_rows(saved, name, new_name):
     rows = modlist_rows(saved)
-    old_key, new_key = name.casefold(), new_name.casefold()
+    old_key, new_key = windows_name_key(name), windows_name_key(new_name)
     aliases = _aliases(name) | _aliases(new_name)
     for marker, entry in rows:
-        key = entry.casefold()
+        key = windows_name_key(entry)
         if key == new_key or key in aliases or (key == old_key and (entry != name or marker == '*')):
             raise ValueError('A saved profile has an ambiguous or existing destination mod name')
     return [(marker, new_name if entry == name else entry) for marker, entry in rows]
@@ -188,9 +189,10 @@ def known_references(ops, name, new_name):
             rules = json.loads(data.decode('utf-8-sig'), object_pairs_hook=unique_rule_keys)
             if not isinstance(rules, dict):
                 raise ValueError('Invalid PGLite rule object')
+            old_key, new_key = windows_name_key(name), windows_name_key(new_name)
             current.update(status='checked', exact_old_name=name in rules,
-                           old_name_case_aliases=[key for key in rules if key != name and key.casefold() == name.casefold()],
-                           destination_name_in_use=any(key.casefold() == new_name.casefold() for key in rules))
+                           old_name_case_aliases=[key for key in rules if key != name and windows_name_key(key) == old_key],
+                           destination_name_in_use=any(windows_name_key(key) == new_key for key in rules))
             evidence = profile_file_hashes({'pglite_rules': data})['pglite_rules']
     except (OSError, ValueError):
         current['status'] = 'unknown'
@@ -242,9 +244,9 @@ def build_rename(ops, params, before):
     affected = [profile for profile, files in profiles.items()
                 if modlist_rows(files['modlist.txt']) != expected[profile]]
     contents = mod_tree(folder, destination)
-    root_files = {item.casefold(): item for item, details in contents.items()
+    root_files = {plugin_filename_key(item): item for item, details in contents.items()
                   if '/' not in item and details['type'] == 'file'}
-    owned = {plugin['name']: root_files.get(plugin['name'].casefold())
+    owned = {plugin['name']: root_files.get(plugin_filename_key(plugin['name']))
              for plugin in before['plugins'] if plugin['origin'] == name}
     if any(relative is None for relative in owned.values()):
         raise ValueError('Some plugin files attributed to the mod are unavailable for verification')
@@ -263,8 +265,10 @@ def build_rename(ops, params, before):
         'profiles': {profile: profile_file_hashes(files) for profile, files in profiles.items()},
         'folder_identity': folder_identity, 'folder_manifest': contents, 'reference_hash': reference_hash,
     }
-    expected_mods = [{**row, 'name': new_name, 'display_name': new_name, 'path': _lexical(destination)}
-                     if row['name'] == name else row for row in mods]
+    expected_mods = mod_rows_without_version_notices([
+        {**row, 'name': new_name, 'display_name': new_name, 'path': _lexical(destination)}
+        if row['name'] == name else row for row in mods
+    ])
     expected_plugins = [{**row, 'origin': new_name} if row['origin'] == name else row
                         for row in before['plugins']]
 
@@ -316,7 +320,8 @@ def build_rename(ops, params, before):
                         if row['name'] in owned and row['origin'] == name else row
                         for row in observed_plugins
                     ]
-                if observed_mods != expected_mods or observed_plugins != expected_plugins:
+                if (mod_rows_without_version_notices(observed_mods) != expected_mods
+                        or observed_plugins != expected_plugins):
                     raise RuntimeError('Live mod order, activation or plugin state differs after the native rename')
                 if not allow_cached_origin:
                     verify_owned_plugins(ops, destination, new_name, owned)

@@ -1,4 +1,4 @@
-"""Publish and retire a bridge session under an installation-local lock."""
+"""Own a bridge data directory and publish installation-local sessions."""
 
 from contextlib import contextmanager
 import hmac
@@ -19,31 +19,52 @@ def _identity(info):
     return info.st_dev, info.st_ino
 
 
-@contextmanager
-def _session_lock(root):
-    # Keep the lock filename after process exit. Removing it could split the
-    # lock between a waiter with an open handle and the next publisher.
-    path = contained_path(root, 'session.lock')
+def _lock_file(root, name, unavailable):
+    # Keep lock filenames after close. Unlinking could let another descriptor
+    # lock an unrelated file at the same path.
+    path = contained_path(root, name)
     try:
         _identity(path.lstat())
     except FileNotFoundError:
         pass
-    with path.open('a+b') as stream:
-        if _identity(os.fstat(stream.fileno())) != _identity(path.lstat()):
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags, 0o600)  # Python descriptors are non-inheritable.
+    try:
+        if _identity(os.fstat(fd)) != _identity(path.lstat()):
             raise ValueError('Bridge session lock path changed while opening')
         try:
             if os.name == 'nt':
                 import msvcrt
 
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
 
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
-            raise RuntimeError('Bridge session is being updated by another instance') from error
-        yield  # Closing the OS handle releases the lock, including on process exit.
+            raise RuntimeError(unavailable) from error
+        if _identity(os.fstat(fd)) != _identity(path.lstat()):
+            raise ValueError('Bridge session lock path changed while acquiring ownership')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def acquire_bridge_owner(root):
+    """Reserve this data directory until the hosting MO2 process exits."""
+    # Keep a raw descriptor open for the process lifetime. Qt shutdown can
+    # return to an in-flight job's final audit or a cancelling backup worker.
+    return _lock_file(root, 'owner.lock', 'Another MO2 process owns this bridge data directory')
+
+
+@contextmanager
+def _session_lock(root):
+    fd = _lock_file(root, 'session.lock', 'Bridge session is being updated by another instance')
+    try:
+        yield
+    finally:
+        os.close(fd)
 
 
 def publish_session(root, record):

@@ -1,7 +1,7 @@
 {
-  "version": "0.3.0",
-  "display_version": "0.3",
-  "status": "Tested on disposable MO2 2.5.2. See README.md for known issues.",
+  "version": "0.3.6",
+  "display_version": "3.6",
+  "status": "Public release for MO2 2.5.2 on Windows.",
   "upstream": "https://github.com/shadowpendant69/mo2-codex-bridge",
   "upstream_base": "54f490224a1ceec53fc54e2a640ee8e8ec6cc202",
   "license": "MIT",
@@ -10,17 +10,16 @@
     "3.13.0",
     "3.15.2"
   ],
-  "offline_regression_tests": 1490,
+  "offline_regression_tests": 1637,
   "live_checks": [
-    "RC1: verified a no-op toggle without a backup and checked backup and saved-list consistency for a real toggle and restoration",
-    "RC1: found an exact staged recovery record on a later history page",
-    "RC1: resumed a verified staged update after restart and an unrelated version notice",
-    "RC1: deferred a rename preview during a tracked tool launch and returned a plan after verified exit"
+    "Verified removal permission and exact approval in disposable MO2.",
+    "Removed a test mod with only small recovery records and recovered its receipt after restart.",
+    "Verified legacy recovery data remained readable and protected."
   ],
   "changes": [
-    "Resume verified staged ZIP updates and page through recovery history",
-    "Strengthen saved-state, plugin order, and launch checks",
-    "Defer expensive reads or yield disk work to approved archive and recovery writes",
-    "Improve exact Nexus archive verification, connector diagnostics, and write job reporting"
+    "Use less disk space during removal and reduce avoidable disk work.",
+    "Give permanent mod removal its own off-by-default setting.",
+    "Show recovery storage and preview eligible cleanup.",
+    "Improve write recovery, Nexus archive checks, and conflict reporting."
   ]
 }

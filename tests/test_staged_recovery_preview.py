@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 import test_bridge
 from mo2_codex_bridge.archive_worker import ArchiveVerifier, archive_identity
-from mo2_codex_bridge.common import digest, write_json
+from mo2_codex_bridge.common import digest, legacy_snapshot_revision, write_json
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.nexus_archive import _root
 from mo2_codex_bridge.operations import WRITE_ACTIONS
@@ -37,6 +37,7 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         self.store = JobStore(self.ops.data)
         self.ops.recovery_job = self.store.get
         self.before = self.ops.snapshot()
+        self.before['revision'] = legacy_snapshot_revision(self.before)
         self.job = {'job_id': _JOB, 'status': 'running', 'action': _UPDATE, 'params': {}}
         self.store.reserve(self.job, mutation=True)
         self.backup = self.ops.data / 'backups' / _BACKUP
@@ -69,7 +70,7 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
                                   'replacement': replacement, 'activate_update': activate,
                                   'archive_sha256': self.source['sha256'],
                                   'original_identity': _root(Path(original['path']))[1],
-                                  'verified_revision': current['revision'],
+                                  'verified_revision': legacy_snapshot_revision(current),
                                   'state_sha256': stage_state_digest(current),
                                   'saved_profile_hashes': staged_profile_hashes(current),
                                   'proof': capture_staged_payload(self.archive, self.source, self.staged)})

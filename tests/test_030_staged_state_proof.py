@@ -8,7 +8,7 @@ import test_028_resume_claim as expiry
 import test_operation_fixes as fixtures
 import test_staged_update_resume as resume_fixtures
 from mo2_codex_bridge import operations, staged_resume
-from mo2_codex_bridge.common import write_json
+from mo2_codex_bridge.common import legacy_snapshot_revision, write_json
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.staged_recovery import RESUME_CLAIM, RESUME_JOURNAL, stage_state_digest
 
@@ -51,11 +51,11 @@ class StagedStateProofTests(fixtures.OperationFixture):
         fresh = self.preview()
         self.assertEqual(fresh['status'], 'verified_stage')
         self.assertEqual(checkpoint['state_proof_version'], 2)
-        self.assertNotEqual(fresh['expected_revision'], original_preview['expected_revision'])
+        self.assertEqual(fresh['expected_revision'], original_preview['expected_revision'])
         self.assertEqual(fresh['expected_revision'], self.ops.snapshot()['revision'])
         self.assertNotEqual(fresh['resume_token'], original_preview['resume_token'])
 
-        completed = self.request(fresh)
+        completed = self.request(original_preview)
         self.assertTrue(completed['update_activated'])
         self.assertTrue(completed['previous_mod_preserved'])
         self.assertTrue(self.ops.is_active('Replacement'))
@@ -70,25 +70,25 @@ class StagedStateProofTests(fixtures.OperationFixture):
 
     def test_fresh_inspection_cannot_reuse_old_token_with_new_revision(self):
         old = self.interrupted_stage()
-        self.metadata('A', '2.0')
-        before = self.ops.snapshot()
-        with self.assertRaisesRegex(ValueError, 'Profile or state changed'):
-            self.request(old, request_id='resume-stale-revision')
-        with self.assertRaises(ValueError) as stale:
-            self.request(old, request_id='resume-stale-token', expected_revision=before['revision'])
-        self.assertIn('approval does not match', str(stale.exception))
-        self.assertFalse(stale.exception.bridge_failure['changes_may_have_occurred'])
-        self.assertFalse((self.original_backup / RESUME_CLAIM).exists())
-        self.assert_no_activation(before)
-        self.assertEqual(self.preview()['status'], 'verified_stage')
+        with patch.object(operations, 'VERSION', 'fixture-next-version'):
+            before = self.ops.snapshot()
+            with self.assertRaisesRegex(ValueError, 'Profile or state changed'):
+                self.request(old, request_id='resume-stale-revision')
+            with self.assertRaises(ValueError) as stale:
+                self.request(old, request_id='resume-stale-token', expected_revision=before['revision'])
+            self.assertIn('approval does not match', str(stale.exception))
+            self.assertFalse(stale.exception.bridge_failure['changes_may_have_occurred'])
+            self.assertFalse((self.original_backup / RESUME_CLAIM).exists())
+            self.assert_no_activation(before)
+            self.assertEqual(self.preview()['status'], 'verified_stage')
 
-    def test_available_version_change_during_resume_planning_keeps_native_setters_untouched(self):
+    def test_participant_notice_change_during_resume_planning_keeps_native_setters_untouched(self):
         approved = self.interrupted_stage()
         plan = staged_resume._plan_update_activation
 
         def finish_plan_with_refreshed_metadata(*args):
             result = plan(*args)
-            self.metadata('A', '2.0')
+            self.metadata('B', '2.0')
             return result
 
         with (patch.object(staged_resume, '_plan_update_activation', side_effect=finish_plan_with_refreshed_metadata),
@@ -100,9 +100,37 @@ class StagedStateProofTests(fixtures.OperationFixture):
         priority.assert_not_called()
         self.assertFalse(refusal.exception.bridge_failure['changes_may_have_occurred'])
         self.assertFalse((self.original_backup / RESUME_CLAIM).exists())
-        fresh = self.preview()
-        self.assertEqual(fresh['status'], 'verified_stage')
-        self.assertNotEqual(fresh['expected_revision'], approved['expected_revision'])
+        self.assert_blocked('saved_stage_state_changed')
+
+    def test_unrelated_notice_change_between_backup_and_restore_does_not_break_resume(self):
+        approved = self.interrupted_stage()
+        inspect = staged_resume._inspect_staged_update
+
+        def finish_with_refreshed_metadata(*args, **kwargs):
+            self.metadata('A', '2.0')
+            return inspect(*args, **kwargs)
+
+        with patch.object(staged_resume, '_inspect_staged_update', side_effect=finish_with_refreshed_metadata):
+            completed = self.request(approved)
+        self.assertTrue(completed['update_activated'])
+        self.restart_receipts()
+        self.assertEqual(self.preview()['status'], 'completed')
+
+    def test_notice_after_initial_backup_write_cannot_break_checkpoint_link(self):
+        def write_before_notice(path, value):
+            write_json(path, value)
+            if path.name == 'before.json':
+                self.metadata('A', '2.0')
+
+        with patch.object(operations, 'write_json', side_effect=write_before_notice):
+            approved = self.interrupted_stage()
+        self.assertEqual(approved['status'], 'verified_stage')
+        before = json.loads((self.original_backup / 'before.json').read_bytes())
+        journal = json.loads(self.checkpoint_path().read_bytes())
+        self.assertEqual(journal['before_revision'], before['revision'])
+        self.assertEqual(before['revision'], legacy_snapshot_revision(before))
+        self.assertEqual(before['mods'][0]['latest_known_version'], '1.0')
+        self.assertTrue(self.request(approved)['update_activated'])
 
     def test_expiry_with_metadata_change_keeps_ancestry_and_requires_fresh_approval(self):
         self.interrupted_stage()
@@ -119,7 +147,8 @@ class StagedStateProofTests(fixtures.OperationFixture):
         self.ops.resume_token_key = b'fresh test session'.ljust(32, b'!')
         newer = self.preview()
         self.assertEqual(newer['status'], 'verified_stage')
-        self.assertNotEqual(newer['expected_revision'], fresh['expected_revision'])
+        self.assertEqual(newer['expected_revision'], fresh['expected_revision'])
+        self.assertNotEqual(newer['resume_token'], fresh['resume_token'])
         completed = self.request(newer, request_id='resume-fresh')
         self.assertTrue(completed['update_activated'])
         self.assertEqual((claim.read_bytes(), journal.read_bytes()), original_bytes)
@@ -170,7 +199,9 @@ class StagedStateProofTests(fixtures.OperationFixture):
         path = self.checkpoint_path()
         journal = json.loads(path.read_bytes())
         journal.pop('state_proof_version', None)
-        journal['state_sha256'] = stage_state_digest(self.ops.snapshot())
+        current = self.ops.snapshot()
+        journal['state_sha256'] = stage_state_digest(current)
+        journal['verified_revision'] = legacy_snapshot_revision(current)
         write_json(path, journal)
         legacy = path.read_bytes()
         self.assertEqual(self.preview()['status'], 'verified_stage')
@@ -181,6 +212,8 @@ class StagedStateProofTests(fixtures.OperationFixture):
         self.assertTrue(self.request(self.preview())['update_activated'])
         self.assertEqual(path.read_bytes(), legacy)
         self.assertNotIn('approval_revision', json.loads((self.original_backup / RESUME_CLAIM).read_bytes()))
+        self.restart_receipts()
+        self.assertEqual(self.preview()['status'], 'completed')
 
     def test_new_checkpoint_survives_version_only_upgrade_with_fresh_approval(self):
         original = self.interrupted_stage()

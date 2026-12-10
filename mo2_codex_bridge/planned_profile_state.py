@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .common import atomic_write, digest, safe_existing_name
 from .persistence import plugin_file_lines, saved_plugin_rows_match
-from .plugin_identity import plugin_filename_key
+from .plugin_identity import plugin_filename_key, windows_name_key
 from .profile_usage import MAX_TOTAL_BYTES, _read_saved, _safe_stat
 
 PROFILE_FILES = ('modlist.txt', 'plugins.txt', 'loadorder.txt')
@@ -42,7 +42,7 @@ def modlist_rows(data):
         if line[0] not in '+-*' or not line[1:] or line[1:] != line[1:].strip():
             raise ValueError('Unsupported saved modlist entry')
         name = line[1:]
-        key = name.casefold()
+        key = windows_name_key(name)
         if key in seen or any(ord(char) < 32 for char in name):
             raise ValueError('Ambiguous saved modlist entry')
         seen.add(key)

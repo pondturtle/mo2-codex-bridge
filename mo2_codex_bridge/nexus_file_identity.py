@@ -1,4 +1,5 @@
 """Read file identity and change evidence without reading its payload."""
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from functools import lru_cache
@@ -17,7 +18,8 @@ _FILE_ID_INFO = 18
 _FILE_READ_DATA = 1
 _FILE_READ_ATTRIBUTES = 0x80
 _FILE_SHARE_READ = 1
-_FILE_SHARE_ALL = _FILE_SHARE_READ | 2 | 4
+_FILE_SHARE_READ_WRITE = _FILE_SHARE_READ | 2
+_FILE_SHARE_ALL = _FILE_SHARE_READ_WRITE | 4
 _OPEN_EXISTING = 3
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
@@ -115,6 +117,31 @@ def open_windows_file(path: Path, *, access: int, sharing: int, directory: bool 
     except BaseException:
         kernel.CloseHandle(handle)
         raise
+
+
+def _directory_identity(info: os.stat_result) -> tuple[int, int]:
+    if (not stat.S_ISDIR(info.st_mode) or not info.st_ino
+            or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
+        raise ValueError("Directory requires an ordinary path with a verifiable identity")
+    return info.st_dev, info.st_ino
+
+
+@contextmanager
+def pin_directory(path: Path, *, verify_filesystem=False):
+    """Keep the Windows directory identity fixed while accessing its descendants."""
+    expected = _directory_identity(path.lstat())
+    if os.name != "nt":
+        yield True
+        return
+    # FILE_LIST_DIRECTORY uses the same access bit as FILE_READ_DATA. Omitting
+    # delete sharing prevents a rename or removal while the handle is held.
+    fd = open_windows_file(path, access=_FILE_READ_DATA, sharing=_FILE_SHARE_READ_WRITE, directory=True)
+    try:
+        if _directory_identity(os.fstat(fd)) != expected or _directory_identity(path.lstat()) != expected:
+            raise ValueError("Directory changed while its identity was being pinned")
+        yield supports_archive_hash_reuse(fd) if verify_filesystem else None
+    finally:
+        os.close(fd)
 
 
 def _regular_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:

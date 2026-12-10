@@ -305,9 +305,12 @@ with _session_lock(Path(sys.argv[2])):
         rejected = Mock()
         rejected.listen.return_value = False
         rejected.errorString.return_value = 'fixture listener failure'
-        namespace = {'QTcpServer': lambda parent: rejected, 'QHostAddress': str}
+        timer = Mock()
+        namespace = {'QTcpServer': lambda parent: rejected, 'QHostAddress': str,
+                     'QTimer': lambda parent: timer, '_MAX_CONNECTIONS': 16}
         exec(compile(module, '<transport startup fixture>', 'exec'), namespace)
         with self.assertRaisesRegex(RuntimeError, 'fixture listener failure'):
             namespace['LocalTransport'](object(), self.window)
         rejected.close.assert_called_once_with()
         rejected.deleteLater.assert_called_once_with()
+        timer.stop.assert_called_once_with()

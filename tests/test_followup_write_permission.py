@@ -4,6 +4,7 @@ from unittest import mock
 
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.persistence import PluginPersistence
+from mo2_codex_bridge.profile_usage import capture_removal_scope
 from test_operation_fixes import OperationFixture
 
 
@@ -131,12 +132,13 @@ class FollowupWritePermissionTests(OperationFixture):
         _, recovery = self.recover(caught.exception, changed=True, stage='verify-plugin-save')
         self.assertIn({'plugin_order_and_states_applied': True}, recovery['completed_steps'])
 
-    def test_removed_mod_preserves_payload_and_job_when_revoked_before_save(self):
+    def test_removed_mod_preserves_profile_metadata_and_job_when_revoked_before_save(self):
         folder, _ = self.make_disposable()
-        expected = {path.name: path.read_bytes() for path in folder.iterdir()}
+        expected = (self.root / 'profile' / 'plugins.txt').read_bytes()
         self.ops.refresh = self.refresh_then_revoke
         snapshot = self.ops.snapshot()
         args = {'mod': 'Disposable', 'acknowledge_shared_folder': True,
+                'expected_removal_scope': capture_removal_scope(self.ops, 'Disposable')['revision'],
                 'expected_profile': snapshot['profile'], 'expected_revision': snapshot['revision']}
         jobs = JobStore(self.ops.data)
         job = {'job_id': 'fixture-removal', 'action': 'remove_mod', 'params': args, 'status': 'running'}
@@ -151,9 +153,11 @@ class FollowupWritePermissionTests(OperationFixture):
         self.assertIn(b'Owned.esp', (self.root / 'profile/plugins.txt').read_bytes())
         self.assertEqual(self.organizer.pl.commit_calls, [])
         backup, recovery = self.recover(caught.exception, changed=True, stage='persist-removed-plugin-lists')
-        self.assertTrue(recovery['removal_backup_verified'])
+        self.assertFalse(recovery['payload_backup_created'])
+        self.assertTrue(recovery['restoring_mod_files_requires_user_backup'])
         self.assertIn({'native_remove_returned': True, 'mod': 'Disposable'}, recovery['completed_steps'])
-        self.assertEqual({path.name: path.read_bytes() for path in (backup / 'removed-mod').iterdir()}, expected)
+        self.assertEqual((backup / 'saved-profile' / 'plugins.txt').read_bytes(), expected)
+        self.assertFalse((backup / 'removed-mod').exists())
         self.assertEqual(json.loads((backup / 'job.json').read_bytes())['job_id'], job['job_id'])
 
         job.update(status='failed', failure=caught.exception.bridge_failure)

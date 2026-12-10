@@ -20,6 +20,7 @@ from .nexus_archive import (
     _stable_read,
     _windows_files,
 )
+from .nexus_file_identity import supports_archive_hash_reuse
 
 _MAX_WAIT_MS = 15 * 60 * 1000
 
@@ -98,12 +99,29 @@ def archive_identity(path, cancelled=None):
         return {**facts, "sha256": digest.hexdigest()}
 
 
+@contextmanager
+def pin_install_archive(path):
+    """Keep the original file pinned across preflight only on supported Windows volumes."""
+    if os.name == 'nt':
+        with _pinned_archive(path) as (stream, facts):
+            if supports_archive_hash_reuse(stream.fileno()):
+                # The read handle denies writers and renames. The worker uses
+                # its own compatible read handle for the initial full hash.
+                yield facts
+                return
+    yield None
+
+
+def require_matching_archive_identity(facts, expected):
+    if facts != {key: value for key, value in expected.items() if key != "sha256"}:
+        raise ArchiveEvidenceChanged("Archive changed since preflight; inspect before retrying")
+
+
 def verify_archive_identity(path, expected):
     # Native installers may need their own sharing mode. Close this identity
     # handle before handing the path to MO2 and confirm SHA-256 afterward.
     with _pinned_archive(path) as (_, facts):
-        if facts != {key: value for key, value in expected.items() if key != "sha256"}:
-            raise ArchiveEvidenceChanged("Archive changed since preflight; inspect before retrying")
+        require_matching_archive_identity(facts, expected)
 
 
 class ArchiveVerificationError(RuntimeError):

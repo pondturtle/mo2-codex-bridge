@@ -1,13 +1,14 @@
 """Plan and verify one named change to current-profile left-pane priority."""
 from pathlib import Path
 
-from .common import write_json
+from .common import mod_rows_without_version_notices, write_json
 from .mod_change_previews import ModChangePlan
 from .order_recovery import recovery_context
 from .planned_profile_state import (
     check_saved_plugins, expected_modlist, keep_profile_files, modlist_rows, profile_file_hashes,
     read_profile_files,
 )
+from .plugin_identity import plugin_filename_key, windows_name_key
 from .profile_usage import _lexical, _plain_name, _safe_stat
 
 
@@ -27,7 +28,7 @@ def checked_mod_folder(ops, name):
 
 def ordered_mods(snapshot):
     mods = snapshot['mods']
-    names = [row['name'].casefold() for row in mods]
+    names = [windows_name_key(row['name']) for row in mods]
     if (len(set(names)) != len(names) or any(row['overwrite'] for row in mods)
             or [row['priority'] for row in mods] != list(range(len(mods)))):
         raise ValueError('MO2 priority order or mod identities are ambiguous')
@@ -46,26 +47,27 @@ def require_same_context(ops, before):
 def placement_provider_evidence(ops, before, mod, crossed):
     if not crossed or not mod['active']:
         return {}
-    crossed = {row['name'].casefold() for row in crossed if row['active']}
+    crossed = {windows_name_key(row['name']) for row in crossed if row['active']}
     if not crossed:
         return {}
-    relevant = {mod['name'].casefold()} | crossed
-    primaries = {name.casefold() for name in ops.o.managedGame().primaryPlugins()}
+    mod_key = windows_name_key(mod['name'])
+    relevant = {mod_key} | crossed
+    primaries = {plugin_filename_key(name) for name in ops.o.managedGame().primaryPlugins()}
     evidence = {}
     for plugin in before['plugins']:
         origins = list(ops.o.getFileOrigins(plugin['name']))
         if not all(isinstance(origin, str) and origin for origin in origins):
             raise ValueError('MO2 plugin provider evidence is unavailable')
-        if not origins and (plugin['name'].casefold() not in primaries
-                            or plugin['origin'].casefold() in relevant):
+        origin = windows_name_key(plugin['origin'])
+        if not origins and (plugin_filename_key(plugin['name']) not in primaries or origin in relevant):
             raise ValueError('MO2 plugin provider evidence is unavailable: ' + plugin['name'])
-        names = {origin.casefold() for origin in origins}
-        if mod['name'].casefold() in names and crossed & names:
+        names = {windows_name_key(name) for name in origins}
+        if mod_key in names and crossed & names:
             raise ValueError('This placement could change a plugin provider: ' + plugin['name'])
-        if relevant & names or plugin['origin'].casefold() in relevant:
-            if plugin['origin'].casefold() not in names and plugin['origin']:
+        if relevant & names or origin in relevant:
+            if origin not in names and plugin['origin']:
                 raise ValueError('MO2 plugin origin disagrees with provider evidence: ' + plugin['name'])
-            evidence[plugin['name']] = [origins[0], sorted(origins[1:], key=str.casefold)]
+            evidence[plugin['name']] = [origins[0], sorted(origins[1:], key=windows_name_key)]
     return evidence
 
 
@@ -87,6 +89,7 @@ def build_placement(ops, params, before):
     new = planned.index(by_name[anchor]) + (position == 'after')
     planned.insert(new, moved)
     planned = [{**row, 'priority': priority} for priority, row in enumerate(planned)]
+    planned_state = mod_rows_without_version_notices(planned)
     crossed = [row for row in mods[min(old, new):max(old, new) + 1] if row['name'] != name]
     profile = Path(before['profile_path'])
     files = read_profile_files(profile)
@@ -132,7 +135,8 @@ def build_placement(ops, params, before):
 
             def verify():
                 current = require_same_context(ops, before)
-                if current['mods'] != planned or current['plugins'] != before['plugins']:
+                if (mod_rows_without_version_notices(current['mods']) != planned_state
+                        or current['plugins'] != before['plugins']):
                     raise RuntimeError('Observed mod order, activation or plugin state differs from the placement plan')
                 if placement_provider_evidence(ops, current, moved, crossed) != providers:
                     raise RuntimeError('Observed plugin providers differ from the placement plan')

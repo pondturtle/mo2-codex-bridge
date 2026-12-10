@@ -4,6 +4,9 @@ The GUI thread is the sole admission owner. Workers report completion
 through their futures. A cancellation request alone never clears a slot.
 """
 
+from datetime import datetime, timezone
+from time import monotonic
+
 PRIORITY_DRAIN_MS = 1500
 
 
@@ -19,6 +22,7 @@ class DiskWork:
         self.optional_future = None
         self.nexus_recheck = None
         self.priority_action = None
+        self._last_contention = None
 
     @property
     def optional_active(self):
@@ -46,8 +50,21 @@ class DiskWork:
     def release(self):
         self.priority_action = None
 
-    def describe(self):
-        return {"priority_action": self.priority_action,
-                "optional_read_active": self.optional_active,
+    def active_workers(self):
+        return {"optional_read_active": self.optional_active,
                 "nexus_recheck_active": self.recheck_active,
                 "archive_worker_active": self._archive_worker_active()}
+
+    def record_contention(self, workers, started, outcome):
+        self._last_contention = {
+            "priority_action": self.priority_action,
+            "workers": tuple(name.removesuffix("_active") for name, active in workers.items() if active),
+            "outcome": outcome,
+            "duration_ms": round((monotonic() - started) * 1000),
+            "finished_at_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        }
+
+    def describe(self):
+        record = self._last_contention
+        return {"priority_action": self.priority_action, **self.active_workers(),
+                "last_contention": None if record is None else {**record, "workers": list(record["workers"])}}

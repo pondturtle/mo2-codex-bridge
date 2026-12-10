@@ -7,11 +7,12 @@ import re
 from typing import Callable
 
 from .archive_worker import ArchiveVerificationError
-from .common import contained_path, digest
+from .common import contained_path, digest, legacy_snapshot_revision
 from .disk_work import defer_disk_read
 from .job_store import _BACKUP_ID, _unique_pairs
 from .nexus_archive import _lexical, _root, _stable_read
 from .order_recovery import recovery_context, validate_backup_snapshot
+from .plugin_identity import windows_name_key
 from .staged_payload import STAGED_PAYLOAD_MISMATCH, confirm_staged_payload_current, verify_staged_payload
 
 
@@ -238,7 +239,8 @@ def staged_resume_outcome(ops, backup_folder, original_job_id):
 
 
 def _mod_record(snapshot, name):
-    matches = [row for row in snapshot['mods'] if row['name'].casefold() == name.casefold()]
+    key = windows_name_key(name)
+    matches = [row for row in snapshot['mods'] if windows_name_key(row['name']) == key]
     if len(matches) != 1 or matches[0]['name'] != name:
         raise ValueError('Mod identity is missing or ambiguous')
     return matches[0]
@@ -277,7 +279,8 @@ def _verified_stage(before, current, journal):
     old_row = _mod_record(before, original['name'])
     if not _matches_row(old_row, original, priority=True):
         raise ValueError('The original does not match the pre-update snapshot')
-    if any(row['name'].casefold() == replacement['name'].casefold() for row in before['mods']):
+    replacement_key = windows_name_key(replacement['name'])
+    if any(windows_name_key(row['name']) == replacement_key for row in before['mods']):
         raise ValueError('The replacement already existed before the update')
     for record, priority in ((original, False), (replacement, True)):
         if not _matches_row(_mod_record(current, record['name']), record, priority=priority):
@@ -443,7 +446,7 @@ def _inspect_staged_update(ops, params, *, approval=None, on_verified=None):
         current = ops.snapshot()
         if recovery_context(current) != recovery_context(before):
             return manual('profile_or_instance_changed')
-        if ((proof_version == 1 and current['revision'] != stage_revision)
+        if ((proof_version == 1 and legacy_snapshot_revision(current) != stage_revision)
                 or stage_state_digest(current, protected_mods=protected_mods) != state_hash):
             return manual('saved_stage_state_changed')
         replacement_path = _verified_stage(before, current, journal)
@@ -508,7 +511,8 @@ def _inspect_staged_update(ops, params, *, approval=None, on_verified=None):
         if ops.running:
             return manual('game_or_tool_running')
         after = ops.snapshot()
-        if after['revision'] != current['revision']:
+        if (after['revision'] != current['revision']
+                or stage_state_digest(after, protected_mods=protected_mods) != state_hash):
             return manual('saved_stage_state_changed')
         if staged_profile_hashes(after) != saved:
             return manual('saved_profile_files_changed')

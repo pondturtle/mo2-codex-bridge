@@ -73,16 +73,23 @@ class ArchiveHashReuseTests(TestCase):
             self.assertEqual(self.lookup()["archive"]["sha256"], hashlib.sha256(b"replace").hexdigest())
         self.assertEqual(hashes.call_count, 3)
 
-    def test_changed_sidecar_does_not_reuse_digest_even_with_same_exact_file_identity(self):
+    def test_metadata_only_edit_reuses_digest_and_refreshes_exact_attribution(self):
         path = self.fixture.make_download("Metadata.zip")
         meta = path.with_name(path.name + ".meta")
         stamp = meta.stat()
         with patch.object(nexus_archive, "_hash_payload", wraps=self.hash_payload) as hashes:
-            self.assertEqual(self.lookup()["status"], "verified")
+            first = self.lookup()
+            self.assertEqual(first["status"], "verified")
             meta.write_bytes(meta.read_bytes().replace(b"private-url", b"changed-url"))
             os.utime(meta, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-            self.assertEqual(self.lookup()["status"], "verified")
-        self.assertEqual(hashes.call_count, 2)
+            self.assertEqual(self.lookup()["archive"], first["archive"])
+
+            meta.write_bytes(meta.read_bytes().replace(b"fileID=42", b"fileID=43"))
+            os.utime(meta, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            result = self.lookup()
+            self.assertEqual(result["status"], "not_found")
+            self.assertNotIn("archive", result)
+        hashes.assert_called_once()
 
     def test_competing_file_and_partial_are_still_detected_after_warming_cache(self):
         path = self.fixture.make_download("Winner.zip")

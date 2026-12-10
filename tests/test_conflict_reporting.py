@@ -1,5 +1,7 @@
 """Read-only conflict reports with a fake MO2 index and disposable files."""
 
+from contextlib import nullcontext
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -211,8 +213,9 @@ class ConflictReportingTests(unittest.TestCase):
         self.file('b.dds')
         self.organizer.ml.active.discard('B')
         self.index(['A'], self.root / 'mods/A')
-        directory_listing = iter([(self.mod_folder, [], ['a-vanished.dds', 'b.dds'])])
-        with patch('mo2_codex_bridge.operations.os.walk', return_value=directory_listing):
+        names = ('a-vanished.dds', 'b.dds')
+        directory_listing = (SimpleNamespace(name=name, is_dir=lambda: False) for name in names)
+        with patch('mo2_codex_bridge.conflict_scan.os.scandir', return_value=nullcontext(directory_listing)):
             result = self.scan()
         self.assertEqual([row['path'] for row in result['uninspected']], ['a-vanished.dds'])
         self.assertEqual([row['path'] for row in result['conflicts']], ['b.dds'])
@@ -243,13 +246,16 @@ class ConflictReportingTests(unittest.TestCase):
         self.organizer.ml.active.discard('B')
         self.index(['A'], self.root / 'mods/A')
 
-        def walk(root, *, followlinks, onerror):
-            self.assertFalse(followlinks)
-            yield root, ['bad', 'z'], ['a.dds']
-            onerror(PermissionError(13, 'fixture directory cannot be opened', root / 'bad'))
-            yield root / 'z', [], ['third.dds', 'fourth.dds']
+        unavailable = self.mod_folder / 'bad'
+        unavailable.mkdir()
+        real_scan = os.scandir
 
-        with patch('mo2_codex_bridge.operations.os.walk', side_effect=walk):
+        def scan_directory(folder):
+            if Path(folder) == unavailable:
+                raise PermissionError(13, 'fixture directory cannot be opened', unavailable)
+            return real_scan(folder)
+
+        with patch('mo2_codex_bridge.conflict_scan.os.scandir', side_effect=scan_directory):
             first = self.scan(max_files=2)
             final = self.scan(offset=first['next_offset'], max_files=2)
         self.assertEqual((first['scanned'], first['next_offset']), (2, 2))

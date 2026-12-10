@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from .common import safe_existing_name
-from .plugin_identity import plugin_filename_key
+from .plugin_identity import plugin_filename_key, windows_name_key
 from .profile_usage import (
     MAX_DEPENDENTS, MAX_MODS, MAX_PLUGINS, _bounded, _lexical, _plain_name, _safe_stat,
 )
@@ -38,10 +38,10 @@ def _same_path_identity(first, second, *, directory=False):
 def _provider_folder(organizer, winner, active_flag):
     # MO2's indexed origins name the game Data origin and Overwrite separately
     # from the internal mod names used by ModList.getMod().
-    key = winner.casefold()
+    key = windows_name_key(winner)
     mod_list = organizer.modList()
     names = _bounded(mod_list.allMods(), MAX_MODS, "MO2 mod inventory")
-    matches = [name for name in names if isinstance(name, str) and name.casefold() == key]
+    matches = [name for name in names if isinstance(name, str) and windows_name_key(name) == key]
     if key == "data":
         if matches:
             raise ValueError("A mod name collides with the game Data origin")
@@ -87,7 +87,7 @@ def _verify_provider_location(folder, name, resolved):
         raise ValueError("The plugin path alias cannot be verified")
 
 
-def _provider(organizer, plugins, name, *, active_mod_flag=None, origin_key=str.casefold):
+def _provider(organizer, plugins, name, *, active_mod_flag=None, origin_key=windows_name_key):
     facts = {"status": "unknown", "plugin_origin": None, "reported_winner": None,
              "resolved_path": None, "same_name_alternatives": None}
     reason = "MO2 did not provide consistent current provider evidence"

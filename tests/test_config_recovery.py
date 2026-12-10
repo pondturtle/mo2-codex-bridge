@@ -8,7 +8,7 @@ from unittest import mock
 
 import test_bridge
 from mo2_codex_bridge import config_recovery as recovery
-from mo2_codex_bridge.common import digest, write_json
+from mo2_codex_bridge.common import digest, snapshot_for_backup, write_json
 
 
 class ConfigurationRecoveryTests(unittest.TestCase):
@@ -229,7 +229,7 @@ class ConfigurationRecoveryTests(unittest.TestCase):
         original = self.path.read_bytes()
         backup = self.ops.data / 'backups/collision'
         backup.mkdir(parents=True)
-        write_json(backup / 'before.json', self.ops.snapshot())
+        write_json(backup / 'before.json', snapshot_for_backup(self.ops.snapshot()))
         (backup / 'config.json').write_bytes(b'preexisting recovery evidence')
         with self.assertRaises(FileExistsError):
             recovery.write_configuration(self.ops, {'mod':'A','path':'options.ini',
@@ -384,9 +384,7 @@ class ConfigurationRecoveryTests(unittest.TestCase):
         folder = self.backup_path(written)
         snapshot = json.loads((folder / 'before.json').read_text())
         snapshot['profile_path'] = 'X:/untrusted-recorded-metadata'
-        snapshot.pop('revision')
-        snapshot['revision'] = digest(json.dumps(snapshot, sort_keys=True).encode())
-        write_json(folder / 'before.json', snapshot)
+        write_json(folder / 'before.json', snapshot_for_backup(snapshot))
         real_resolve = Path.resolve
         attempts = []
         def refuse_external(path, *args, **kwargs):

@@ -1,19 +1,20 @@
 """Archive worker, handoff and recovery tests using disposable fixtures."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
-from threading import Event, get_ident
+from threading import Event, get_ident, local
 import time
 from unittest import mock
 from zipfile import ZipFile
 
 from mo2_codex_bridge import archive_worker
+from mo2_codex_bridge.nexus_file_identity import open_windows_file, supports_archive_hash_reuse
 from test_operation_fixes import OperationFixture
 
 
-class ArchiveWorkerTests(OperationFixture):
+class ArchiveWorkerFixture(OperationFixture):
     def setUp(self):
         super().setUp()
         self.waits = []
@@ -40,6 +41,14 @@ class ArchiveWorkerTests(OperationFixture):
             ('install_archive', {'name': 'Approved install', 'active': False}),
             ('update_archive', {'mod': 'A', 'name': 'Approved update', 'activate_update': True}),
         )
+
+
+class ArchiveWorkerTests(ArchiveWorkerFixture):
+    def setUp(self):
+        super().setUp()
+        # Exercise the original three-read path and its middle-wait races on
+        # every test filesystem, including NTFS.
+        self.enterContext(mock.patch.object(archive_worker, 'supports_archive_hash_reuse', return_value=False))
 
     def test_install_and_update_honor_approved_archive_checksum(self):
         self.new_specs = {name: dict(spec) for name, spec in self.registry['A'].items()}
@@ -580,3 +589,199 @@ class ArchiveWorkerTests(OperationFixture):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     archive_worker.validate_archive(path)
         opened.assert_not_called()
+
+
+class ArchiveHandoffContinuityTests(ArchiveWorkerFixture):
+    def require_ntfs_fixture(self):
+        if os.name != 'nt':
+            self.skipTest('The NTFS pin fixture requires Windows')
+        with self.archive.open('rb') as stream:
+            if not supports_archive_hash_reuse(stream.fileno()):
+                self.skipTest('The NTFS pin fixture requires a supported local volume')
+
+    def test_pinned_ntfs_handoff_uses_two_hashes_and_allows_exclusive_native_read(self):
+        self.require_ntfs_fixture()
+        payload = b'X' * (3 * 1024**2)
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('options.ini', b'value=new\n')
+            archive.writestr('readme.txt', payload)
+        archive_bytes = self.archive.read_bytes()
+        expected = hashlib.sha256(archive_bytes).hexdigest()
+        actual_install = self.organizer.installMod
+        pinned_read = archive_worker._stable_read
+        archive_identity = archive_worker.archive_identity
+        hash_scope = local()
+        received, hash_reads, staged_reads = [], [], []
+
+        def mark_full_hash(path, cancelled):
+            hash_scope.active = True
+            try:
+                return archive_identity(path, cancelled)
+            finally:
+                hash_scope.active = False
+
+        def native_install(path, name):
+            # The bridge must have released its pin. A native reader using
+            # sharing=0 cannot open a file with any existing read handle.
+            fd = open_windows_file(Path(path), access=0x80000000, sharing=0)
+            with os.fdopen(fd, 'rb') as stream:
+                received.append(stream.read())
+            installed = actual_install(path, name)
+            (Path(installed.absolutePath()) / 'readme.txt').write_bytes(payload)
+            return installed
+
+        @contextmanager
+        def count_reads(path, limit):
+            with pinned_read(path, limit) as (stream, size):
+                def recorded_read(requested=-1):
+                    raw = stream.read(requested)
+                    if raw:
+                        reads = hash_reads if getattr(hash_scope, 'active', False) else staged_reads
+                        reads.append((len(self.install_calls), get_ident(), len(raw)))
+                    return raw
+
+                wrapper = mock.Mock(wraps=stream)
+                wrapper.read.side_effect = recorded_read
+                yield wrapper, size
+
+        self.organizer.installMod = native_install
+        for reuse in (True, False):
+            # Use the real NTFS capability check for fast-path coverage.
+            capability = (nullcontext() if reuse else mock.patch.object(
+                archive_worker, 'supports_archive_hash_reuse', return_value=False, create=True))
+            with (capability, mock.patch.object(archive_worker, '_stable_read', count_reads),
+                  mock.patch.object(archive_worker, 'archive_identity', mark_full_hash)):
+                for action in ('install_archive', 'update_archive'):
+                    with self.subTest(reuse=reuse, action=action):
+                        before_native = len(self.install_calls)
+                        name = f'{action} {reuse}'
+                        update = action == 'update_archive'
+                        options = {'mod': 'B', 'activate_update': False} if update else {'active': False}
+                        hash_reads.clear()
+                        staged_reads.clear()
+                        self.waits.clear()
+                        result = self.change(action, name=name, archive=str(self.archive),
+                                             expected_sha256=expected, **options)
+                        self.assertEqual(result['archive_sha256'], expected)
+                        worker_passes = 2 if reuse else 3
+                        self.assertEqual(len(self.waits), worker_passes + update)
+                        self.assertEqual(sum(size for _, _, size in hash_reads), len(archive_bytes) * worker_passes)
+                        self.assertEqual(sum(size for step, _, size in hash_reads if step == before_native + 1),
+                                         len(archive_bytes))
+                        self.assertTrue(all(thread != get_ident() for _, thread, _ in hash_reads))
+                        self.assertEqual(bool(staged_reads), update)
+                        self.assertEqual(received[-1], archive_bytes)
+        self.assertEqual(len(received), 4)
+
+    def test_pin_denies_rewrite_and_swap_between_initial_hash_and_native_handoff(self):
+        self.require_ntfs_fixture()
+        original = self.archive.read_bytes()
+        stat = self.archive.stat()
+        replacement = self.archive.with_name('replacement.zip')
+        replacement.write_bytes(b'Q' * len(original))
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        effects = []
+
+        def try_writes():
+            with self.assertRaises(PermissionError):
+                self.archive.write_bytes(b'W' * len(original))
+                os.utime(self.archive, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            with self.assertRaises(PermissionError):
+                replacement.replace(self.archive)
+            effects.append(self.archive.read_bytes())
+
+        worker_ready = Event()
+        read_identity = archive_worker.archive_identity
+
+        def defer_initial_read(path, cancelled):
+            if not self.install_calls:
+                self.assertTrue(worker_ready.wait(3))
+            return read_identity(path, cancelled)
+
+        def probe_during_startup(_count):
+            if not self.install_calls:
+                try_writes()
+                worker_ready.set()
+
+        @contextmanager
+        def probe_during_handoff():
+            self.assertEqual(len(self.waits), 1)
+            try_writes()
+            yield
+
+        self.wait_hook = probe_during_startup
+        self.ops.archive_installer = probe_during_handoff
+        with mock.patch.object(archive_worker, 'archive_identity', defer_initial_read):
+            result = self.install_change(active=False, expected_sha256=hashlib.sha256(original).hexdigest())
+        self.assertTrue(result['installed'])
+        self.assertEqual(effects, [original, original])
+        self.assertEqual(self.install_calls, [(str(self.archive), 'New version')])
+        self.assertEqual(len(self.waits), 2)
+
+    def test_changed_initial_pinned_identity_refuses_without_leaking_handle(self):
+        self.require_ntfs_fixture()
+        original = self.archive.read_bytes()
+        approved = hashlib.sha256(original).hexdigest()
+        read_identity = archive_worker.archive_identity
+
+        def ambiguous_worker_proof(path, cancelled):
+            return {**read_identity(path, cancelled), 'file_identity': ['otherwise unchanged but different source']}
+
+        with (mock.patch.object(archive_worker, 'archive_identity', ambiguous_worker_proof),
+              self.assertRaisesRegex(archive_worker.ArchiveEvidenceChanged, 'Archive changed since preflight') as caught):
+            self.install_change(active=False, expected_sha256=approved)
+        self.assertFalse(caught.exception.bridge_failure['changes_may_have_occurred'])
+        self.assertEqual(self.waits, [get_ident()])
+        self.assertEqual(self.install_calls, [])
+        self.archive.write_bytes(original)
+
+    def test_shutdown_before_initial_worker_open_releases_handoff_pin(self):
+        self.require_ntfs_fixture()
+        starting, finish = Event(), Event()
+        read_identity = archive_worker.archive_identity
+
+        def held_before_archive_read(path, cancelled):
+            starting.set()
+            self.assertTrue(finish.wait(3))
+            return read_identity(path, cancelled)
+
+        def close_during_wait(done, _timeout):
+            self.assertTrue(starting.wait(3))
+            self.assertFalse(done())
+            verifier.close()
+            return True
+
+        original = self.archive.read_bytes()
+        verifier = self.use_verifier(close_during_wait)
+        with mock.patch.object(archive_worker, 'archive_identity', held_before_archive_read):
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'bridge is closing') as caught:
+                    self.install_change(active=False)
+                self.assertFalse(caught.exception.bridge_failure['changes_may_have_occurred'])
+                self.assertEqual(self.install_calls, [])
+                self.archive.write_bytes(original)
+            finally:
+                finish.set()
+                with self.assertRaisesRegex(RuntimeError, 'verification cancelled'):
+                    verifier._future.result(timeout=3)
+
+    def test_swap_during_native_update_is_detected_before_activation(self):
+        if os.name == 'nt':
+            self.require_ntfs_fixture()
+        original = self.archive.read_bytes()
+        stat = self.archive.stat()
+        replacement = self.archive.with_name('replacement.zip')
+        replacement.write_bytes(b'Q' * len(original))
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.install_hook = lambda _name: replacement.replace(self.archive)
+
+        with self.assertRaisesRegex(ValueError, 'Archive changed since preflight') as caught:
+            self.change('update_archive', mod='A', name='Staged',
+                        archive=str(self.archive), activate_update=True)
+        failure = caught.exception.bridge_failure
+        self.assertEqual(failure['reason'], 'source_archive_changed')
+        self.assertTrue(failure['changes_may_have_occurred'])
+        self.assertEqual(len(self.install_calls), 1)
+        self.assertEqual(self.archive.stat().st_mtime_ns, stat.st_mtime_ns)
+        self.assertTrue(self.ops.is_active('A'))
+        self.assertFalse(self.ops.is_active('Staged'))

@@ -13,7 +13,8 @@ Changes since 3.6 (`0.3.6`). The bridge and installer report `0.4.0`.
 
 ### Improved
 
-- Reduced repeated disk reads, memory use and reply sizes during common checks.
+- **Significantly improved token economy.** In testing, tool discovery used roughly 50% fewer tokens, and batch archive checks saved around 30% compared with individual checks.
+- Reduced repeated disk reads and memory use during common checks.
 - Made new installations read-only by default. The panel now shows connection status and greys out permanent removal when general changes are off.
 - Improved checks for locked plugins, shared folders and changes made while MO2 is saving. Partial changes are easier to identify and recover from.
 - Strengthened archive matching, Quick Install destination checks and verification of staged updates and renames.

@@ -107,7 +107,7 @@ class FeatureReadQueueTests(unittest.TestCase):
     setUp = existing.PluginRecoveryTests.setUp
     tearDown = existing.PluginRecoveryTests.tearDown
 
-    def test_queue_uses_read_receipts_and_only_normal_audit(self):
+    def test_read_receipts_complete_without_audit_or_backup(self):
         owner = self.owner
         owner.organizer.pluginSetting = Mock(side_effect=AssertionError("Read consulted write permission"))
         owner.ops = operations.Operations(None, None, owner.data, None)
@@ -133,7 +133,6 @@ class FeatureReadQueueTests(unittest.TestCase):
                 self.assertFalse(owner.jobs[ident]["_mutation"])
                 owner.tick()
                 self.assertEqual(owner.get_job(ident)["status"], "done")
-        self.assertEqual([p.name for p in owner.data.iterdir()], ["audit.jsonl"])
-        audit = [json.loads(line) for line in (owner.data / "audit.jsonl").read_text().splitlines()]
-        self.assertEqual({row["action"] for row in audit}, ACTIONS)
-        self.assertTrue(all(row["status"] == "done" and row["backup_id"] is None for row in audit))
+                self.assertIn("finished", owner.jobs[ident])
+                self.assertNotIn("audit_recorded", owner.get_job(ident))
+        self.assertEqual(list(owner.data.iterdir()), [])

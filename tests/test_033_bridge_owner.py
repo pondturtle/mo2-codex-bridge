@@ -24,7 +24,7 @@ if __name__ == '__main__':
     sys.path.insert(0, str(ROOT))
 
 from mo2_codex_bridge.audit_log import append_audit
-from mo2_codex_bridge.common import VERSION, write_json
+from mo2_codex_bridge.common import VERSION, RemovedActionError, removed_action_message, write_json
 from mo2_codex_bridge.job_store import JobStore, SubmissionQueueFull, WritePermissionDenied, public_job
 from mo2_codex_bridge import session_file
 
@@ -38,7 +38,7 @@ def worker(root):
     plugin = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == 'BridgePlugin')
     methods = {'__init__', 'name', 'isActive', 'init', 'start', 'start_connection', 'record_connection_error',
                'retire_session', 'update_connection_label', 'stop', 'enqueue', 'get_job', 'tick', 'fail_job',
-               'audit_job'}
+               'audit_job', 'plugin_disabled', 'invalidate_connection'}
     fixture = ast.ClassDef(name='FixturePlugin', bases=[], keywords=[], decorator_list=[],
                            body=[node for node in plugin.body if isinstance(node, ast.FunctionDef)
                                  and node.name in methods])
@@ -67,6 +67,7 @@ def worker(root):
         'queue': queue, 'time': time, 'uuid': uuid, 'json': json, 'secrets': secrets, 'append_audit': append_audit,
         'JobStore': JobStore, 'SubmissionQueueFull': SubmissionQueueFull, 'WritePermissionDenied': WritePermissionDenied,
         'public_job': public_job, 'WRITE_ACTIONS': {'write_config'}, 'Operations': operations, 'mobase': object(),
+        'RemovedActionError': RemovedActionError, 'removed_action_message': removed_action_message,
         'RunningApplications': lambda **kwargs: SimpleNamespace(),
         'QApplication': SimpleNamespace(instance=lambda: observer, activeModalWidget=lambda: None),
         'QTimer': Mock(side_effect=lambda *args: Mock(isActive=lambda: True)), 'LocalTransport': transport,
@@ -81,9 +82,10 @@ def worker(root):
     owner.connection_label = Mock()
     for callback in ('refresh_sync', 'select_profile', 'wait_until', 'deliver_pending_quit', 'before_native_write',
                      'archive_installer', 'audit_skse_event', 'before_run', 'finished_run', 'service_active_work',
-                     'retry_start'):
+                     'retry_start', 'wait_for_native_idle'):
         setattr(owner, callback, Mock())
-    organizer = SimpleNamespace(pluginSetting=lambda *args: True, onAboutToRun=launch_callbacks.append,
+    organizer = SimpleNamespace(pluginSetting=lambda *args: True, isPluginEnabled=lambda name: True,
+                                onPluginDisabled=Mock(), onPluginEnabled=Mock(), onAboutToRun=launch_callbacks.append,
                                 onFinishedRun=launch_callbacks.append, onUserInterfaceInitialized=ui_callbacks.append)
     assert owner.init(organizer)
     for callback in ui_callbacks:

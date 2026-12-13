@@ -69,8 +69,14 @@ class FollowupWritePermissionTests(OperationFixture):
         self.assertEqual(recovery['completed_steps'], [{'mod': 'A', 'priority': 0}])
 
     def test_restore_revocation_during_load_order_write_stops_later_setters(self):
+        self.registry['A']['Other.esp'] = dict(self.registry['A']['Child.esp'])
+        self.refresh()
+        self.organizer.pl.write_files()
         checkpoint = self.restore_checkpoint()
         plugins = self.organizer.pl
+        plugins.order[:] = ['Master.esm', 'Other.esp', 'Child.esp']
+        plugins.refresh_indexes()
+        plugins.write_files()
         set_order = plugins.setLoadOrder
 
         def set_order_then_revoke(order):

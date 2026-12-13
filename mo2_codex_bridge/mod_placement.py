@@ -35,6 +35,15 @@ def ordered_mods(snapshot):
     return mods
 
 
+def priority_move_changes_precedence(mods, target, requested):
+    old = target['priority']
+    # The native index only contains enabled entries. Crossing only inactive
+    # entries cannot change which provider wins.
+    return (old != requested and target['active']
+            and any(row['active'] and row is not target
+                    for row in mods[min(old, requested):max(old, requested) + 1]))
+
+
 def require_same_context(ops, before):
     current = ops.snapshot()
     if ops.running:
@@ -90,6 +99,8 @@ def build_placement(ops, params, before):
     planned.insert(new, moved)
     planned = [{**row, 'priority': priority} for priority, row in enumerate(planned)]
     planned_state = mod_rows_without_version_notices(planned)
+    planned_saved_order = expected_modlist(planned)
+    refresh_priority = priority_move_changes_precedence(mods, moved, new)
     crossed = [row for row in mods[min(old, new):max(old, new) + 1] if row['name'] != name]
     profile = Path(before['profile_path'])
     files = read_profile_files(profile)
@@ -112,6 +123,32 @@ def build_placement(ops, params, before):
     evidence = {'profile_files': profile_file_hashes(files), 'folder_identity': folder_identity,
                 'providers': providers}
 
+    def check_live():
+        current = require_same_context(ops, before)
+        if (mod_rows_without_version_notices(current['mods']) != planned_state
+                or current['plugins'] != before['plugins']):
+            raise RuntimeError('Observed mod order, activation or plugin state differs from the placement plan')
+        if placement_provider_evidence(ops, current, moved, crossed) != providers:
+            raise RuntimeError('Observed plugin providers differ from the placement plan')
+        return current
+
+    def read_saved():
+        saved = read_profile_files(profile)
+        if any(saved[key] != files[key] for key in ('plugins.txt', 'loadorder.txt')):
+            raise RuntimeError('Saved plugin state changed during the mod placement')
+        return saved
+
+    def saved_order_matches():
+        check_live()
+        return modlist_rows(read_saved()['modlist.txt']) == planned_saved_order
+
+    def read_verified_saved():
+        saved = read_saved()
+        if (modlist_rows(saved['modlist.txt']) != planned_saved_order
+                or checked_mod_folder(ops, name) != (folder, folder_identity)):
+            raise RuntimeError('Saved mod order or folder identity changed during the placement refresh')
+        return saved
+
     def apply(backup):
         changes_may_have_occurred = False
         try:
@@ -128,31 +165,25 @@ def build_placement(ops, params, before):
             if old != new:
                 if require_same_context(ops, before)['revision'] != before['revision']:
                     raise ValueError('MO2 state changed before the native placement')
+                ops.check_write_policy()
                 changes_may_have_occurred = True
+                if refresh_priority:
+                    ops._priority_index_unverified = True
                 ops.move_mod(name, new)
-                require_same_context(ops, before)
-                ops.refresh()
-
-            def verify():
-                current = require_same_context(ops, before)
-                if (mod_rows_without_version_notices(current['mods']) != planned_state
-                        or current['plugins'] != before['plugins']):
-                    raise RuntimeError('Observed mod order, activation or plugin state differs from the placement plan')
-                if placement_provider_evidence(ops, current, moved, crossed) != providers:
-                    raise RuntimeError('Observed plugin providers differ from the placement plan')
-                saved = read_profile_files(profile)
-                if any(saved[key] != files[key] for key in ('plugins.txt', 'loadorder.txt')):
-                    raise RuntimeError('Saved plugin state changed during the mod placement')
-                return modlist_rows(saved['modlist.txt']) == expected_modlist(planned)
-
-            if (old != new and not ops.wait_until(verify, 5000)) or not verify():
+                ops.wait_until(saved_order_matches, 5000)
+            if not saved_order_matches():
                 raise RuntimeError('MO2 saved mod order was not confirmed. Inspect the existing job and recovery files.')
+            if refresh_priority:
+                ops._refresh_priority_index(before, check_live, read_verified_saved)
         except Exception as error:
             error.recovery_details = {**summary['recovery'], 'changes_may_have_occurred': changes_may_have_occurred,
                                       'automatic_rollback_attempted': False}
             raise
-        return {**summary, 'changed': old != new, 'modlist_persisted': True,
-                'verified_files': ['modlist.txt', 'plugins.txt', 'loadorder.txt']}
+        result = {**summary, 'changed': old != new, 'modlist_persisted': True,
+                  'verified_files': ['modlist.txt', 'plugins.txt', 'loadorder.txt']}
+        if refresh_priority:
+            result['priority_index_refreshed'] = True
+        return result
 
     return ModChangePlan(summary, evidence, apply)
 

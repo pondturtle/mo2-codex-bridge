@@ -30,6 +30,9 @@ class NexusFinalObservationTests(TestCase):
         edited = []
 
         def sample(path, **kwargs):
+            # Exercise directory notifications independently of RC7's
+            # group pins. The real blocked-writer path has its own tests.
+            kwargs.pop('held', None)
             signature = original(path, **kwargs)
             if armed():
                 if sampled and path != sampled[0] and not edited:
@@ -124,7 +127,7 @@ class NexusFinalObservationTests(TestCase):
         root, target = self.downloads, transfer_fixtures.TARGET
         baseline = nexus_archive.capture_archive_baseline(root, target)
         self.make_download('Exact.7z')
-        self.assertTrue(nexus_archive.observe_nexus_transfer_start(root, target, baseline))
+        self.assertIsNotNone(nexus_archive.capture_nexus_transfer_start(root, target, baseline))
         stamp = nexus_archive._directory_signature(root, baseline['root_identity'])
         scan = nexus_archive._scan
         scans = []
@@ -138,9 +141,9 @@ class NexusFinalObservationTests(TestCase):
 
         with (patch.object(nexus_archive, '_directory_signature', return_value=stamp),
               patch.object(nexus_archive, '_scan', side_effect=create_after_scan)):
-            self.assertFalse(nexus_archive.observe_nexus_transfer_start(root, target, baseline))
+            self.assertIsNone(nexus_archive.capture_nexus_transfer_start(root, target, baseline))
         self.assertEqual(len(scans), 2)
-        self.assertTrue(nexus_archive.observe_nexus_transfer_start(root, target, baseline))
+        self.assertIsNotNone(nexus_archive.capture_nexus_transfer_start(root, target, baseline))
 
 
 class NexusFinalDiskCoordinationTests(TestCase):

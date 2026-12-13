@@ -1,5 +1,6 @@
 """Authorize and activate one verified, previously interrupted archive stage."""
 
+from contextlib import ExitStack
 import hmac
 import json
 import os
@@ -135,7 +136,7 @@ def _claim_stage(slot, record):
     return recheck
 
 
-def _resume(ops, params, backup):
+def _resume(ops, params, backup, resources):
     approve = _approval(ops, params)
     ops.check_write_policy()
     verified = {}
@@ -144,7 +145,8 @@ def _resume(ops, params, backup):
         verified['stage'] = stage
         return info
 
-    status = _inspect_staged_update(ops, {'job_id': params['job_id']}, approval=approve, on_verified=keep_stage)
+    status = _inspect_staged_update(ops, {'job_id': params['job_id']}, resources=resources,
+                                    approval=approve, on_verified=keep_stage)
     stage = verified.get('stage')
     if stage is None:
         error = ValueError('The staged update cannot be resumed; inspect the original job for the blocker')
@@ -165,7 +167,7 @@ def _resume(ops, params, backup):
         stage.recheck()
         recheck_backup()
         approve(auth)
-        change.guard(unchanged=True)
+        current = change.guard(unchanged=True)
         claim = {**auth, 'schema': 2, 'action': RESUME_ACTION, 'phase': 'activation_claimed',
                  'revision': journal['verified_revision'],
                  'resume_job_id': resume_job_id, 'resume_backup_id': backup.name,
@@ -175,6 +177,7 @@ def _resume(ops, params, backup):
             # approved current revision. The original checkpoint stays intact.
             claim['approval_revision'] = auth['revision']
         stage.recheck_claim_slot(None)
+        change.check_activation(current, intermediate, activation)
         recheck_claim = _claim_stage(stage.claim_slot, claim)
         own_journal = contained_path(backup, RESUME_JOURNAL)
         record = {**claim, 'phase': 'activation_started'}
@@ -192,8 +195,8 @@ def _resume(ops, params, backup):
             if not change.progress['changes_may_have_occurred']:
                 approve(auth)
 
-        def recheck_approved_payload():
-            stage.recheck_payload(recheck_approval)
+        def recheck_approved_payload(*, held=None):
+            stage.recheck_payload(recheck_approval, held=held)
 
         try:
             stage.recheck_claim_slot(claim)
@@ -231,7 +234,8 @@ def _resume(ops, params, backup):
 
 def resume_staged_update(ops, params, backup):
     try:
-        return _resume(ops, params, backup)
+        with ExitStack() as resources:
+            return _resume(ops, params, backup, resources)
     except Exception as error:
         details = getattr(error, 'recovery_details', {})
         failure = getattr(error, 'bridge_failure', {})

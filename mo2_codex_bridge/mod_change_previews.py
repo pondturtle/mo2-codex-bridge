@@ -24,10 +24,10 @@ class ModChangePreviews:
         self.key = key
         self.builders = builders
 
-    def _build(self, action, arguments, before, issued):
+    def _build(self, action, arguments, before, issued, *, resources=None):
         if not isinstance(action, str) or action not in self.builders:
             raise ValueError('Unsupported preview action')
-        plan = self.builders[action](arguments, before)
+        plan = self.builders[action](arguments, before, resources)
         if self.ops.snapshot()['revision'] != before['revision']:
             raise ValueError('MO2 state changed during preview; inspect again')
         signed = {
@@ -67,7 +67,7 @@ class ModChangePreviews:
             **plan.summary,
         }
 
-    def prepare_apply(self, action, params, before):
+    def prepare_apply(self, action, params, before, *, resources=None):
         token = params.get('plan_token')
         if not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{16}\.[a-f0-9]{64}', token):
             raise ValueError('A valid preview plan_token is required; preview the exact change first')
@@ -78,9 +78,13 @@ class ModChangePreviews:
                      if key not in {'expected_profile', 'expected_revision', 'plan_token'}}
         if action == 'rename_mod' and arguments.pop('acknowledge_shared_folder', None) is not True:
             raise ValueError('Acknowledge the shared mod folder and all-profile rename before applying')
-        plan, expected = self._build(action, arguments, before, issued)
+        plan, expected = self._build(action, arguments, before, issued, resources=resources)
         if not hmac.compare_digest(token, expected):
             raise ValueError('The preview is stale or belongs to a different change; preview again')
         if self.ops.running:
             raise ValueError('Close the game or running MO2-launched tools before changing mods')
+        if action == 'rename_mod':
+            self.ops.check_write_policy()
+            if not 0 <= int(time.monotonic()) - issued < PREVIEW_LIFETIME_SECONDS:
+                raise ValueError('The preview expired; preview the exact change again')
         return plan

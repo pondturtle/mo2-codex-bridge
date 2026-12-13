@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from .common import atomic_write, digest, safe_existing_name
-from .persistence import plugin_file_lines, saved_plugin_rows_match
+from .persistence import plugin_file_lines, require_known_activations, saved_plugin_rows_match
 from .plugin_identity import plugin_filename_key, windows_name_key
 from .profile_usage import MAX_TOTAL_BYTES, _read_saved, _safe_stat
 
@@ -60,6 +60,7 @@ def expected_modlist(mods):
 
 
 def check_saved_plugins(organizer, files, plugins, *, allow_inactive_unavailable=False):
+    require_known_activations(plugins)
     game = organizer.managedGame()
     if game.gameShortName().casefold() != 'skyrimse':
         raise ValueError('Planned mod changes support verified Skyrim SE profile lists only')

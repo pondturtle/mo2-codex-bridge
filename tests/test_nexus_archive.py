@@ -265,11 +265,11 @@ class NexusArchiveTests(unittest.TestCase):
         meta = self.root / (path.name + ".meta")
         with meta.open("a", encoding="utf-8") as stream:
             stream.write("FILEID=319\n")
-        self.assert_status("waiting")
+        self.assertEqual(self.assert_status("unverified")["coverage"], "incomplete")
         self.metadata(path.name)
         with meta.open("a", encoding="utf-8") as stream:
             stream.write("[General]\n")
-        self.assert_status("waiting")
+        self.assertEqual(self.assert_status("unverified")["coverage"], "incomplete")
 
     def test_alternate_section_does_not_supply_identity(self):
         self.download()
@@ -315,7 +315,7 @@ class NexusArchiveTests(unittest.TestCase):
         self.assert_status("unverified")
         outside.unlink()
         os.link(self.root / "Example.7z.meta", outside)
-        self.assert_status("waiting")
+        self.assertEqual(self.assert_status("unverified")["coverage"], "incomplete")
 
     def test_competing_result_arriving_during_hash_is_refused(self):
         self.download()

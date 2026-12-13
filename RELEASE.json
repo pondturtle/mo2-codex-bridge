@@ -1,6 +1,6 @@
 {
-  "version": "0.3.6",
-  "display_version": "3.6",
+  "version": "0.4.0",
+  "display_version": "0.4",
   "status": "Public release for MO2 2.5.2 on Windows.",
   "upstream": "https://github.com/shadowpendant69/mo2-codex-bridge",
   "upstream_base": "54f490224a1ceec53fc54e2a640ee8e8ec6cc202",
@@ -10,16 +10,20 @@
     "3.13.0",
     "3.15.2"
   ],
-  "offline_regression_tests": 1637,
   "live_checks": [
-    "Verified removal permission and exact approval in disposable MO2.",
-    "Removed a test mod with only small recovery records and recovered its receipt after restart.",
-    "Verified legacy recovery data remained readable and protected."
+    "The corresponding release candidate passed disposable MO2 2.5.2 checks with synthetic files.",
+    "Read-only checks covered archive verification and recovery from locked metadata.",
+    "ZIP installation, a shared rename, a staged update and two plugin toggles passed. Saved lists and five job receipts matched after restart.",
+    "No live Nexus transfers or permanent removals were part of the final candidate check."
   ],
   "changes": [
-    "Use less disk space during removal and reduce avoidable disk work.",
-    "Give permanent mod removal its own off-by-default setting.",
-    "Show recovery storage and preview eligible cleanup.",
-    "Improve write recovery, Nexus archive checks, and conflict reporting."
-  ]
+    "Added filtered inventories, action help and plugin lock reports.",
+    "Added batch lookup for up to eight local Nexus files and shorter replies for common checks.",
+    "Reduced repeated disk reads and temporary memory use.",
+    "Made fresh installations read-only and clarified connection and removal permissions.",
+    "Strengthened checks for updates, renames, locked plugins, shared folders and partial changes.",
+    "Improved archive matching, installer destination checks and interrupted upgrade recovery.",
+    "Retired the cleanup preview. Storage reporting and existing recovery records remain available."
+  ],
+  "offline_regression_tests": 2085
 }

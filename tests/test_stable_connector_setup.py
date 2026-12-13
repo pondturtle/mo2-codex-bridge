@@ -32,10 +32,26 @@ class StableConnectorTests(unittest.TestCase):
         self.config = self.home / '.mo2-codex-bridge/config.json'
         self.server = self.config.parent / 'connector' / setup.CONNECTOR
         self.mcp = self.server.parent / '.mcp.json'
+        self.fixture_hashes = {}
         self.source = self.make_release('versioned release 1')
         close_check = patch.object(setup, 'ensure_mo2_closed')
         close_check.start()
         self.addCleanup(close_check.stop)
+
+    def test_broken_or_ambiguous_config_stops_before_changing_either_component(self):
+        self.install()
+        component = self.mo2 / 'plugins/mo2_codex_bridge'
+        watched = (self.server, self.mcp, self.config)
+        for raw in (b'{', b'{"mo2_path": "other", ' + json.dumps({'mo2_path': str(self.mo2)}).encode()[1:]):
+            self.config.write_bytes(raw)
+            before = [p.read_bytes() for p in watched]
+            inventory = setup.inventory(component)
+            with (patch.object(setup, 'atomic_bytes', wraps=setup.atomic_bytes) as write,
+                  self.assertRaisesRegex(ValueError, 'repair')):
+                self.install()
+            write.assert_not_called()
+            self.assertEqual(setup.inventory(component), inventory)
+            self.assertEqual([p.read_bytes() for p in watched], before)
 
     def make_mo2(self, name):
         mo2 = self.root / name
@@ -49,17 +65,27 @@ class StableConnectorTests(unittest.TestCase):
         component.mkdir(parents=True)
         for module in setup.REQUIRED:
             (component / module).write_text('# fixture\n', encoding='utf-8')
-        (component / 'common.py').write_text(f'VERSION = {(version or setup.VERSION)!r}\n', encoding='utf-8')
+        common = (ROOT / 'mo2_codex_bridge/common.py').read_text(encoding='utf-8')
+        original = f'VERSION = {setup.declared_version(common)!r}'
+        (component / 'common.py').write_text(common.replace(original, f'VERSION = {(version or setup.VERSION)!r}', 1),
+                                             encoding='utf-8')
         for name in ('mcp_server.py', 'client.py', 'LICENSE'):
             shutil.copyfile(ROOT / name, folder / name)
+        # Pin the synthetic plugin once, before any fault injections.
+        # The real release pin still verifies all connector inputs.
+        self.fixture_hashes[folder] = setup.release_digest(
+            {name: (component / name).read_bytes() for name in setup.REQUIRED})
         return folder
 
     def install(self, source=None, **kwargs):
-        return setup.install_with_connector(self.mo2, source or self.source, self.config, **kwargs)
+        source = source or self.source
+        with patch.object(setup, 'COMPONENT_SHA256', self.fixture_hashes[source]):
+            return setup.install_with_connector(self.mo2, source, self.config, **kwargs)
 
     def write_newer_connector(self):
         source = self.make_release('newer connector release', version=NEWER_VERSION)
-        with patch.object(setup, 'VERSION', NEWER_VERSION):
+        with (patch.object(setup, 'VERSION', NEWER_VERSION),
+              patch.object(setup, 'COMPONENT_SHA256', self.fixture_hashes[source])):
             blob = setup.connector_payload(self.mo2, source, setup.source_payload(source))
         self.server.parent.mkdir(parents=True, exist_ok=True)
         self.server.write_bytes(blob)
@@ -133,6 +159,20 @@ class StableConnectorTests(unittest.TestCase):
         new_settings = json.loads(self.mcp.read_text(encoding='utf-8'))
         self.assertEqual(new_settings['mcpServers']['mo2_bridge'], generated['mcpServers']['mo2_bridge'])
         self.assertEqual(new_settings['mcpServers']['another'], {'command': 'preserve-me'})
+
+    def test_overlaid_release_refused_before_writing_either_runtime(self):
+        old = self.install()
+        destination = Path(old['destination'])
+        installed = setup.inventory(destination)
+        watched = (self.server, self.mcp, self.config)
+        original = [path.read_bytes() for path in watched]
+        extra = self.source / 'mo2_codex_bridge/obsolete_module.py'
+        extra.write_bytes(b'# left behind by a previous release\n')
+        with self.assertRaisesRegex(ValueError, 'unexpected Python modules'):
+            self.install()
+        self.assertEqual(installed, setup.inventory(destination))
+        self.assertEqual(original, [path.read_bytes() for path in watched])
+        self.assertTrue(extra.exists())
 
     def test_exact_installed_zipapp_advertises_download_and_preview_actions(self):
         self.install()
@@ -395,7 +435,8 @@ class StableConnectorTests(unittest.TestCase):
     def test_newer_component_blocks_downgrade_with_older_connector(self):
         self.install()
         source = self.make_release('newer component release', version=NEWER_VERSION)
-        with patch.object(setup, 'VERSION', NEWER_VERSION):
+        with (patch.object(setup, 'VERSION', NEWER_VERSION),
+              patch.object(setup, 'COMPONENT_SHA256', self.fixture_hashes[source])):
             setup.install(self.mo2, source)
         component = self.mo2 / 'plugins/mo2_codex_bridge'
         expected = json.loads((component / setup.RECORD).read_text(encoding='utf-8'))
@@ -430,7 +471,8 @@ class StableConnectorTests(unittest.TestCase):
         before = self.server.read_bytes()
         other = self.make_mo2('Other MO2')
         with self.assertRaisesRegex(ValueError, 'different MO2 installation'):
-            setup.install_with_connector(other, self.source, self.config)
+            with patch.object(setup, 'COMPONENT_SHA256', self.fixture_hashes[self.source]):
+                setup.install_with_connector(other, self.source, self.config)
         self.assertEqual(self.server.read_bytes(), before)
         self.assertFalse((other / 'plugins/mo2_codex_bridge').exists())
 

@@ -105,10 +105,10 @@ def _unique_pairs(items):
     return result
 
 
-def _decode_receipt(raw, job_id=None):
+def _decode_receipt(raw, job_id):
     value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
     if (not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1
-            or (job_id is not None and value.get("job_id") != job_id)
+            or value.get("job_id") != job_id
             or not isinstance(value.get("fingerprint"), str) or len(value["fingerprint"]) != 64
             or any(c not in "0123456789abcdef" for c in value["fingerprint"])
             or not isinstance(value.get("action"), str)
@@ -119,7 +119,7 @@ def _decode_receipt(raw, job_id=None):
         raise ValueError("Mutation receipt backup ID is invalid; refusing request ID reuse")
     if value["state"] == "terminal":
         outcome = value.get("outcome")
-        if (not isinstance(outcome, dict) or outcome.get("job_id") != value.get("job_id")
+        if (not isinstance(outcome, dict) or outcome.get("job_id") != job_id
                 or outcome.get("action") != value["action"] or outcome.get("status") not in TERMINAL):
             raise ValueError("Mutation receipt outcome is invalid; refusing request ID reuse")
         if outcome.get("receipt_compacted") is True:

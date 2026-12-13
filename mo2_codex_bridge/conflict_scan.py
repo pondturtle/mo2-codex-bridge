@@ -44,10 +44,10 @@ def _directory_stamp(path):
 
 
 class _TreeWatch:
-    def __init__(self, path, *, changes=_TREE_CHANGES, subtree=True):
+    def __init__(self, path, *, changes=_TREE_CHANGES):
         self._handle = None
         self._kernel = _notifications()
-        self._handle = self._kernel.FindFirstChangeNotificationW('\\\\?\\' + str(path), subtree, changes)
+        self._handle = self._kernel.FindFirstChangeNotificationW('\\\\?\\' + str(path), True, changes)
         if self._handle in (None, _INVALID_HANDLE):
             self._handle = None
             raise ctypes.WinError(ctypes.get_last_error())

@@ -1093,7 +1093,7 @@ class SkseExitTests(unittest.TestCase):
         guard.finished(LOADER, 0)
         self.assertTrue(guard)
 
-    def test_legacy_direct_leaf_completion_still_clears(self):
+    def test_path_only_leaf_cannot_prove_tree_completion(self):
         path = r"C:\offline-lifecycle-fixture\direct-tool.exe"
         rows = []
         guard = RunningApplications(observer=lambda _: list(rows))
@@ -1102,7 +1102,10 @@ class SkseExitTests(unittest.TestCase):
         self.assertTrue(guard)
         rows.clear()
         guard.finished(path, 0)
-        self.assertFalse(guard)
+        self.assertTrue(guard)
+        state, = guard.describe()["launches"]
+        self.assertEqual(state["completion_state"], "restart_required")
+        self.assertIn("Path-only", state["finish_uncertainty"])
 
 
 

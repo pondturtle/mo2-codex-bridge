@@ -55,7 +55,7 @@ class NexusStartEvidenceTests(TestCase):
             return saved
 
         with (patch.object(self.bridge, '_reserve', side_effect=reserve_then_rewrite),
-              patch.object(nexus_archive, '_handle_signature', return_value=['same-signature']),
+              patch.object(nexus_archive, '_download_signature', return_value=['same-signature']),
               patch.object(nexus_archive, 'path_change_signature', return_value=['same-signature'])):
             outcome = self.start(mode='manual')
         self.assertEqual(outcome['status'], 'submission_blocked')

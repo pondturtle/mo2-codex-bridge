@@ -244,6 +244,13 @@ def _backup_names(root, coverage):
     return sorted(names, reverse=True)
 
 
+def _directory_limit(response):
+    return {**response, 'status': 'partial', 'continuation_blocker': 'directory_limit_reached',
+            'entry_limit': _ENTRY_LIMIT,
+            'message': 'Partial history. The directory limit counts every entry before filtering. '
+                       'No continuation is available. Query known job IDs with mo2_job.'}
+
+
 def _history_cursor(position, scope):
     encoded = json.dumps([position, scope], ensure_ascii=True, separators=(',', ':')).encode('ascii')
     return f'{position}.{hmac.digest(_CURSOR_KEY, encoded, "sha256").hex()}'
@@ -337,7 +344,7 @@ def search_recovery_history(ops, params, *, listings=None):
             start = 0
             if cursor is not None:
                 if coverage['directory_limit_reached']:
-                    return {**response, 'status': 'partial', 'continuation_blocker': 'directory_limit_reached'}
+                    return _directory_limit(response)
                 position, _, _ = cursor.partition('.')
                 if position not in names or not hmac.compare_digest(cursor, _history_cursor(position, scope)):
                     return stale_cursor()
@@ -358,7 +365,7 @@ def search_recovery_history(ops, params, *, listings=None):
             watch.close()
 
     if coverage['directory_limit_reached']:
-        response['continuation_blocker'] = 'directory_limit_reached'
+        return _directory_limit(response)
     elif next_index < len(names):
         cursor = _history_cursor(names[next_index], scope)
         response['next_cursor'] = cursor

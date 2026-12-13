@@ -18,6 +18,12 @@ from mo2_codex_bridge import staged_payload
 from mo2_codex_bridge.archive_worker import ArchiveVerifier, archive_identity
 
 
+def fixture_proof(archive, identity, stage):
+    proof, evidence = staged_payload.capture_staged_payload_with_evidence(archive, identity, stage)
+    evidence.close()
+    return proof
+
+
 class StagedPayloadTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -42,7 +48,7 @@ class StagedPayloadTests(unittest.TestCase):
             file.parent.mkdir(exist_ok=True)
             file.write_bytes(value)
         (self.stage / 'meta.ini').write_text('[General]\nversion=2\n', encoding='utf-8')
-        return staged_payload.capture_staged_payload(self.archive, archive_identity(self.archive), self.stage)
+        return fixture_proof(self.archive, archive_identity(self.archive), self.stage)
 
     def test_exact_files_and_generated_native_meta_verify_without_source(self):
         proof = self.fixture()
@@ -60,7 +66,7 @@ class StagedPayloadTests(unittest.TestCase):
         file = self.stage / 'textures/green.dds'
         file.parent.mkdir()
         file.write_bytes(b'first')
-        proof = staged_payload.capture_staged_payload(self.archive, archive_identity(self.archive), self.stage)
+        proof = fixture_proof(self.archive, archive_identity(self.archive), self.stage)
         self.assertEqual(proof['file_count'], 1)
 
     def test_mismatch_and_unexpected_file_prevent_capture(self):
@@ -69,11 +75,11 @@ class StagedPayloadTests(unittest.TestCase):
         file = self.stage / 'textures/green.dds'
         file.write_bytes(b'other')
         with self.assertRaisesRegex(ValueError, 'do not match'):
-            staged_payload.capture_staged_payload(self.archive, source, self.stage)
+            fixture_proof(self.archive, source, self.stage)
         file.write_bytes(b'first')
         (self.stage / 'new.txt').write_bytes(b'extra')
         with self.assertRaisesRegex(ValueError, 'do not match'):
-            staged_payload.capture_staged_payload(self.archive, source, self.stage)
+            fixture_proof(self.archive, source, self.stage)
 
     def test_recheck_refuses_same_size_same_mtime_edit(self):
         proof = self.fixture()
@@ -140,9 +146,9 @@ class StagedPayloadTests(unittest.TestCase):
         self.fixture()
         source = archive_identity(self.archive)
         with self.assertRaisesRegex(ValueError, 'archive bytes changed'):
-            staged_payload.capture_staged_payload(self.archive, {**source, 'sha256': '0' * 64}, self.stage)
+            fixture_proof(self.archive, {**source, 'sha256': '0' * 64}, self.stage)
         with self.assertRaisesRegex(ValueError, 'archive identity changed'):
-            staged_payload.capture_staged_payload(self.archive, {**source, 'path': 'elsewhere'}, self.stage)
+            fixture_proof(self.archive, {**source, 'path': 'elsewhere'}, self.stage)
 
     def test_hash_and_zip_parsing_share_the_source_pin(self):
         self.fixture()
@@ -159,7 +165,7 @@ class StagedPayloadTests(unittest.TestCase):
             return original_footer(stream, size)
 
         with patch.object(staged_payload, '_zip_footer', verify_write_is_denied):
-            staged_payload.capture_staged_payload(self.archive, identity, self.stage)
+            fixture_proof(self.archive, identity, self.stage)
         self.assertTrue(entered)
 
     def test_corrupt_deflate_is_a_bounded_verification_refusal(self):
@@ -172,7 +178,7 @@ class StagedPayloadTests(unittest.TestCase):
         encoded[payload_start] = 0x07  # BFINAL=1 and reserved DEFLATE block type
         self.archive.write_bytes(encoded)
         with self.assertRaisesRegex(ValueError, 'Could not verify the source ZIP payload'):
-            staged_payload.capture_staged_payload(self.archive, archive_identity(self.archive), self.stage)
+            fixture_proof(self.archive, archive_identity(self.archive), self.stage)
 
     def test_unsafe_and_installer_selected_zip_names_are_refused(self):
         paths = ('../escape.txt', 'x/file.txt:stream', '/absolute.txt', 'x//double.txt',
@@ -181,14 +187,14 @@ class StagedPayloadTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.archive_entries([(name, b'untrusted')])
                 with self.assertRaises(ValueError):
-                    staged_payload.capture_staged_payload(self.archive, archive_identity(self.archive), self.stage)
+                    fixture_proof(self.archive, archive_identity(self.archive), self.stage)
 
     def test_duplicate_entries_and_case_conflicts_in_parent_directories_are_refused(self):
         for names in (('a.txt', 'a.txt'), ('A.txt', 'a.txt'), ('Dir/a.txt', 'dir/b.txt'), ('a', 'a/b.txt')):
             with self.subTest(names=names):
                 self.archive_entries([(name, b'untrusted') for name in names])
                 with self.assertRaisesRegex(ValueError, 'duplicate|ambiguous'):
-                    staged_payload.capture_staged_payload(self.archive, archive_identity(self.archive), self.stage)
+                    fixture_proof(self.archive, archive_identity(self.archive), self.stage)
 
     def test_zip_link_reparse_flags_unknown_extra_and_ambiguous_footer_are_refused(self):
         for variant in ('symlink', 'reparse', 'extra', 'footer'):
@@ -205,7 +211,7 @@ class StagedPayloadTests(unittest.TestCase):
                 if variant == 'footer':
                     self.archive.write_bytes(self.archive.read_bytes() + b'unexpected suffix')
                 with self.assertRaises(ValueError):
-                    staged_payload.capture_staged_payload(self.archive, archive_identity(self.archive), self.stage)
+                    fixture_proof(self.archive, archive_identity(self.archive), self.stage)
 
     def test_layout_remapping_cannot_create_a_checkpoint(self):
         self.archive_entries([('Data/textures/green.dds', b'direct?')])
@@ -213,7 +219,7 @@ class StagedPayloadTests(unittest.TestCase):
         dest.mkdir()
         (dest / 'green.dds').write_bytes(b'direct?')
         with self.assertRaisesRegex(ValueError, 'do not match'):
-            staged_payload.capture_staged_payload(self.archive, archive_identity(self.archive), self.stage)
+            fixture_proof(self.archive, archive_identity(self.archive), self.stage)
 
     def test_links_and_nonregular_native_meta_are_refused_even_when_excluded(self):
         proof = self.fixture()
@@ -241,7 +247,7 @@ class StagedPayloadTests(unittest.TestCase):
         for setting, limit, error in cases:
             with self.subTest(setting=setting), patch.object(staged_payload, setting, limit):
                 with self.assertRaisesRegex(ValueError, error):
-                    staged_payload.capture_staged_payload(self.archive, identity, self.stage)
+                    fixture_proof(self.archive, identity, self.stage)
 
     def test_invalid_proof_and_cancellation_stop_verification(self):
         proof = self.fixture()

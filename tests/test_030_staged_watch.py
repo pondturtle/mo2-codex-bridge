@@ -23,7 +23,7 @@ class StagedWatchTests(unittest.TestCase):
                 generation = 0
                 original_stream = staged_payload._staged_stream
                 signature = staged_payload.path_change_signature
-                original_signature = signature(file, deny_writers=True)
+                original_signature = signature(file, download=True)
 
                 class Watch:
                     def __init__(self, path, *, changes):
@@ -51,12 +51,12 @@ class StagedWatchTests(unittest.TestCase):
                     if path == file and edit_at == 'after_file_hash':
                         edit_file()
 
-                def equal_metadata(path, *, deny_writers):
+                def equal_metadata(path, *, download, held):
                     if path == file and generation:
                         # Force the exact Windows case the normal race only
                         # sometimes hits: both mtime and ChangeTime alias.
                         return original_signature
-                    return signature(path, deny_writers=deny_writers)
+                    return signature(path, download=download, held=held)
 
                 with (patch.object(staged_payload, '_TreeWatch', Watch),
                       patch.object(staged_payload, '_staged_stream', edit_after_stream),

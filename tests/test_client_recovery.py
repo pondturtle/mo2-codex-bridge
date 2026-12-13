@@ -33,6 +33,7 @@ class ClientLocalPreflightTests(unittest.TestCase):
     def _valid_session(self):
         self.session.write_text(json.dumps({
             'host': '127.0.0.1', 'port': 12345, 'token': 'fixture-bearer-token',
+            'mo2_path': str(self.client.mo2),
         }), encoding='utf-8')
 
     def _assert_not_submitted(self, failure):
@@ -581,7 +582,7 @@ class PluginRecoveryTests(unittest.TestCase):
     def setUpClass(cls):
         tree = ast.parse((ROOT/'mo2_codex_bridge/plugin.py').read_text(encoding='utf-8'))
         plugin = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == 'BridgePlugin')
-        names = {'enqueue','get_job','tick','fail_job','audit_job','audit_skse_event'}
+        names = {'enqueue','get_job','tick','fail_job','audit_job','audit_skse_event','connection_allows_write'}
         methods = [x for x in plugin.body if isinstance(x, ast.FunctionDef) and x.name in names]
         extracted = ast.ClassDef(name='ExtractedPlugin', bases=[], keywords=[], body=methods, decorator_list=[])
         module = ast.fix_missing_locations(ast.Module(body=[extracted], type_ignores=[]))
@@ -589,14 +590,18 @@ class PluginRecoveryTests(unittest.TestCase):
             choose=lambda owner,params:{'selection_applied':True},accept_quick_install=lambda owner:None)
         from threading import Event
         from mo2_codex_bridge.audit_log import append_audit
+        from mo2_codex_bridge.common import RemovedActionError, removed_action_message
         from mo2_codex_bridge.job_store import JobStore, SubmissionQueueFull, WritePermissionDenied, public_job
         ns = dict(json=json,os=os,queue=queue,time=time,uuid=uuid,Event=Event,dialogs=cls.dialogs,JobStore=JobStore,public_job=public_job,
             SubmissionQueueFull=SubmissionQueueFull,
             WritePermissionDenied=WritePermissionDenied,
+            RemovedActionError=RemovedActionError, removed_action_message=removed_action_message,
             WRITE_ACTIONS={'write_config','installer_choose'},
             QApplication=types.SimpleNamespace(activeModalWidget=lambda:None), append_audit=append_audit)
         exec(compile(module,str(ROOT/'mo2_codex_bridge/plugin.py'),'exec'),ns)
         cls.plugin_type=ns['ExtractedPlugin']
+        cls.plugin_type.disable_epoch = 0
+        cls.plugin_type.stopping = False
 
     def setUp(self):
         self.temporary=tempfile.TemporaryDirectory()
@@ -652,7 +657,7 @@ class PluginRecoveryTests(unittest.TestCase):
         root = self.owner.data / 'fixture-mo2'
         session = root / 'plugins/data/mo2_codex_bridge/session.json'
         session.parent.mkdir(parents=True)
-        session.write_text(json.dumps({'host': '127.0.0.1', 'port': transport.server_port,
+        session.write_text(json.dumps({'mo2_path': str(root.resolve()), 'host': '127.0.0.1', 'port': transport.server_port,
                                        'token': transport.owner.token}), encoding='utf-8')
 
         def connect(*args, **kwargs):

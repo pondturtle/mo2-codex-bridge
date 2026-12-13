@@ -14,11 +14,14 @@ import sys
 import tempfile
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from mo2_codex_bridge.common import VERSION
-
+# Separate release pins so setup need not import code it has not checked.
+# They detect mixed extractions, not replacement of the installer itself.
+VERSION = '0.4.0'
+COMPONENT_SHA256 = 'bf2ea5874a1be098370edeb8f699569dfd0e725102be84d69c506de47f2af097'
+CONNECTOR_SHA256 = 'ed2cc1928fd9304df4543411b968d7320f07308d2698325b1acc65aff593341b'
 RECORD = '.bridge-install.json'
 CONNECTOR = 'mo2_bridge.pyz'
 CONNECTOR_RECORD = '.bridge-connector.json'
@@ -33,9 +36,9 @@ REQUIRED = {'__init__.py', 'common.py', 'dialogs.py', 'operations.py', 'persiste
             'nexus_native.py', 'nexus_archive.py', 'nexus_downloads.py', 'nexus_file_identity.py',
             'mod_change_previews.py', 'mod_placement.py', 'planned_profile_state.py',
             'mod_rename.py', 'native_rename_model.py', 'staged_payload.py', 'staged_recovery.py',
-            'staged_resume.py', 'recovery_history.py', 'recovery_storage.py', 'recovery_retention.py',
-            'recovery_retention_policy.py', 'recovery_retention_ledger.py', 'recovery_saved_profile.py', 'audit_log.py',
-            'profile_state_diff.py', 'disk_work.py'}
+            'staged_resume.py', 'recovery_history.py', 'recovery_storage.py', 'audit_log.py',
+            'mo2_settings.py', 'prospective_plugins.py', 'plugin_identity.py', 'nexus_archive_hashes.py', 'plugin_order_locks.py',
+            'profile_state_diff.py', 'disk_work.py', 'agent_reads.py'}
 
 
 class SetupInstallError(RuntimeError):
@@ -46,6 +49,30 @@ class SetupInstallError(RuntimeError):
 
 def digest(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def unique_settings(items):
+    settings = dict(items)
+    if len(settings) != len(items):
+        raise ValueError('Duplicate bridge setting')
+    return settings
+
+
+def release_digest(files):
+    """Bind each source name to its content. Only Git line endings may vary."""
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode('ascii') + b'\0')
+        digest.update(hashlib.sha256(files[name].replace(b'\r\n', b'\n')).digest())
+    return digest.hexdigest()
+
+
+def verify_component(payload):
+    component = dict(payload)
+    if (component.keys() != REQUIRED or any(type(raw) is not bytes for raw in component.values())
+            or release_digest(component) != COMPONENT_SHA256):
+        raise ValueError('Component files do not match this release. Extract a clean copy into an empty directory.')
+    return component
 
 
 def linked(path):
@@ -177,11 +204,10 @@ def source_payload(source):
     files = inventory(root)
     if files is None or not REQUIRED <= set(files):
         raise ValueError('Bridge release is missing required modules')
-    payload = {}
-    for name in code_inventory(files):
-        raw = (root / name).read_bytes()
-        ast.parse(raw, filename=name)
-        payload[name] = raw
+    members = code_inventory(files)
+    if members.keys() - REQUIRED:
+        raise ValueError('Bridge release contains unexpected Python modules. Extract it into an empty directory.')
+    payload = {name: (root / name).read_bytes() for name in members}
     for name, raw in payload.items():
         for node in ast.walk(ast.parse(raw, filename=name)):
             if isinstance(node, ast.ImportFrom) and node.level:
@@ -194,7 +220,7 @@ def source_payload(source):
         raise ValueError('Release component changed while it was being staged')
     if declared_version(payload['common.py']) != VERSION:
         raise ValueError('Setup and component versions do not match')
-    return payload
+    return verify_component(payload)
 
 
 def expected_record(value):
@@ -282,26 +308,43 @@ def atomic_bytes(path, raw, *, before):
             os.unlink(temporary)
 
 
+def _json_bytes(value):
+    return (json.dumps(value, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+
+
 def atomic_json(path, value):
     path = Path(path)
     before = digest(path.read_bytes()) if path.exists() else None
-    atomic_bytes(path, (json.dumps(value, indent=2, ensure_ascii=False) + '\n').encode('utf-8'), before=before)
+    atomic_bytes(path, _json_bytes(value), before=before)
 
 
-def remove_staged(root, expected, parent):
-    safe_path(root, parent)
-    if inventory(root) != expected:
-        raise ValueError('Staged component changed; retained for inspection')
-    for path in sorted(root.rglob('*'), key=lambda p: len(p.parts), reverse=True):
-        safe_path(path, root)
-        if path.is_dir():
-            path.rmdir()
-        else:
-            name = path.relative_to(root).as_posix()
-            if digest(path.read_bytes()) != expected[name]['sha256']:
-                raise ValueError('Staged file changed before removal; preserved')
+def _discard_spent_stage(mo2, root, staged):
+    # Only the flat tree created for this transaction is disposable. Never
+    # walk or remove an unfamiliar child, even an empty cache directory.
+    def file_identity(path):
+        info = path.stat(follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or not info.st_ino or info.st_nlink != 1
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError('Unfamiliar staged file')
+        return info.st_dev, info.st_ino, getattr(info, 'st_birthtime_ns', None), info.st_size, info.st_mtime_ns
+
+    try:
+        identity, expected = staged
+        if (expected.keys() != REQUIRED | {RECORD} or component_state(root, mo2) != staged
+                or {p.name for p in root.iterdir()} != expected.keys()):
+            return
+        identities = {name: file_identity(root / name) for name in expected}
+        for name, metadata in expected.items():
+            path = safe_path(root / name, mo2)
+            if (file_identity(path) != identities[name] or path.stat().st_size != metadata['bytes']
+                    or digest(path.read_bytes()) != metadata['sha256'] or file_identity(path) != identities[name]
+                    or component_identity(root, mo2) != identity):
+                return
             path.unlink()
-    root.rmdir()
+        if component_identity(root, mo2) == identity:
+            root.rmdir()
+    except (OSError, ValueError):
+        pass  # Cleanup cannot invalidate recovery or mask the setup error.
 
 
 def move_for_recovery(source, destination, expected, mo2, check_closed):
@@ -337,7 +380,156 @@ def recover_component(mo2, destination, stage, retired, original, staged, activa
     return 'original component restored and verified'
 
 
-def install(mo2, source, *, expected_current=None, check_closed=None, payload=None, expected_state=_UNSPECIFIED):
+def _swap_paths(mo2, transaction):
+    data = mo2 / 'plugins/data/mo2_codex_bridge'
+    return (safe_path(data / 'setup-backups' / transaction, mo2),
+            safe_path(data / 'setup-staging' / transaction, mo2))
+
+
+def _stage_component(mo2, destination, backup, stage, original, payload, check_closed):
+    stage.mkdir(parents=True)
+    for name, raw in payload.items():
+        with (stage / name).open('xb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    hashes = {n: digest(raw) for n, raw in payload.items()}
+    manifest = {'version': VERSION, 'files': hashes}
+    atomic_json(stage / RECORD, manifest)
+    staged = component_state(stage, mo2)
+    if (staged is None or code_inventory(staged[1]) != hashes
+            or staged[1].get(RECORD, {}).get('sha256') != digest(_json_bytes(manifest))):
+        raise ValueError('Staged component bytes do not match the release')
+    check_closed()
+    if component_state(destination, mo2) != original:
+        raise ValueError('Installed component changed during staging; newer work preserved')
+    backup.mkdir(parents=True)
+    if original is not None:
+        shutil.copytree(destination, backup / 'component')
+        if inventory(backup / 'component') != original[1]:
+            raise ValueError('Component recovery copy failed verification')
+    return staged
+
+
+def _pending_pair(mo2):
+    return safe_path(mo2 / 'plugins/data/mo2_codex_bridge/setup-pending.json', mo2)
+
+
+def _remove_pending(pending, raw, marker):
+    """Retire only the verified Windows file, even if its name is contested."""
+    import _winapi
+    import ctypes
+
+    before = pending.lstat()
+    marker.close()
+    # DELETE | GENERIC_READ, share reads only, open the reparse point itself.
+    handle = _winapi.CreateFile(str(pending), 0x10000 | _winapi.GENERIC_READ, 1, 0,
+                                _winapi.OPEN_EXISTING, 0x00200000, 0)
+    try:
+        # Re-opened with delete access. Check identity and bytes across the
+        # handoff, then retire by this handle without resolving the name again.
+        after = pending.lstat()
+        if (not after.st_ino or not os.path.samestat(before, after)
+                or after.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or after.st_size != len(raw) or _winapi.ReadFile(handle, len(raw) + 1) != (raw, 0)):
+            raise ValueError('Pending setup record changed before retirement; keep MO2 closed')
+        dispose = ctypes.WinDLL('kernel32', use_last_error=True).SetFileInformationByHandle
+        dispose.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+        dispose.restype = ctypes.c_int
+        flag = ctypes.c_ubyte(1)
+        if not dispose(handle, 4, ctypes.byref(flag), ctypes.sizeof(flag)):  # FileDispositionInfo
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+class _PendingRemovalError(OSError):
+    """Verified files, but the paired setup marker could not be retired."""
+
+
+class _SetupLocks(ExitStack):
+    """Keep the Windows files used in one decision stable through commit."""
+
+    def __init__(self):
+        super().__init__()
+        self.members = {}
+        self.absent = set()
+
+    def pin(self, path, *, directory=False):
+        if os.name == 'nt':
+            import _winapi
+
+            # FILE_SHARE_READ denies existing and new writers and replacement.
+            # Open reparse points themselves, never their targets.
+            flags = 0x00200000 | (0x02000000 if directory else 0)
+            handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 1, 0,
+                                        _winapi.OPEN_EXISTING, flags, 0)
+            self.callback(_winapi.CloseHandle, handle)
+        info = path.lstat()
+        ordinary = stat.S_ISDIR if directory else stat.S_ISREG
+        if not ordinary(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('Unverifiable setup path: ' + path.name)
+
+    def component(self, root, state, *, active=False):
+        if state is None:
+            self.absent.add(root)
+            return
+        self.pin(root, directory=True)
+        files = state[1]
+        self.members[root] = {name for name in files if '/' not in name}
+        cache = root / '__pycache__'
+        cached = {name.split('/', 1)[1] for name in files if '/' in name}
+        if cached or (not active and cache.exists()):
+            self.pin(cache, directory=True)
+            self.members[root].add(cache.name)
+            self.members[cache] = cached
+        for name in files:
+            self.pin(root / name)
+
+    def check_members(self):
+        # A directory handle prevents renaming, but not adding a new child.
+        # Recheck names only. The files are still held from before hashing.
+        for path, names in self.members.items():
+            if set(os.listdir(path)) != names:
+                raise ValueError('Component membership changed during setup; keep MO2 closed')
+        for path in self.absent:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError('Unexpected setup path appeared; keep MO2 closed: ' + path.name)
+
+    def retire(self, pending, raw):
+        self.check_members()
+        try:
+            try:
+                _remove_pending(pending, raw, self.marker)
+            except OSError as error:
+                self.check_members()
+                raise _PendingRemovalError(str(error)) from error
+            self.check_members()
+            if pending.exists():
+                raise ValueError('Pending setup record reappeared; keep MO2 closed')
+        except BaseException:
+            # A late addition during marker retirement must remain recoverable.
+            # Never replace a different writer's record.
+            try:
+                pending.lstat()
+            except FileNotFoundError:
+                with pending.open('xb') as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            raise
+
+
+def _verify_active_component(mo2, destination, staged):
+    if component_state(destination, mo2) != staged:
+        raise ValueError('Installed component changed during setup; keep MO2 closed')
+
+
+def install(mo2, source, *, expected_current=None, check_closed=None, payload=None, expected_state=_UNSPECIFIED,
+            prepared=None, pair_locks=None):
     """Install only the plugin component. Never register a client as a side effect."""
     mo2, source = validate_mo2(mo2), Path(source).resolve()
     check_closed = check_closed or ensure_mo2_closed
@@ -345,66 +537,78 @@ def install(mo2, source, *, expected_current=None, check_closed=None, payload=No
     check_closed()
     if payload is None:
         payload = source_payload(source)
-    original = component_state(destination, mo2)
-    if expected_state is not _UNSPECIFIED and original != expected_state:
+    else:
+        payload = verify_component(payload)
+    current = component_state(destination, mo2)
+    if expected_state is not _UNSPECIFIED and current != expected_state:
         raise ValueError('Installed component changed after paired preflight; files preserved')
+    if prepared is None:
+        if _pending_pair(mo2).exists():
+            raise ValueError('An interrupted paired setup requires the matching full installer; keep MO2 closed')
+        original = current
+        authorize_existing(destination, original[1] if original is not None else None, payload, expected_current)
+        backup, stage = _swap_paths(mo2, uuid.uuid4().hex)
+        staged = None
+    else:
+        backup, stage, original, staged = prepared
     before = original[1] if original is not None else None
-    authorize_existing(destination, before, payload, expected_current)
-    backup_root = safe_path(mo2 / 'plugins/data/mo2_codex_bridge/setup-backups', mo2)
-    backup = backup_root / uuid.uuid4().hex
-    stage = safe_path(backup_root.parent / 'setup-staging' / uuid.uuid4().hex, mo2)
     journal = {'version': VERSION, 'destination': str(destination), 'installed': False,
                'status': 'staging', 'backup': str(backup), 'original_component': before,
                'registration': 'not attempted by component installer', 'staging_path': str(stage),
                'retired_component': str(backup / 'retired-component')}
-    stage.mkdir(parents=True)
-    staged = None
     activation_attempted = False
     retired = backup / 'retired-component'
     try:
-        for name, raw in payload.items():
-            with (stage / name).open('xb') as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-        atomic_json(stage / RECORD, {'version': VERSION, 'files': {n: digest(raw) for n, raw in payload.items()}})
-        staged = component_state(stage, mo2)
-        if staged is None or code_inventory(staged[1]) != {n: digest(raw) for n, raw in payload.items()}:
-            raise ValueError('Staged component bytes do not match the release')
-        check_closed()
-        if component_state(destination, mo2) != original:
-            raise ValueError('Installed component changed during staging; newer work preserved')
-        backup.mkdir(parents=True)
-        if before is not None:
-            shutil.copytree(destination, backup / 'component')
-            if inventory(backup / 'component') != before:
-                raise ValueError('Component recovery copy failed verification')
+        if prepared is None:
+            staged = _stage_component(mo2, destination, backup, stage, original, payload, check_closed)
         journal['staged_component'] = staged[1]
-        journal['status'] = 'prepared; original recovery copy verified'
-        atomic_json(backup / 'setup-journal.json', journal)
+        if current != staged:
+            journal['status'] = 'prepared; original recovery copy verified'
+            atomic_json(backup / 'setup-journal.json', journal)
         check_closed()
-        if component_state(destination, mo2) != original:
+        if component_state(destination, mo2) != current:
             raise ValueError('Installed component changed before commit; newer work preserved')
-        if before is not None:
+        if before is not None and current == original:
+            if component_identity(retired, mo2) is not None:
+                raise ValueError('Retirement path already exists; files preserved')
             os.replace(destination, retired)
-            if component_state(retired, mo2) != original:
-                raise ValueError('The retired original changed before activation; files preserved')
+        # Also recheck the retired identity when resuming after this move.
+        if pair_locks is not None:
+            pair_locks.component(retired, original)
+        if before is not None and component_state(retired, mo2) != original:
+            raise ValueError('The retired original changed before activation; files preserved')
         check_closed()
-        if component_identity(destination, mo2) is not None:
-            raise ValueError('Component destination appeared before commit; preserve it')
-        if component_state(stage, mo2) != staged:
-            raise ValueError('The staged component changed before activation; files preserved')
-        activation_attempted = True
-        os.replace(stage, destination)
+        if current != staged:
+            if component_identity(destination, mo2) is not None:
+                raise ValueError('Component destination appeared before commit; preserve it')
+            if component_state(stage, mo2) != staged:
+                raise ValueError('The staged component changed before activation; files preserved')
+            activation_attempted = True
+            os.replace(stage, destination)
         if component_state(destination, mo2) != staged:
             raise ValueError('Installed component failed readback verification')
         check_closed()
         journal.update(installed=True, status='installed and verified')
-        atomic_json(backup / 'setup-journal.json', journal)
+        try:
+            atomic_json(backup / 'setup-journal.json', journal)
+        except Exception as error:
+            if current != staged:
+                raise
+            # A previous invocation already committed this verified pair.
+            # Keep its recovery marker and never undo it for a receipt error.
+            return dict(journal, installed_plugin=str(destination),
+                        error=str(error) or 'Could not save the resumed setup receipt')
+        if prepared is None:
+            with _SetupLocks() as locks:
+                locks.component(destination, staged, active=True)
+                _verify_active_component(mo2, destination, staged)
+                locks.check_members()
         # The retired original is itself retained beside the verified portable
         # recovery copy. Neither is under MO2's discoverable plugin directory.
         return dict(journal, installed_plugin=str(destination))
     except BaseException as error:
+        if pair_locks is not None:
+            pair_locks.close()  # Recovery may need to move the retired folder.
         try:
             check_closed()
             recovery = recover_component(mo2, destination, stage, retired, original, staged,
@@ -420,23 +624,22 @@ def install(mo2, source, *, expected_current=None, check_closed=None, payload=No
                 pass
         raise SetupInstallError(message, journal) from error
     finally:
-        if staged is not None:
-            try:
-                if component_state(stage, mo2) == staged:
-                    remove_staged(stage, staged[1], stage.parent)
-            except Exception:
-                pass  # Preserve an unfamiliar staged tree rather than delete it.
+        if staged is not None and prepared is None:
+            _discard_spent_stage(mo2, stage, staged)
 
 
 def connector_payload(mo2, source, component):
-    files = {'mo2_codex_bridge/' + name: raw for name, raw in component.items()}
+    files = {'mo2_codex_bridge/' + name: raw for name, raw in verify_component(component).items()}
+    inputs = {}
     for filename, member in (('mcp_server.py', '__main__.py'), ('client.py', 'client.py'), ('LICENSE', 'LICENSE')):
         path = safe_path(source / filename, source)
         if not path.is_file() or path.stat().st_size > MAX_CONNECTOR_BYTES:
             raise ValueError('Connector release is missing a valid ' + filename)
-        files[member] = path.read_bytes()
+        inputs[filename] = files[member] = path.read_bytes()
         if member.endswith('.py'):
             ast.parse(files[member], filename=filename)
+    if release_digest(inputs) != CONNECTOR_SHA256:
+        raise ValueError('Connector files do not match this release. Extract a clean copy into an empty directory.')
     record = {'format': 1, 'version': VERSION, 'mo2': str(mo2),
               'files': {name: digest(raw) for name, raw in files.items()}}
     archive = io.BytesIO()
@@ -496,16 +699,24 @@ def connector_install_lock(root):
         yield  # Closing the handle releases the lock, including on interruption.
 
 
-def read_settings(path, root):
+def read_settings(path, root, *, utf8=False):
     safe_path(path, root)
-    if not path.exists():
+    try:
+        info = path.stat()
+    except FileNotFoundError:
         return {}, None
-    if not path.is_file() or path.stat().st_size > MAX_CONNECTOR_BYTES:
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONNECTOR_BYTES:
         raise ValueError('Unexpected configuration file: ' + path.name)
     raw = path.read_bytes()
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError('Existing configuration is not an object: ' + path.name)
+    try:
+        # The connector reads config.json as UTF-8. Match it before any upgrade.
+        data = json.loads(raw.decode('utf-8-sig') if utf8 else raw, object_pairs_hook=unique_settings)
+        if not isinstance(data, dict):
+            raise ValueError
+    except (ValueError, RecursionError):
+        encoding = ' UTF-8' if utf8 else ''
+        raise ValueError(f'Expected a{encoding} JSON object with unique keys in {path.name}. '
+                         'Keep the original file and registration. Check and repair the settings before setup.') from None
     return data, digest(raw)
 
 
@@ -515,10 +726,14 @@ def targets_connector(args, server, mo2):
 
 
 def connector_configuration(mo2, source, config_path):
-    config, config_hash = read_settings(config_path, config_path.parent)
+    config, config_hash = read_settings(config_path, config_path.parent, utf8=True)
     previous_mo2 = config.get('mo2_path')
-    if previous_mo2 is not None and (not isinstance(previous_mo2, str) or Path(previous_mo2) != mo2):
-        raise ValueError('Existing connector settings belong to a different MO2 installation')
+    if config_hash is not None:
+        if not isinstance(previous_mo2, str) or '\0' in previous_mo2 or not Path(previous_mo2).is_absolute():
+            raise ValueError('Invalid or missing mo2_path in config.json. Preserve the file and registration. '
+                             'Verify the intended absolute MO2 folder and repair the file before setup.')
+        if Path(previous_mo2) != mo2:
+            raise ValueError('Existing connector settings belong to a different MO2 installation')
     config['mo2_path'] = str(mo2)
 
     mcp_path = source / '.mcp.json'
@@ -542,7 +757,113 @@ def connector_configuration(mo2, source, config_path):
                   author={'name': 'Project contributors'}, mcpServers='./.mcp.json',
                   interface={'displayName': 'MO2 Codex Bridge', 'shortDescription': 'Manage the running MO2',
                              'category': 'Productivity', 'capabilities': ['Read', 'Write', 'Interactive']})
-    return [(config_path, config, config_hash), (mcp_path, mcp, mcp_hash), (plugin_path, plugin, plugin_hash)]
+    # A preserved setting can parse but fail UTF-8 output. Encode all three
+    # before replacing the connector, component or first settings file.
+    prepared = []
+    for path, data, before in ((config_path, config, config_hash), (mcp_path, mcp, mcp_hash),
+                               (plugin_path, plugin, plugin_hash)):
+        try:
+            raw = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+        except (ValueError, RecursionError):
+            raise ValueError(f'Cannot encode {path.name} as UTF-8 JSON. Preserve the file and registration. '
+                             'Check and repair the settings before setup.') from None
+        prepared.append((path, raw, before))
+    return prepared
+
+
+def _component_stamp(state):
+    if state is None:
+        return None
+    identity, files = state
+    return [list(identity), digest(json.dumps(files, sort_keys=True).encode('ascii'))]
+
+
+def _pair_bytes(mo2, server, before, wanted, prepared, saved_identity, connector_backup):
+    backup, _, original, staged = prepared
+    record = {
+        'format': 1, 'transaction': backup.name, 'version': VERSION, 'mo2': str(mo2),
+        'connector': str(server), 'backup': str(backup),
+        'connector_backup': str(connector_backup) if connector_backup else None,
+        'previous_connector': digest(before) if before is not None else None,
+        'target_connector': digest(wanted), 'original': _component_stamp(original),
+        'staged': _component_stamp(staged), 'saved_identity': saved_identity,
+    }
+    return json.dumps(record, sort_keys=True, indent=2).encode('ascii')
+
+
+def _check_pair_records(mo2, backup, raw):
+    for path in (_pending_pair(mo2), safe_path(backup / 'paired-recovery.json', mo2)):
+        if path.stat().st_size != len(raw) or path.read_bytes() != raw:
+            raise ValueError('Paired recovery record changed; keep MO2 closed')
+
+
+def _check_pair_backups(mo2, root, server, before, wanted, prepared, backup, raw, locks):
+    folder, _, original, _ = prepared
+    locks.marker = locks.enter_context(_SetupLocks())
+    locks.marker.pin(_pending_pair(mo2))
+    locks.pin(safe_path(folder / 'paired-recovery.json', mo2))
+    locks.component(safe_path(folder / 'component', mo2), original)
+    if backup is not None:
+        locks.pin(safe_path(backup, root))
+    _check_pair_records(mo2, folder, raw)
+    if backup is not None and read_connector(backup, root) != before:
+        raise ValueError('Connector backup changed during setup; keep MO2 closed')
+    saved = component_state(folder / 'component', mo2)
+    if ((saved is None) != (original is None) or (saved and saved[1] != original[1])
+            or _pair_bytes(mo2, server, before, wanted, prepared, saved[0] if saved else None, backup) != raw):
+        raise ValueError('Component backup changed during setup; keep MO2 closed')
+
+
+def _resume_pair(mo2, root, server, observed, wanted, current, component, expected_current):
+    # Never follow a path supplied by a journal. Only a strictly validated
+    # transaction ID selects descendants of these two installation roots.
+    record, _ = read_settings(_pending_pair(mo2), mo2)
+    ticket = record.get('transaction')
+    if not isinstance(ticket, str) or not re.fullmatch('[a-f0-9]{32}', ticket):
+        raise ValueError('Unrecognized paired setup record')
+    backup, stage = _swap_paths(mo2, ticket)
+    saved = component_state(backup / 'component', mo2)
+    retired = component_state(backup / 'retired-component', mo2)
+    staged = component_state(stage, mo2)
+    # A kill can occur on either side of either rename. Directory identity
+    # distinguishes a same-version reinstall from an already activated copy.
+    if saved is not None and retired is None:
+        original = current
+    else:
+        original = retired
+        if current is not None:
+            if staged is not None:
+                raise ValueError('An unexpected component appeared during interrupted setup')
+            staged = current
+    if (staged is None or code_inventory(staged[1]) != {n: digest(raw) for n, raw in component.items()}
+            or (saved is None) != (original is None) or (saved and saved[1] != original[1])):
+        raise ValueError('Component or rollback copy does not match the interrupted upgrade')
+    connector_backup = None
+    if record.get('connector_backup') is not None:
+        connector_backup = safe_path(root / 'connector-backups' / ticket / CONNECTOR, root)
+        before = read_connector(connector_backup, root)
+        if before is None:
+            raise ValueError('Missing connector rollback copy')
+    else:
+        before = wanted if record.get('previous_connector') is not None else None
+    prepared = backup, stage, original, staged
+    raw = _pair_bytes(mo2, server, before, wanted, prepared, saved[0] if saved else None, connector_backup)
+    recorded = record.get('target_connector')
+    if isinstance(recorded, str) and re.fullmatch('[a-f0-9]{64}', recorded) and recorded != digest(wanted):
+        # ZIP compression may differ between Python builds. Diagnose this
+        # only if both records match all other reconstructed evidence.
+        expected = json.loads(raw)
+        expected['target_connector'] = recorded
+        if connector_backup is None and before is not None:
+            expected['previous_connector'] = recorded
+        _check_pair_records(mo2, backup, json.dumps(expected, sort_keys=True, indent=2).encode('ascii'))
+        raise ValueError('Rebuilt connector bytes differ from the recorded target. '
+                         'Retry with the same release package and Python interpreter used to start setup.')
+    _check_pair_records(mo2, backup, raw)
+    if observed != wanted and (observed != before or current != original):
+        raise ValueError('Unexpected connector or component during interrupted setup')
+    authorize_existing(backup / 'component', saved[1] if saved else None, component, expected_current)
+    return prepared, before, connector_backup, raw
 
 
 def install_with_connector(mo2, source, config_path, *, expected_current=None, register_codex=False):
@@ -554,29 +875,56 @@ def install_with_connector(mo2, source, config_path, *, expected_current=None, r
     if connector_version(wanted, mo2) != VERSION:
         raise ValueError('Connector and MO2 component versions differ')
     ensure_mo2_closed()
-    with connector_install_lock(root):
-        before = read_connector(server, root)
-        if before is not None:
-            refuse_downgrade(connector_version(before, mo2), 'permanent connector')
+    with connector_install_lock(root), _SetupLocks() as locks:
+        observed_connector = read_connector(server, root)
+        if observed_connector is not None:
+            refuse_downgrade(connector_version(observed_connector, mo2), 'permanent connector')
         settings = connector_configuration(mo2, server.parent, config_path)
         destination = safe_path(mo2 / 'plugins/mo2_codex_bridge', mo2)
-        original_component = component_state(destination, mo2)
-        authorize_existing(destination, original_component[1] if original_component is not None else None,
-                           component, expected_current)
-        backup = None
-        if before is not None and before != wanted:
-            backup = safe_path(root / 'connector-backups' / uuid.uuid4().hex / CONNECTOR, root)
-            atomic_bytes(backup, before, before=None)
-            if read_connector(backup, root) != before:
-                raise ValueError('Connector recovery copy failed verification')
+        current = component_state(destination, mo2)
+        pending = _pending_pair(mo2)
+        resumed = pending.exists()
+        if resumed:
+            try:
+                prepared, before, backup, raw = _resume_pair(
+                    mo2, root, server, observed_connector, wanted, current, component, expected_current)
+            except (ValueError, OSError) as error:
+                raise SetupInstallError('Interrupted setup could not be verified; keep MO2 closed: ' + str(error),
+                                        {'pending_setup': str(pending), 'registration': 'not attempted'}) from error
+            register_codex = False
+        else:
+            before = observed_connector
+            authorize_existing(destination, current[1] if current is not None else None, component, expected_current)
+            ticket = uuid.uuid4().hex
+            folder, stage = _swap_paths(mo2, ticket)
+            backup = None
+            if before is not None and before != wanted:
+                backup = safe_path(root / 'connector-backups' / ticket / CONNECTOR, root)
+                atomic_bytes(backup, before, before=None)
+                if read_connector(backup, root) != before:
+                    raise ValueError('Connector recovery copy failed verification')
+            try:
+                staged = _stage_component(mo2, destination, folder, stage, current, component, ensure_mo2_closed)
+            except BaseException as error:
+                raise SetupInstallError(str(error) or type(error).__name__,
+                                        {'backup': str(folder), 'recovery': 'no component changes',
+                                         'connector_recovery': 'connector unchanged',
+                                         'connector_backup': str(backup) if backup else None}) from error
+            prepared = folder, stage, current, staged
+            saved_identity = component_identity(folder / 'component', mo2)
+            raw = _pair_bytes(mo2, server, before, wanted, prepared, saved_identity, backup)
+            atomic_bytes(folder / 'paired-recovery.json', raw, before=None)
+            atomic_bytes(pending, raw, before=None)
+            _check_pair_records(mo2, folder, raw)
+        original_component = prepared[2]
         try:
             ensure_mo2_closed()
-            if before != wanted:
+            if observed_connector != wanted:
                 atomic_bytes(server, wanted, before=None if before is None else digest(before))
             if read_connector(server, root) != wanted:
                 raise ValueError('Permanent connector failed readback verification')
             report = install(mo2, source, expected_current=expected_current, payload=component,
-                             expected_state=original_component)
+                             expected_state=current, prepared=prepared, pair_locks=locks)
         except BaseException as error:
             recovery = 'connector unchanged'
             component_recovery = getattr(error, 'details', {}).get('recovery', '')
@@ -603,29 +951,90 @@ def install_with_connector(mo2, source, config_path, *, expected_current=None, r
                         raise ValueError('Connector changed after staging')
                     recovery = 'previous connector state verified'
                 except Exception as recovery_error:
-                    details = dict(getattr(error, 'details', {}), connector=str(server),
+                    details = dict(getattr(error, 'details', {}), connector=str(server), backup=str(prepared[0]),
                                    connector_backup=str(backup) if backup else None,
                                    connector_recovery='Manual recovery required: ' + str(recovery_error))
                     raise SetupInstallError(str(error), details) from error
+            if not component_uncertain:
+                try:
+                    with _SetupLocks() as recovery_locks:
+                        _check_pair_backups(mo2, root, server, before, wanted, prepared, backup, raw, recovery_locks)
+                        recovery_locks.component(destination, original_component)
+                        if before is None:
+                            recovery_locks.absent.add(server)
+                        else:
+                            recovery_locks.pin(server)
+                        if (component_state(destination, mo2) != original_component
+                                or read_connector(server, root) != before):
+                            raise ValueError('Rollback changed during verification')
+                        recovery_locks.retire(pending, raw)
+                    if not pending.exists():
+                        _discard_spent_stage(mo2, prepared[1], prepared[3])
+                except (ValueError, OSError):
+                    recovery += '; verify the pending pair before retrying'
             if isinstance(error, SetupInstallError):
-                error.details.update(connector=str(server), connector_backup=str(backup) if backup else None,
+                error.details.update(connector=str(server), backup=str(prepared[0]),
+                                     connector_backup=str(backup) if backup else None,
                                      connector_recovery=recovery)
             elif component_uncertain:
                 message = str(error) or type(error).__name__
                 raise SetupInstallError(message, {'status': 'component state uncertain', 'connector': str(server),
+                                                  'backup': str(prepared[0]),
                                                   'connector_backup': str(backup) if backup else None,
                                                   'connector_recovery': recovery}) from error
             raise
-        report.update(connector=str(server), connector_backup=str(backup) if backup else None)
         try:
-            connector_verified = read_connector(server, root) == wanted
-        except (OSError, ValueError):
-            connector_verified = False
-        if not connector_verified:
-            report.update(configuration='not attempted', registration='not attempted',
-                          error='Permanent connector changed during setup; inspect it before reopening MO2')
-        else:
+            _check_pair_backups(mo2, root, server, before, wanted, prepared, backup, raw, locks)
+            locks.pin(safe_path(server, root))
+            if read_connector(server, root) != wanted:
+                raise ValueError('Permanent connector changed during setup; inspect it before reopening MO2')
+            # Recheck the active directory identity and every staged hash
+            # after the final process query, receipt write and rollback reads.
+            try:
+                if not report.get('error'):
+                    journal = safe_path(prepared[0] / 'setup-journal.json', mo2)
+                    locks.pin(journal)
+                    expected = _json_bytes({k: v for k, v in report.items() if k != 'installed_plugin'})
+                    if journal.stat().st_size != len(expected) or journal.read_bytes() != expected:
+                        raise ValueError('Component journal changed during setup; keep MO2 closed')
+                locks.component(destination, prepared[3], active=True)
+                _verify_active_component(mo2, destination, prepared[3])
+                if report.get('error'):
+                    return dict(report, connector=str(server), connector_backup=str(backup) if backup else None,
+                                pending_setup=str(pending), registration='not attempted', configuration='not attempted',
+                                status='paired setup incomplete')
+                locks.retire(pending, raw)
+            except _PendingRemovalError:
+                raise
+            except Exception as error:
+                locks.close()
+                report.pop('installed_plugin', None)
+                previous = digest(_json_bytes(report))
+                report.update(installed=False, status='component installation unverified',
+                              error=str(error) or 'Could not verify the installed component')
+                try:
+                    journal = safe_path(prepared[0] / 'setup-journal.json', mo2)
+                    atomic_bytes(journal, _json_bytes(report), before=previous)
+                except (OSError, ValueError):
+                    report['journal_update'] = 'unverified; inspect the pending setup'
+                raise
+        except Exception as error:
+            return dict(report, connector=str(server), connector_backup=str(backup) if backup else None,
+                        pending_setup=str(pending), registration='not attempted', configuration='not attempted',
+                        status='paired setup incomplete' if report['installed'] else report['status'],
+                        error=str(error) or 'Could not verify the installed pair; keep MO2 closed')
+        if resumed:
+            report['interrupted_setup_resumed'] = True
+        report.update(connector=str(server), connector_backup=str(backup) if backup else None)
+        # The component has committed. A subsequent client failure must retain
+        # its installed status and recovery paths, without rerunning setup.
+        try:
             report.update(configure(mo2, server.parent, config_path, register_codex=register_codex, settings=settings))
+        except Exception as error:
+            report.update(configuration='unverified', registration='unverified' if register_codex else 'not requested',
+                          error=str(error) or type(error).__name__)
+        if report.get('interrupted_setup_resumed'):
+            report['registration'] = 'not attempted during interrupted setup recovery'
         return report
 
 
@@ -693,18 +1102,17 @@ def codex_registration(codex, server, mo2):
 
 
 def configure(mo2, source, config_path, *, register_codex=False, settings=None):
-    source, config_path = Path(source).resolve(), Path(config_path)
-    server = source / CONNECTOR
     result = {'configuration': 'in progress', 'registration': 'not requested', 'files_written': []}
     try:
+        source, config_path = Path(source).resolve(), Path(config_path)
+        server = source / CONNECTOR
         if not server.is_file():
             raise ValueError('Client server file is missing; component remains installed')
         if settings is None:
             settings = connector_configuration(mo2, source, config_path)
-        for path, value, before in settings:
+        for path, raw, before in settings:
             root = config_path.parent if path == config_path else source
             safe_path(path, root)
-            raw = (json.dumps(value, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
             atomic_bytes(path, raw, before=before)
             result['files_written'].append(str(path))
         result['configuration'] = 'written'
@@ -719,8 +1127,23 @@ def configure(mo2, source, config_path, *, register_codex=False, settings=None):
             result['configuration'] = 'failed'
         if register_codex:
             result['registration'] = 'failed' if result['registration'] == 'in progress' else 'not attempted'
-        result['error'] = str(error)
+        result['error'] = str(error) or type(error).__name__
     return result
+
+
+def _emit(report, code, *, diagnostic=False):
+    # Escaping preserves exact Unicode paths even on redirected legacy consoles.
+    # Output failure is separate from transaction failure.
+    line = json.dumps(report, ensure_ascii=True)
+    for stream in ((sys.stderr,) if diagnostic else (sys.stdout, sys.stderr)):
+        if stream is None:
+            continue
+        try:
+            print(line, file=stream, flush=True)
+            return code
+        except Exception:
+            continue
+    return code or (2 if report.get('installed') else 1)
 
 
 def main(argv=None):
@@ -728,7 +1151,7 @@ def main(argv=None):
     parser.add_argument('--mo2', required=True)
     parser.add_argument('--register-codex', action='store_true')
     parser.add_argument('--component-only', action='store_true', help='Install only the MO2 component; leave all client settings and registration untouched')
-    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--dry-run', action='store_true', help='Check the MO2 path and display target paths only')
     parser.add_argument('--expected-current-manifest', type=Path,
                         help='Explicitly reviewed version/files hashes for a legacy or locally repaired component')
     args = parser.parse_args(argv)
@@ -738,9 +1161,10 @@ def main(argv=None):
     source = Path(__file__).resolve().parent
     config_path = Path.home() / '.mo2-codex-bridge/config.json'
     if args.dry_run:
-        print(json.dumps({'version': VERSION, 'mo2': str(mo2), 'configuration': str(config_path),
-                          'server': str(config_path.parent / 'connector' / CONNECTOR), 'changes_made': False}))
-        return 0
+        return _emit({'version': VERSION, 'mo2': str(mo2), 'configuration': str(config_path),
+                      'server': str(config_path.parent / 'connector' / CONNECTOR), 'changes_made': False,
+                      'scope': 'paths_only',
+                      'limits': 'Checks MO2 and shows paths only. No package, upgrade or relocation checks.'}, 0)
     expected = json.loads(args.expected_current_manifest.read_text(encoding='utf-8')) if args.expected_current_manifest else None
     try:
         if args.component_only:
@@ -749,22 +1173,28 @@ def main(argv=None):
             report = install_with_connector(mo2, source, config_path, expected_current=expected,
                                             register_codex=args.register_codex)
     except SetupInstallError as error:
-        print(json.dumps(error.details, ensure_ascii=False))
-        return 1
+        if error.details.get('installed') is not True:
+            return _emit(error.details, 1)
+        report = dict(error.details, error=str(error) or type(error).__name__)
+    if report.get('installed'):
+        report['installed_version'] = VERSION
     if args.component_only:
-        report.update(configuration='not attempted; component-only', registration='not attempted; component-only', installed_version=VERSION)
-        print(json.dumps(report, ensure_ascii=False))
-        return 0
-    report['installed_version'] = VERSION
-    report['next_step'] = ('Open MO2 and start a fresh bridge client' if not report.get('error') else
-                           'Component is installed; resolve client configuration/registration separately')
-    print(json.dumps(report, ensure_ascii=False))
-    return 2 if report.get('error') else 0
+        report.update(configuration='not attempted; component-only', registration='not attempted; component-only')
+    elif report.get('pending_setup'):
+        report['next_step'] = 'Keep MO2 closed. Check the pending setup and both recovery paths before continuing.'
+    elif report.get('registration') == 'preserved; disabled' and not report.get('error'):
+        report['next_step'] = 'The Codex connector remains disabled. Enable mo2_bridge in Codex only if you want to connect.'
+    elif report.get('interrupted_setup_resumed') and args.register_codex and not report.get('error'):
+        report['next_step'] = 'Setup recovered without registering Codex. Check the registration separately.'
+    else:
+        report['next_step'] = ('Open MO2 and start a fresh bridge client' if not report.get('error') else
+                               'Component is installed. Check the connector, configuration and registration before opening MO2.')
+    return _emit(report, 2 if report.get('error') else 0)
 
 
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
     except Exception as error:
-        print(json.dumps({'installed': False, 'version': VERSION, 'error': str(error)}), file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(_emit({'installed': False, 'version': VERSION, 'error': str(error) or type(error).__name__},
+                               1, diagnostic=True))

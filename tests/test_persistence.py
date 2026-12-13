@@ -2,6 +2,7 @@
 import json
 import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import test_bridge
@@ -62,6 +63,40 @@ class PersistenceTests(unittest.TestCase):
         self.ops.wait_until = wait
         self.change('set_plugin_order', plugins=['Master.esm', 'Other.esp', 'Child.esp'])
         self.assertEqual(polls, [False, True])
+
+    def test_activation_saved_at_deadline_is_verified_without_repeating_save(self):
+        pl = self.organizer.pl
+        pl.defer_save = True
+
+        def wait(check, timeout):
+            self.assertEqual(timeout, 5000)
+            self.assertFalse(check())
+            pl.write_files()
+            return False
+
+        self.ops.wait_until = wait
+        with patch.object(pl, 'setState', wraps=pl.setState) as change:
+            result = self.change('set_plugin_active', plugin='Child.esp', active=False)
+        change.assert_called_once_with('Child.esp', test_bridge.PluginState.INACTIVE)
+        self.assertTrue(result['persisted'])
+        self.assertEqual(pl.commit_calls, [('Child.esp', 1)])
+        self.assertEqual(pl.loadOrder('Child.esp'), -1)
+        self.assertNotIn('*Child.esp', (self.root / 'profile/plugins.txt').read_text())
+
+    def test_deadline_saved_lists_do_not_override_changed_native_indices(self):
+        pl = self.organizer.pl
+        pl.defer_save = True
+
+        def wait(check, timeout):
+            self.assertFalse(check())
+            pl.write_files()
+            pl.derived['Child.esp'] = 7
+            return False
+
+        self.ops.wait_until = wait
+        with self.assertRaisesRegex(RuntimeError, 'derived plugin indexes changed after verification'):
+            self.change('set_plugin_active', plugin='Child.esp', active=False)
+        self.assertEqual(pl.commit_calls, [('Child.esp', 1)])
 
     def test_save_timeout_is_failure_without_rollback(self):
         self.add_plugin()

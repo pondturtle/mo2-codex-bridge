@@ -170,7 +170,8 @@ class RoutineSavedProfileTests(unittest.TestCase):
             self.assertFalse(predicate())
             pl = self.organizer.pl
             pl.active.remove('Child.esp')
-            pl.write_files()
+            # Leave the plugin save pending so only the live revision differs
+            # from the planned state when the mod-list writer catches up.
             ml.write_files()
             return predicate()
 

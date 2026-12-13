@@ -34,8 +34,11 @@ class SetupSafetyTests(unittest.TestCase):
             (self.package / name).write_text("VERSION = " + repr(setup.VERSION) + '\n' if name == 'common.py' else '# new release ' + name + '\n', encoding='utf-8')
         (self.source / 'mcp_server.py').write_text('# fake server; never run\n')
         (self.source / setup.CONNECTOR).write_bytes(b'fixture connector for configuration checks')
+        self.enterContext(patch.object(setup, 'COMPONENT_SHA256', self.fixture_digest()))
         self.destination = self.mo2 / 'plugins/mo2_codex_bridge'
         self.closed_calls = 0
+    def fixture_digest(self):
+        return setup.release_digest({name: (self.package / name).read_bytes() for name in setup.REQUIRED})
     def closed(self):
         self.closed_calls += 1
     def install(self, **kwargs):
@@ -323,7 +326,8 @@ class SetupSafetyTests(unittest.TestCase):
         expected = self.legacy()
         expected['version'] = '0.1.3-local.10-candidate.1'
         (self.destination / setup.RECORD).write_text(json.dumps(expected))
-        with patch.object(setup, 'VERSION', proposed):
+        with (patch.object(setup, 'VERSION', proposed),
+              patch.object(setup, 'COMPONENT_SHA256', self.fixture_digest())):
             for manifest in (None, expected):
                 with self.subTest(reviewed=manifest is not None):
                     with self.assertRaisesRegex(ValueError, 'implicit downgrade'):

@@ -170,7 +170,7 @@ class VirtualizedToolGuardTests(unittest.TestCase):
             data = Path(folder) / "bridge"
             operations = Operations(None, None, data, None)
             operations.running = self.guard
-            operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact"})
+            operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": []})
             operations._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             operations.install_archive = Mock(return_value={"simulated": True})
             params = {"expected_profile": "Fixture", "expected_revision": "exact"}

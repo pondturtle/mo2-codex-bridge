@@ -12,7 +12,7 @@ from .common import safe_existing_name
 from .conflict_scan import _TreeWatch, _directory_stamp
 from .nexus_archive import _DOWNLOAD_CHANGES, _linked
 from .nexus_file_identity import pin_directory, windows_files
-from .plugin_identity import windows_name_key
+from .plugin_identity import plugin_filename_key, windows_name_key
 
 
 _MAX_ENTRIES = 100_000
@@ -25,6 +25,7 @@ class _RemovalTargetEvidence:
     root: Path
     identity: tuple[str, str]
     portable_facts: dict | None
+    root_plugins: frozenset[str]
 
 
 def _identity(root):
@@ -56,6 +57,7 @@ def _hold_ancestors(root):
 def validate_removal_target(root, identity, cancelled=None):
     """Reject unsafe descendants without opening file contents, even on large mods."""
     seen = 0
+    root_plugins = set()
     deadline = monotonic() + _MAX_SECONDS
     # Windows watches supply the post-worker proof. The non-Windows fallback
     # is also used by portable tests which lack native MO2 and Windows watches.
@@ -97,6 +99,8 @@ def validate_removal_target(root, identity, cancelled=None):
                         scan(child, depth + 1)
                     elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise ValueError('Linked or nonregular files prevent verified mod removal')
+                    elif depth == 0 and child.suffix.lower() in {'.esp', '.esm', '.esl'}:
+                        root_plugins.add(plugin_filename_key(name))
             if _directory_stamp(folder) != before:
                 raise ValueError('Removal target changed during verification')
 
@@ -105,7 +109,35 @@ def validate_removal_target(root, identity, cancelled=None):
     with _hold_ancestors(root):
         scan(root, 0)
         check_budget()
-    return _RemovalTargetEvidence(root, tuple(identity), portable_facts)
+    return _RemovalTargetEvidence(root, tuple(identity), portable_facts, frozenset(root_plugins))
+
+
+def _require_empty_separator(root):
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name.lower() == 'meta.ini':
+                info = (root / entry.name).lstat()
+                if stat.S_ISREG(info.st_mode) and not _linked(info) and info.st_nlink == 1:
+                    continue
+            raise ValueError('Separator contains unexpected files; removal refused')
+
+
+@contextmanager
+def observe_empty_separator(root):
+    """Release the directory pin only after the final empty check for native removal."""
+    with _hold_ancestors(root), pin_directory(root, verify_filesystem=True) as stable, ExitStack() as stack:
+        if not stable:
+            raise ValueError('Separator removal requires verified directory change tracking')
+        watch = None
+        if os.name == 'nt':
+            watch = _TreeWatch(root, changes=_DOWNLOAD_CHANGES)
+            stack.callback(watch.close)
+        stamp = _directory_stamp(root)
+        _require_empty_separator(root)
+        yield
+        _require_empty_separator(root)
+        if _directory_stamp(root) != stamp or (watch is not None and not watch.current()):
+            raise ValueError('Separator changed before removal')
 
 
 @contextmanager

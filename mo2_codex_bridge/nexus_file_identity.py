@@ -6,6 +6,7 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import stat
+import struct
 
 
 _REPARSE_POINT = 0x400
@@ -24,6 +25,7 @@ _OPEN_EXISTING = 3
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 _FILETIME_UNIX_EPOCH = 116444736000000000
+_FSCTL_READ_FILE_USN_DATA = 0x900EB
 
 
 @lru_cache(maxsize=1)
@@ -47,6 +49,11 @@ def windows_files():
         wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPWSTR, wintypes.DWORD,
     ]
     kernel.GetVolumeInformationByHandleW.restype = wintypes.BOOL
+    kernel.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.LPDWORD, wintypes.LPVOID,
+    ]
+    kernel.DeviceIoControl.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     return kernel
@@ -195,8 +202,37 @@ def file_handle_signature(fd: int) -> list[str]:
     return [str(value) for value in _signature(fd)]
 
 
-def _pinned_windows_signature(path: Path) -> list[str] | None:
-    """Collect the worker's same six fields directly from a pinned file handle."""
+def _file_usn(handle):
+    """Return a per-file sequence number or None if the worker must pin and recheck bytes."""
+    data = ctypes.create_string_buffer(1024)
+    size = wintypes.DWORD()
+    if not windows_files().DeviceIoControl(handle, _FSCTL_READ_FILE_USN_DATA, None, 0,
+                                          data, len(data), ctypes.byref(size), None):
+        return None
+    length, version = struct.unpack_from('<IH', data)
+    # USN_RECORD_V2 and V3 differ in the width of both file reference numbers.
+    offset = {2: 24, 3: 40}.get(version)
+    if offset is None or not offset + 8 <= length <= size.value <= len(data):
+        return None
+    usn = struct.unpack_from('<q', data, offset)[0]
+    return str(usn) if usn > 0 else None
+
+
+def download_signature(fd, signature):
+    """Extend transient evidence only. Persistent file identities keep six fields."""
+    if os.name != 'nt':
+        return signature
+    import msvcrt
+    return [*signature, _file_usn(msvcrt.get_osfhandle(fd))]
+
+
+def content_signature(fd):
+    """Include the Windows change sequence for transient staged and rename checks."""
+    return download_signature(fd, file_handle_signature(fd))
+
+
+def _pinned_windows_signature(path: Path, *, download=False, held=None) -> list[str] | None:
+    """Sample from a raw handle so a large group need not use one CRT descriptor per file."""
     kernel = windows_files()
     access = _FILE_READ_ATTRIBUTES | _FILE_READ_DATA
     handle, name = _raw_windows_file(kernel, path, access, _FILE_SHARE_READ)
@@ -223,35 +259,54 @@ def _pinned_windows_signature(path: Path) -> list[str] | None:
         if not inode:
             raise ValueError("The download file does not expose a stable identity")
         mtime_ns = (basic.write - _FILETIME_UNIX_EPOCH) * 100
-        return [str(value) for value in (identity.volume, inode, standard.end_of_file, mtime_ns,
-                                         standard.links, basic.change)]
+        result = [str(value) for value in (identity.volume, inode, standard.end_of_file, mtime_ns,
+                                          standard.links, basic.change)]
+        if download:
+            result.append(_file_usn(handle))
+        if held is not None:
+            held.callback(kernel.CloseHandle, handle)
+            handle = None
+        return result
     finally:
-        kernel.CloseHandle(handle)
+        if handle is not None:
+            kernel.CloseHandle(handle)
 
 
-def pinned_path_change_signature(path: Path) -> list[str]:
+def pinned_path_change_signature(path: Path, *, download=False, held=None) -> list[str]:
     """Recheck a known leaf from a handle that denies concurrent writes and renames."""
     if os.name != "nt":
         return path_change_signature(path, deny_writers=True)
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("The download file must have an absolute local path")
-    signature = _pinned_windows_signature(path)
+    signature = _pinned_windows_signature(path, download=download, held=held)
     if signature is not None:
         return signature
     # Drivers with missing native metadata must still supply an exact proof
     # via the same restricted open and existing signature implementation.
     fd = open_windows_file(path, access=_FILE_READ_ATTRIBUTES | _FILE_READ_DATA, sharing=_FILE_SHARE_READ)
     try:
-        return file_handle_signature(fd)
+        signature = file_handle_signature(fd)
+        if download:
+            signature = download_signature(fd, signature)
+        if held is not None:
+            held.callback(os.close, fd)
+            fd = None
+        return signature
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
-def path_change_signature(path: Path, *, deny_writers: bool = False) -> list[str]:
+def path_change_signature(path: Path, *, deny_writers: bool = False, download=False, held=None) -> list[str]:
     """Observe an expected leaf without reading bytes, optionally refusing Windows writers."""
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("The download file must have an absolute local path")
     before = _regular_identity(path.lstat())
+    if os.name == 'nt' and held is not None and deny_writers:
+        signature = pinned_path_change_signature(path, download=download, held=held)
+        if (signature[:5] != list(map(str, before)) or _regular_identity(path.lstat()) != before):
+            raise ValueError("The download file changed while checking its identity")
+        return signature
     if os.name == "nt":
         access, sharing = _FILE_READ_ATTRIBUTES, _FILE_SHARE_ALL
         if deny_writers:
@@ -267,6 +322,7 @@ def path_change_signature(path: Path, *, deny_writers: bool = False) -> list[str
         if (signature[:-1] != before or _regular_identity(after) != before
                 or (os.name != "nt" and after.st_ctime_ns != signature[-1])):
             raise ValueError("The download file changed while checking its identity")
-        return [str(value) for value in signature]
+        result = [str(value) for value in signature]
+        return download_signature(fd, result) if download else result
     finally:
         os.close(fd)

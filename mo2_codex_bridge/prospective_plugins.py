@@ -169,10 +169,31 @@ def comparison_mods(ops, mods, proofs=None, *, saved_modlist=None):
     return result
 
 
+class ProviderIndex:
+    """Names from one snapshot only. Never cache resolved paths or VFS evidence."""
+
+    def __init__(self, mods):
+        self.mods = mods
+        self.by_name = {}
+        self.collisions = {}
+        for row in mods:
+            key = windows_name_key(row['name'])
+            if key in self.by_name:
+                self.collisions.setdefault(key, [self.by_name[key]]).append(row)
+            else:
+                self.by_name[key] = row
+
+    def matches(self, key):
+        if key in self.collisions:
+            return self.collisions[key]
+        return (self.by_name[key],) if key in self.by_name else ()
+
+
 def provider_identity(plugin, mods, resolver=None):
+    index = mods if isinstance(mods, ProviderIndex) else ProviderIndex(mods)
     origin = plugin['origin']
     origin_key = windows_name_key(origin)
-    matches = [item for item in mods if windows_name_key(item['name']) == origin_key]
+    matches = index.matches(origin_key)
     alias = False
     if not matches:
         try:
@@ -180,7 +201,8 @@ def provider_identity(plugin, mods, resolver=None):
         except (UnicodeError,LookupError):
             decoded = origin
         if decoded != origin:
-            matches = [item for item in mods if item['name'] == decoded]
+            candidates = index.matches(windows_name_key(decoded))
+            matches = [item for item in candidates if item['name'] == decoded]
             alias = bool(matches)
     if not matches:
         return {'origin':origin_key,'origin_path':None}
@@ -195,7 +217,7 @@ def provider_identity(plugin, mods, resolver=None):
         if (Path(plugin['name']).name != plugin['name'] or winner != root/plugin['name']
                 or not winner.is_file()):
             raise ValueError('Cached provider alias differs from current VFS winner: '+plugin['name'])
-    return {'origin': windows_name_key(mod['name']), 'origin_path': _lexical(root)}
+    return {'origin': windows_name_key(mod['name']) if alias else origin_key, 'origin_path': _lexical(root)}
 
 
 def facts(plugin, mods, resolver=None):
@@ -286,7 +308,8 @@ def verify_activation_providers(ops, snapshot, keys):
     original = _inventory(snapshot['plugins'])
     if not set(keys) <= original.keys():
         raise ValueError('An affected plugin disappeared before activation verification')
-    identities = {key: provider_identity(original[key], mods, ops.o.resolvePath) for key in keys}
+    providers = ProviderIndex(mods)
+    identities = {key: provider_identity(original[key], providers, ops.o.resolvePath) for key in keys}
     _require_activation_providers(ops, original, identities, mods, keys)
 
 
@@ -354,9 +377,13 @@ def _inventory(plugins):
     return rows
 
 
-def plan_activation(ops, before, current, new_name, headers, *, disabling=None, target_priority=None):
+def plan_activation(ops, before, current, new_name, headers, *, disabling=None, target_priority=None,
+                    preview_index=None):
     original = _inventory(before['plugins'])
-    expected = {key:{**facts(item,before['mods'],ops.o.resolvePath),'active':item['active']} for key,item in original.items()}
+    if preview_index is not None and (current is not before or preview_index.mods is not before['mods']):
+        raise ValueError('Provider index belongs to a different preview snapshot')
+    providers = preview_index or ProviderIndex(before['mods'])
+    expected = {key:{**facts(item,providers,ops.o.resolvePath),'active':item['active']} for key,item in original.items()}
     provider_keys = activation_provider_keys(ops, before['mods'], original, expected, headers, disabling)
     _require_activation_providers(ops, original, expected, before['mods'], provider_keys)
     new_key = windows_name_key(new_name)
@@ -373,6 +400,8 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
     old_owned = {key for key,item in expected.items() if item['origin']==disabled}
     if old_owned-set(headers):
         raise ValueError('Updated contents omit an existing plugin identity; explicit review required')
+    if headers and current is not before:
+        providers = ProviderIndex(current['mods'])
     for key, header in headers.items():
         old = original.get(key)
         if old is None or expected[key]['origin']==disabled:
@@ -389,7 +418,7 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
             continue
         if old is not None and key in primary:
             raise ValueError('New contents would replace a visible primary plugin provider')
-        expected[key]={**facts(header,current['mods'],ops.o.resolvePath),'active':old['active'] if old is not None else None}
+        expected[key]={**facts(header,providers,ops.o.resolvePath),'active':old['active'] if old is not None else None}
     # Newly visible plugins may be enabled by MO2. Budget slots for those
     # plugins before any native activation, including the both-enabled stage.
     full_count = sum(item['active'] is not False and not item['light'] for item in expected.values())
@@ -499,9 +528,10 @@ def verify_activation(ops, plan, current, *, before_order_commit=False):
             raise RuntimeError('Order repair requires newly introduced plugin identities')
     elif list(map(plugin_filename_key, order)) != plan['order']:
         raise RuntimeError('Plugin order differs from the preflight insertion plan')
+    providers = ProviderIndex(current_mods)
     for key,wanted in plan['expected'].items():
         item = actual[key]
-        if facts(item,current_mods,ops.o.resolvePath)!={name:value for name,value in wanted.items() if name!='active'}:
+        if facts(item,providers,ops.o.resolvePath)!={name:value for name,value in wanted.items() if name!='active'}:
             raise RuntimeError('Observed plugin provider/header differs from prospective proof: '+item['name'])
         if wanted['active'] is not None and item['active']!=wanted['active']:
             raise RuntimeError('Existing plugin activation changed during archive operation: '+item['name'])

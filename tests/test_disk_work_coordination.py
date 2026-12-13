@@ -21,6 +21,7 @@ class DiskCoordinationTests(OperationFixture):
         game = self.organizer.managedGame()
         game.gameNexusName = lambda: 'skyrimspecialedition'
         self.organizer.appVersion = lambda: SimpleNamespace(displayString=lambda *_: '2.5.2')
+        self.enterContext(patch('mo2_codex_bridge.plugin_order_locks.live_locked_names', return_value=()))
         self.payload = b'exact offline Nexus archive'
         self.local_archive = self.root / 'downloads' / 'Fixture.7z'
         self.local_archive.write_bytes(self.payload)

@@ -109,14 +109,18 @@ def _direct_child(entry, root):
     return _path_key(entry['path']) == ntpath.join(_path_key(root), entry['name'].lower())
 
 
+def _inferred_name(entry):
+    match = _RESTORE_NAME.fullmatch(entry['name'])
+    return match.group(1) if match is not None else None
+
+
 def _associate(backup, names, root):
     result = {'status': 'unresolved', 'inferred_mod_name': None,
               'target_mod_name': None, 'target_mod_path': None,
               'basis': 'MO2 2.5.2 restore-name rule; metadata inference only'}
-    match = _RESTORE_NAME.fullmatch(backup['name'])
-    if match is None:
+    inferred = _inferred_name(backup)
+    if inferred is None:
         return dict(result, reason='Native backup classification does not supply a restore-name mapping')
-    inferred = match.group(1)
     result['inferred_mod_name'] = inferred
     problem = _ordinary_name_problem(inferred)
     if problem:
@@ -185,32 +189,31 @@ def browse_native_mod_backups(organizer, params):
     names = {}
     for entry in model['entries']:
         names.setdefault(windows_name_key(entry['name']), []).append(entry)
-    backups = []
-    for entry in model['entries']:
-        if entry['isBackup']:
-            backups.append({'name': entry['name'], 'display_name': entry['display_name'],
-                            'path': entry['path'], 'native_is_backup': True,
-                            'association': _associate(entry, names, model['mods_root']),
-                            'content_verified': False, 'historical_completeness': 'unknown',
-                            'restore_ready': False})
+    backups = [entry for entry in model['entries'] if entry['isBackup']]
     selection = {'mod': selected, 'status': 'not_requested'}
     matched = backups
     if selected is not None:
-        exact = [entry for entry in model['entries'] if entry['name'] == selected]
-        selection['status'] = 'resolved' if (exact and len(names[windows_name_key(selected)]) == 1
-            and not any(exact[0][flag] for flag in ('isBackup', 'isForeign', 'isOverwrite', 'isSeparator'))
-            and not _ordinary_name_problem(selected) and _direct_child(exact[0], model['mods_root'])) else 'unresolved'
+        selected_key = windows_name_key(selected)
+        candidates = names.get(selected_key, [])
+        exact = next((entry for entry in candidates if entry['name'] == selected), None)
+        selection['status'] = 'resolved' if (exact and len(candidates) == 1
+            and not any(exact[flag] for flag in ('isBackup', 'isForeign', 'isOverwrite', 'isSeparator'))
+            and not _ordinary_name_problem(selected) and _direct_child(exact, model['mods_root'])) else 'unresolved'
         selection['reason'] = ('Exact ordinary mod name exists in the native model; backup associations remain inferred'
                                if selection['status'] == 'resolved' else
                                'No exact ordinary original was resolved; matching inferred or candidate names may still be shown')
         def matches(entry):
-            association = entry['association']
-            inferred = association['inferred_mod_name']
-            return (selected in (inferred, association['target_mod_name'])
-                    or (inferred is not None and any(candidate['name'] == selected
-                        for candidate in names.get(windows_name_key(inferred), []))))
+            inferred = _inferred_name(entry)
+            # A resolved target must equal the inferred name. An exact native
+            # candidate also matches even if association evidence is incomplete.
+            return (selected == inferred or (exact is not None and inferred is not None
+                                             and windows_name_key(inferred) == selected_key))
         matched = [entry for entry in backups if matches(entry)]
-    page = matched[offset:offset + limit]
+    page = [{'name': entry['name'], 'display_name': entry['display_name'],
+             'path': entry['path'], 'native_is_backup': True,
+             'association': _associate(entry, names, model['mods_root']),
+             'content_verified': False, 'historical_completeness': 'unknown',
+             'restore_ready': False} for entry in matched[offset:offset + limit]]
     return {'read_only': True, 'scope': 'Native MO2 mod-content backup metadata; not bridge snapshots or external backups',
             'mo2_version': model['mo2_version'], 'mods_root': model['mods_root'],
             'model_inventory_complete': True, 'inventory_revision': revision,

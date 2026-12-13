@@ -4,7 +4,8 @@ import json
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from mo2_codex_bridge import managed_operations
+from mo2_codex_bridge import managed_operations, staged_payload
+from mo2_codex_bridge.archive_worker import ArchiveVerificationError
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.staged_recovery import STAGED_STATE_PROOF_VERSION, stage_state_digest
 import test_operation_fixes as fixtures
@@ -38,7 +39,13 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         job = {'job_id': JOB_ID, 'action': 'update_archive', 'status': 'running', 'params': params}
         self.store.reserve(job, mutation=True)
         self.ops.link_job_backup = lambda path: self.store.link_backup(job, path)
-        result = self.ops.dispatch('update_archive', params)
+        self.update_params = params
+        try:
+            result = self.ops.dispatch('update_archive', params)
+        except Exception as error:
+            job.update(status='failed', failure=error.bridge_failure)
+            self.store.complete(job)
+            raise
         job.update(status='done', result=result)
         self.store.complete(job)
         return result
@@ -159,6 +166,151 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         self.assertNotIn('proof', self.checkpoint())
         self.assertEqual(self.checkpoint()['proof_reason'], 'Staged files do not match the direct ZIP payload')
 
+    def assert_staged_refusal(self, error, reason):
+        failure = error.bridge_failure
+        self.assertEqual(failure['reason'], reason)
+        self.assertTrue(failure['changes_may_have_occurred'])
+        self.assertTrue(self.ops.is_active('B'))
+        self.assertFalse(self.ops.is_active('Replacement'))
+        self.assertEqual((self.root / 'mods/Replacement/options.ini').read_bytes(), b'value=new\n')
+        journal = self.checkpoint()
+        self.assertEqual(journal['phase'], 'staged')
+        self.assertEqual(journal['proof_failure'], reason)
+        self.assertEqual(journal['backup_id'], failure['backup_id'])
+        self.assertNotIn('proof', journal)
+        durable = self.reopen_receipts()
+        self.assertEqual(durable['status'], 'failed')
+        self.assertEqual(durable['failure']['backup_id'], journal['backup_id'])
+        self.assertEqual(self.store.lookup(JOB_ID, 'update_archive', self.update_params), durable)
+        review = self.preview()
+        self.assertEqual(review['status'], 'manual_review')
+        self.assertFalse(review['eligible_for_resume_review'])
+        self.assertFalse(review['verified'])
+        self.assertIn('staged_payload_not_verified', review['blockers'])
+        self.assertEqual(len(self.install_calls), 1)
+
+    def test_unreadable_payload_refuses_before_changing_priorities_or_activation(self):
+        with (patch.object(staged_payload, '_staged_stream', side_effect=PermissionError('fixture unreadable')),
+              patch.object(managed_operations, '_move') as move,
+              patch.object(self.organizer.ml, 'setActive') as activate,
+              self.assertRaises(PermissionError) as refusal):
+            self.start_update(activate=True)
+        move.assert_not_called()
+        activate.assert_not_called()
+        self.assert_staged_refusal(refusal.exception, 'staged_payload_read_failed')
+        self.assertIn('could not be read', self.checkpoint()['proof_reason'])
+
+    def assert_staged_worker_refusal(self, reason):
+        run = self.ops.archive_verifier.run
+
+        def fail_capture(task, *args, **kwargs):
+            if getattr(task, 'func', task) is managed_operations.capture_staged_payload_with_evidence:
+                raise ArchiveVerificationError(reason, 'fixture staged worker failure')
+            return run(task, *args, **kwargs)
+
+        with (patch.object(self.ops.archive_verifier, 'run', side_effect=fail_capture),
+              patch.object(managed_operations, '_move') as move,
+              self.assertRaises(ArchiveVerificationError) as refusal):
+            self.start_update(activate=True)
+        move.assert_not_called()
+        self.assert_staged_refusal(refusal.exception, reason)
+
+    def test_staged_worker_timeout_keeps_original_active(self):
+        self.assert_staged_worker_refusal('archive_verification_timeout')
+
+    def test_staged_worker_cancellation_keeps_original_active(self):
+        self.assert_staged_worker_refusal('archive_verification_cancelled')
+
+    def test_stage_only_read_error_reports_unverified_stage_without_reinstalling(self):
+        with patch.object(staged_payload, '_staged_stream', side_effect=PermissionError('fixture unreadable')):
+            result = self.start_update(activate=False)
+        self.assertTrue(result['installed'])
+        self.assertFalse(result['update_activated'])
+        warning, = result['warnings']
+        self.assertIn('could not be verified', warning)
+        self.assertEqual(self.checkpoint()['proof_failure'], 'staged_payload_read_failed')
+        self.assertNotIn('proof', self.checkpoint())
+        self.reopen_receipts()
+        self.assertEqual(self.preview()['warnings'], [warning])
+        self.assertTrue(self.ops.is_active('B'))
+        self.assertFalse(self.ops.is_active('Replacement'))
+        self.assertEqual(len(self.install_calls), 1)
+
+    def test_changed_plain_zip_layout_does_not_authorize_native_fallback(self):
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('Data/options.ini', b'value=new\n')
+        with self.assertRaises(staged_payload.StagedPayloadMismatch) as refusal:
+            self.start_update(activate=True)
+        self.assert_staged_refusal(refusal.exception, 'staged_payload_mismatch')
+
+    def test_malformed_zip_cannot_use_native_fallback_by_naming_a_fomod_entry(self):
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('fomod/ModuleConfig.xml', '<config/>')
+            archive.writestr('../unsafe.ini', 'x')
+        with self.assertRaisesRegex(ValueError, 'Unsafe path') as refusal:
+            self.start_update(activate=True)
+        self.assert_staged_refusal(refusal.exception, 'staged_payload_verification_failed')
+
+    def test_corrupt_fomod_payload_does_not_authorize_native_fallback(self):
+        self.make_plain_archive(fomod=True)
+        contents = self.archive.read_bytes()
+        self.assertEqual(contents.count(b'value=new\n'), 1)
+        self.archive.write_bytes(contents.replace(b'value=new\n', b'value=bad\n'))
+        with self.assertRaisesRegex(ValueError, 'Could not verify the source ZIP payload') as refusal:
+            self.start_update(activate=True)
+        self.assert_staged_refusal(refusal.exception, 'staged_payload_verification_failed')
+
+    def test_fomod_marker_does_not_override_a_worker_failure(self):
+        self.make_plain_archive(fomod=True)
+        self.assert_staged_worker_refusal('archive_verification_timeout')
+
+    def test_valid_direct_zip_update_keeps_inactive_previous_mod_inactive(self):
+        self.organizer.ml.setActive('B', False)
+        result = self.start_update(activate=True)
+        self.assertFalse(result['active'])
+        self.assertFalse(result['previous_mod_active'])
+        self.assertFalse(self.ops.is_active('B'))
+        self.assertFalse(self.ops.is_active('Replacement'))
+        self.assertEqual(self.checkpoint()['phase'], 'completed')
+        self.assertEqual(self.checkpoint()['proof']['file_count'], 1)
+
+    def test_mismatch_refuses_priority_change_even_if_the_previous_mod_was_disabled(self):
+        self.organizer.ml.setActive('B', False)
+        self.make_plain_archive(payload=b'value=bad\n')
+        with (patch.object(managed_operations, '_move') as move,
+              self.assertRaises(staged_payload.StagedPayloadMismatch) as refusal):
+            self.start_update(activate=True)
+        move.assert_not_called()
+        self.assertEqual(refusal.exception.bridge_failure['reason'], 'staged_payload_mismatch')
+        self.assertFalse(self.ops.is_active('B'))
+        self.assertFalse(self.ops.is_active('Replacement'))
+        self.assertEqual(self.checkpoint()['phase'], 'staged')
+        self.assertNotIn('proof', self.checkpoint())
+
+    def test_explicit_non_zip_format_keeps_native_activation(self):
+        target = self.archive.with_suffix('.7z')
+        self.archive.rename(target)
+        self.archive = target
+        result = self.start_update(activate=True)
+        self.assertTrue(result['update_activated'])
+        self.assertFalse(self.ops.is_active('B'))
+        self.assertTrue(self.ops.is_active('Replacement'))
+        self.assertEqual(self.checkpoint()['phase'], 'completed')
+        self.assertEqual(self.checkpoint()['proof_reason'], 'Automatic stage verification requires a simple ZIP')
+        self.assertNotIn('proof', self.checkpoint())
+
+    def test_recognized_fomod_keeps_native_activation_without_claiming_payload_proof(self):
+        self.make_plain_archive(fomod=True)
+        result = self.start_update(activate=True)
+        self.assertTrue(result['update_activated'])
+        self.assertFalse(self.ops.is_active('B'))
+        self.assertTrue(self.ops.is_active('Replacement'))
+        self.assertEqual(self.checkpoint()['phase'], 'completed')
+        self.assertEqual(result['warnings'], ['Native installer layout. Verify the installed files separately.'])
+        self.assertEqual(self.checkpoint()['proof_reason'], 'A FOMOD layout needs manual review')
+        self.assertNotIn('proof', self.checkpoint())
+        self.assertNotIn('proof_failure', self.checkpoint())
+
     def test_write_revocation_during_payload_verification_stops_activation(self):
         revoked = False
         run = self.ops.archive_verifier.run
@@ -166,7 +318,7 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         def guarded_run(task, *args, **kwargs):
             nonlocal revoked
             result = run(task, *args, **kwargs)
-            if task is managed_operations.capture_staged_payload_with_evidence:
+            if getattr(task, "func", task) is managed_operations.capture_staged_payload_with_evidence:
                 revoked = True
             return result
 
@@ -190,7 +342,7 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
 
         def guarded_run(task, *args, **kwargs):
             result = run(task, *args, **kwargs)
-            if task is managed_operations.capture_staged_payload_with_evidence:
+            if getattr(task, "func", task) is managed_operations.capture_staged_payload_with_evidence:
                 modlist.write_bytes(modlist.read_bytes() + b'# disposable external edit\n')
             return result
 
@@ -212,6 +364,24 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         self.assertNotIn('proof', self.checkpoint())
         self.assertFalse(self.preview()['verified'])
         self.assertNotIn('warnings', result)
+
+    def test_recognized_wrapped_script_fomod_preserves_native_activation(self):
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('Content/options.ini', b'value=new\n')
+            archive.writestr('Content/FOMOD/Installer.CS', '// Native installer fixture')
+        result = self.start_update(activate=True)
+        self.assertTrue(result['update_activated'])
+        self.assertEqual(self.checkpoint()['proof_reason'], 'A FOMOD layout needs manual review')
+        self.assertNotIn('proof', self.checkpoint())
+
+    def test_fomod_directory_without_config_does_not_authorize_native_fallback(self):
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('options.ini', b'value=new\n')
+            archive.writestr('fomod/info.xml', '<info/>')
+            archive.writestr('fomod/ModuleConfig.xml', b'')
+        with self.assertRaisesRegex(ValueError, 'without a recognized installer configuration') as refusal:
+            self.start_update(activate=True)
+        self.assert_staged_refusal(refusal.exception, 'staged_payload_verification_failed')
 
     def test_completed_activation_does_not_report_a_recoverable_stage(self):
         result = self.start_update(activate=True)

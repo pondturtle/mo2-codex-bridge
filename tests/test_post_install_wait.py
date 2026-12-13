@@ -193,7 +193,10 @@ class PostInstallWaitTests(OperationFixture):
 
     def test_source_change_after_early_wait_cannot_activate_replacement(self):
         self.on_rearm = lambda: self.archive.write_bytes(b'changed source archive')
-        receipt = self.submit('update_archive')
+        # Without a continuous NTFS pin, post-install retry still detects a
+        # source edit. The supported pin's enforced sharing is tested separately.
+        with patch.object(archive_worker, 'supports_archive_hash_reuse', return_value=False):
+            receipt = self.submit('update_archive')
         self.assert_disabled_stage(receipt, r'Archive changed', 'ValueError',
                                    reason='source_archive_changed')
 

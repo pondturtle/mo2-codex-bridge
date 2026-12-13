@@ -203,6 +203,13 @@ class NativeBackupInventoryTests(unittest.TestCase):
         self.assertEqual(result['backups'][0]['association']['status'], 'inferred')
         self.assertIn('Lexical', result['path_verification'])
 
+    def test_exact_native_candidate_matches_even_when_backup_path_is_invalid(self):
+        result = self.browse([FakeMod('Example'), FakeMod('EXAMPLE_backup', backup=True,
+                                                        path='G:\\Outside\\EXAMPLE_backup')],
+                             {'mod': 'Example'})
+        self.assertEqual(result['matched_backups'], 1)
+        self.assertEqual(result['backups'][0]['association']['status'], 'invalid_mapping')
+
     def test_nonmanaged_filter_selection_is_not_reported_as_resolved(self):
         result = self.browse([FakeMod('Example', path='G:\\Outside\\Example'),
                               FakeMod('Example_backup', backup=True)], {'mod': 'Example'})
@@ -228,6 +235,26 @@ class NativeBackupInventoryTests(unittest.TestCase):
             self.browse([FakeMod('B_backup', backup=True)],
                         {'expected_inventory_revision': first['inventory_revision']})
 
+    def test_association_only_runs_for_returned_rows(self):
+        mods = [FakeMod('Example'), FakeMod('Other'),
+                *(FakeMod(f'Example_backup{i}', backup=True) for i in range(10)),
+                *(FakeMod(f'Other_backup{i}', backup=True) for i in range(10))]
+        for filter_params, matches in (({}, 20), ({'mod': 'Other'}, 10)):
+            with self.subTest(filter_params=filter_params), \
+                    mock.patch.object(native_backups, '_associate', wraps=native_backups._associate) as associate:
+                page = self.browse(mods, {**filter_params, 'offset': 2, 'limit': 3})
+                self.assertEqual(page['total_backups'], 20)
+                self.assertEqual(page['matched_backups'], matches)
+                self.assertEqual(page['next_offset'], 5)
+                self.assertEqual(associate.call_count, 3)
+                self.assertEqual([call.args[0]['name'] for call in associate.call_args_list],
+                                 [row['name'] for row in page['backups']])
+                empty = self.browse(mods, {**filter_params, 'offset': 20})
+                self.assertEqual(empty['matched_backups'], matches)
+                self.assertEqual(empty['backups'], [])
+                self.assertIsNone(empty['next_offset'])
+                self.assertEqual(associate.call_count, 3)
+
     def test_inventory_model_must_remain_stable_across_both_reads(self):
         organizer = FakeOrganizer([FakeMod('Example_backup', backup=True)])
         original = organizer.list.allMods
@@ -239,6 +266,13 @@ class NativeBackupInventoryTests(unittest.TestCase):
         organizer.list.allMods = changing
         with self.assertRaisesRegex(RuntimeError, 'changed during inspection'):
             native_backups.browse_native_mod_backups(organizer, {})
+
+    def test_off_page_classification_drift_refuses_entire_inventory(self):
+        hidden = FakeMod('Z_backup', backup=True)
+        organizer = FakeOrganizer([FakeMod('A_backup', backup=True), hidden])
+        hidden.isBackup = mock.Mock(side_effect=[True, False])
+        with self.assertRaisesRegex(RuntimeError, 'changed during inspection'):
+            native_backups.browse_native_mod_backups(organizer, {'limit': 1})
 
     def test_missing_mod_duplicate_or_invalid_flag_refuses_full_inventory(self):
         for fault in ('missing', 'duplicate', 'flag'):

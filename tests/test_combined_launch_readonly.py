@@ -17,6 +17,7 @@ from mo2_codex_bridge.running_apps import RunningApplications
 class LaunchReadOnlyIntegrationTests(OperationFixture):
     def setUp(self):
         super().setUp()
+        self.enterContext(patch('mo2_codex_bridge.plugin_order_locks.live_locked_names', return_value=()))
         self.organizer.managedGame = lambda: SimpleNamespace(
             gameShortName=lambda: "SkyrimSE", gameNexusName=lambda: "skyrimspecialedition",
             primaryPlugins=lambda: ["Master.esm"], enabledPlugins=lambda: [],

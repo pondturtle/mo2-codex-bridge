@@ -13,12 +13,13 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import test_bridge
+from mo2_codex_bridge import nexus_file_identity, staged_payload
 from mo2_codex_bridge.archive_worker import ArchiveVerifier, archive_identity
 from mo2_codex_bridge.common import digest, legacy_snapshot_revision, write_json
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.nexus_archive import _root
 from mo2_codex_bridge.operations import WRITE_ACTIONS
-from mo2_codex_bridge.staged_payload import capture_staged_payload
+from test_staged_payload import fixture_proof
 from mo2_codex_bridge.staged_recovery import stage_state_digest, staged_profile_hashes
 
 
@@ -73,7 +74,7 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
                                   'verified_revision': legacy_snapshot_revision(current),
                                   'state_sha256': stage_state_digest(current),
                                   'saved_profile_hashes': staged_profile_hashes(current),
-                                  'proof': capture_staged_payload(self.archive, self.source, self.staged)})
+                                  'proof': fixture_proof(self.archive, self.source, self.staged)})
 
     def finish_staged(self):
         self.job.update(status='done', result={'installed': True, 'name': _REPLACEMENT, 'active': False,
@@ -106,6 +107,7 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         owner.busy = False
         owner.active_staged_inspection = None
         owner.isActive = lambda: True
+        owner.disable_epoch = 0
         owner.organizer = SimpleNamespace(pluginSetting=lambda *args: True)
         owner.name = lambda: 'Fixture bridge'
         owner.audit_job = lambda job: None
@@ -421,12 +423,27 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         def stat_fixture(path):
             info = lstat(path)
             if verified and path == self.payload:
-                # The sandbox denies creating Windows links. Model the
-                # observed leaf switching to a reparse point after hashing.
-                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
+                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400, st_ino=info.st_ino,
+                                       st_nlink=info.st_nlink)
             return info
 
+        # On Windows the recheck reads attributes from the actual pinned
+        # handle. Model the same reparse bit there, specifically on this leaf.
+        class ReparseInfo(nexus_file_identity._FileBasicInfo):
+            @property
+            def attributes(self):
+                return 0x400
+
+        signature = staged_payload.path_change_signature
+
+        def observe(path, **options):
+            if verified and path == self.payload and os.name == 'nt':
+                with patch.object(nexus_file_identity, '_FileBasicInfo', ReparseInfo):
+                    return signature(path, **options)
+            return signature(path, **options)
+
         with (patch.object(self.ops.archive_verifier, 'run', side_effect=verify_then_link),
+              patch.object(staged_payload, 'path_change_signature', side_effect=observe),
               patch.object(Path, 'lstat', stat_fixture)):
             self.assert_manual('staged_payload_changed_after_verification')
 
@@ -453,10 +470,11 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         run = self.ops.archive_verifier.run
 
         def change_journal(*args):
-            run(*args)
+            evidence = run(*args)
             record = json.loads(self.journal.read_bytes())
             record['phase'] = 'activation_started'
             write_json(self.journal, record)
+            return evidence
 
         with patch.object(self.ops.archive_verifier, 'run', side_effect=change_journal):
             self.assert_manual('recovery_records_changed_during_verification')
@@ -467,8 +485,9 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         run = self.ops.archive_verifier.run
 
         def change_state(*args):
-            run(*args)
+            evidence = run(*args)
             self.organizer.ml.setActive('B', False)
+            return evidence
 
         with patch.object(self.ops.archive_verifier, 'run', side_effect=change_state):
             self.assert_manual('saved_stage_state_changed')
@@ -480,8 +499,9 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         profile_list = self.root / 'profile' / 'plugins.txt'
 
         def change_disk(*args):
-            run(*args)
+            evidence = run(*args)
             profile_list.write_bytes(profile_list.read_bytes() + b'# External edit\n')
+            return evidence
 
         with patch.object(self.ops.archive_verifier, 'run', side_effect=change_disk):
             self.assert_manual('saved_profile_files_changed')

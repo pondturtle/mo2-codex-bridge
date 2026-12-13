@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 import test_bridge
 import mo2_codex_bridge.operations as operations
+from mo2_codex_bridge.common import snapshot_for_backup
+from mo2_codex_bridge.order_recovery import read_order_backup
 
 
 class FailureReportingTests(unittest.TestCase):
@@ -42,18 +44,22 @@ class FailureReportingTests(unittest.TestCase):
         self.assertTrue(self.ops.is_active('A'))
 
     def test_before_snapshot_failure_retains_created_backup_id(self):
-        original = operations.write_json
-        def write(path, value):
-            if path.name == 'before.json':
-                raise OSError('fake snapshot write failure')
-            return original(path, value)
-        with patch.object(operations, 'write_json', side_effect=write):
+        with patch.object(operations, 'write_backup_snapshot', side_effect=OSError('fake snapshot write failure')):
             _, failure = self.failure(lambda: self.change('set_mod_active', mod='A', active=False), OSError)
         self.assertEqual(failure['phase'], 'backup')
         self.assertFalse(failure['changes_may_have_occurred'])
         backup = self.root / 'data' / 'backups' / failure['backup_id']
         self.assertTrue((backup / 'error.json').is_file())
         self.assertTrue(self.ops.is_active('A'))
+
+    def test_backup_snapshot_is_compact_and_retains_legacy_revision(self):
+        before = snapshot_for_backup(self.ops.snapshot())
+        changed = self.change('set_mod_active', mod='A', active=False)
+        backup = self.root / 'data' / 'backups' / changed['backup_id']
+        self.assertEqual(read_order_backup(backup), before)
+        self.assertEqual((backup / 'before.json').read_bytes(),
+                         json.dumps(before, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        self.assertIn(b'\n  ', (backup / 'result.json').read_bytes())
 
     def test_partial_operation_retains_observed_state_and_recovery_link(self):
         def partial(params, backup):

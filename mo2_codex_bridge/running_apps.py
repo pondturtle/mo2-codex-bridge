@@ -13,6 +13,7 @@ import time
 import uuid
 from copy import deepcopy
 from ctypes import wintypes
+from itertools import islice
 
 from .launch_command import read_launch_command
 from .steam_bootstrap import SteamBootstrap
@@ -1179,6 +1180,8 @@ class RunningApplications:
                 and key.endswith(".exe")
                 and self._start_direct(key, record, fresh)):
             return
+        else:
+            record["tracking"] = "path_only"
         self._observe(key, record)
 
     def _start_direct(self, key, record, fresh):
@@ -1200,8 +1203,8 @@ class RunningApplications:
                 launch = _VirtualizedToolLaunch(self.observer, key, target)
             launch.start()
         except Exception as failure:
-            # Preserve the legacy guard on Windows builds that lack this kernel query.
-            # Other observation errors, and any lost proof after start, remain blocking.
+            # Keep reporting path matches on older Windows builds. Only the
+            # generation-aware paths can certify completion without a restart.
             if not command_wrapper and isinstance(failure, _ProcessSequencesUnsupported):
                 self._generic_sequences_unsupported = True
                 return False
@@ -1256,13 +1259,13 @@ class RunningApplications:
         self._observe(key, record)
         if record["pending_attempts"]:
             record["pending_attempts"] -= 1
-        # 259 means STILL_ACTIVE. MO2 may also invoke finished callbacks after
-        # Force Unlock. An unobserved root/wrapper or observed child cannot be
-        # certified by this path-only callback. Do not infer cancellation.
-        if (not record["observed_after_launch"] or record["tree_uncertainty"]
-                or type(exit_code) is not int or exit_code in {259, -1, 0xffffffff}):
-            record["finish_uncertainty"] = "MO2 finish did not establish observable process/tree completion; restart after closing tools"
-        self._discard_closed(key, record)
+        # A terminal root code (including after Force Unlock) says nothing
+        # about a child or an intervening parent missed between path scans.
+        # Do not let a later empty scan retire this unverified launch.
+        record.update(tree_uncertainty=True, completion_state="restart_required")
+        if not record["finish_uncertainty"]:
+            record["finish_uncertainty"] = ("Path-only tracking cannot verify that all descendants exited. "
+                                            "Close games and tools, then restart MO2.")
 
     def _finish_virtualized(self, key, record, exit_code):
         launches = [(path, self.records[path], launch) for path, launch in self._direct_launches.items()
@@ -1470,6 +1473,10 @@ class RunningApplications:
             return
         self._last_poll = now
         for key, record in list(self.records.items()):
+            # Background scans cannot resolve a completed path-only callback.
+            # Explicit status requests still refresh visible path matches.
+            if record.get("tracking") == "path_only" and not record["pending_attempts"]:
+                continue
             self._observe(key, record)
             self._discard_closed(key, record)
 
@@ -1573,9 +1580,31 @@ class RunningApplications:
     def __iter__(self):
         return iter(self._names())
 
-    def describe(self):
-        self._names()
-        return {"scope": "MO2 callback launches; exact executable instances observed read-only on Windows",
+    def describe(self, *, include_launch_details=True):
+        # _names observes the live processes and can retire a verified launch.
+        # Both views must describe the same observation, even during exit.
+        names = sorted(self._names())
+        if not include_launch_details:
+            summaries = []
+            for record in islice(reversed(self.records.values()), 5):
+                summary = {field: record[field] for field in (
+                    "executable", "launch_number", "tracking", "completion_state", "pending_attempts",
+                    "observation_error", "finish_uncertainty", "completion_survivor_count",
+                ) if record.get(field) is not None}
+                summary["instance_count"] = len(record["instances"])
+                if record["tree_uncertainty"]:
+                    summary["tree_uncertainty"] = True
+                if record.get("missing_launch_evidence"):
+                    summary["missing_launch_evidence"] = list(record["missing_launch_evidence"])
+                summaries.append(summary)
+            result = {"running_applications": names, "uncertainty": self.global_uncertainty,
+                      "launch_count": len(self.records), "launches": summaries,
+                      "omitted_launches": len(self.records) - len(summaries)}
+            if names:
+                result["details_request"] = {"action": "status", "params": {"include_launch_details": True}}
+            return result
+        return {"running_applications": names,
+                "scope": "MO2 callback launches; exact executable instances observed read-only on Windows",
                 "external_launches_certified": False, "pid_identity": "PID plus process creation time and full path",
                 "cancellation_observable": False, "arbitrary_descendant_tree_certified": False,
                 "skse_tracking": "standard managed Skyrim SE loader and directly launched game; "

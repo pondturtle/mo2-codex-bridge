@@ -6,7 +6,27 @@ import re
 import tempfile
 from pathlib import Path
 
-VERSION = '0.3.6'
+VERSION = '0.4.0'
+
+# The connector and plugin both load this dependency-free module. Preserve
+# the public enum order, including the two immediately dispatched controls.
+READ_ACTION_NAMES = (
+    'status', 'snapshot', 'downloads', 'file_conflict', 'mod_conflicts', 'read_config',
+    'diagnostics', 'backups', 'logs', 'api_capabilities', 'installer_state', 'profiles',
+    'native_mod_backups', 'mod_profile_usage', 'preview_mod_change', 'preview_optional_plugin',
+    'preview_mod_replacement', 'nexus_files', 'nexus_download_status', 'nexus_find_archive',
+    'inspect_staged_update', 'search_recovery_history', 'recovery_storage', 'profile_state_diff',
+    'inventory', 'action_help', 'plugin_order_locks',
+)
+WRITE_ACTION_NAMES = (
+    'create_separator', 'set_mod_priority', 'set_mod_active', 'set_plugin_active',
+    'set_plugin_order', 'install_archive', 'update_archive', 'write_config',
+    'restore_config', 'hide_file', 'unhide_file', 'restore_order', 'remove_empty_separator',
+    'installer_choose', 'remove_mod', 'select_profile', 'place_mod', 'rename_mod',
+    'nexus_download', 'nexus_download_retry', 'resume_staged_update',
+)
+
+MAX_REQUEST_BYTES = 2 * 1024 * 1024
 TEXT_EXTENSIONS = {'.ini', '.json', '.toml', '.xml', '.txt', '.yaml', '.yml', '.cfg'}
 PROTECTED = {'meta.ini', 'modlist.txt', 'plugins.txt', 'loadorder.txt', 'archives.txt',
              'lockedorder.txt', 'settings.ini', 'modorganizer.ini'}
@@ -16,6 +36,24 @@ _WINDOWS_DEVICES = {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(10)),
 _EXISTING_WINDOWS_DEVICES = _WINDOWS_DEVICES | {
     'CONIN$', 'CONOUT$', *(prefix + digit for prefix in ('COM', 'LPT') for digit in '\u00b9\u00b2\u00b3'),
 }
+
+
+class RemovedActionError(ValueError):
+    """The bridge rejected a retired action before creating a job."""
+
+
+def removed_action_message(action):
+    if action == 'preview_recovery_cleanup':
+        return ('Recovery cleanup preview was removed. Use recovery_storage with empty parameters '
+                'to see file counts and sizes. No job was submitted.')
+    return None
+
+
+def unique_settings(items):
+    settings = dict(items)
+    if len(settings) != len(items):
+        raise ValueError('Duplicate bridge setting')
+    return settings
 
 
 def digest(data):
@@ -29,7 +67,11 @@ def mod_rows_without_version_notices(rows):
 
 def snapshot_revision(snapshot):
     state = {key: value for key, value in snapshot.items() if key != 'revision'}
-    state['mods'] = mod_rows_without_version_notices(state['mods'])
+    # Compact snapshots already omit remote notices. Keep the revision identical
+    # without duplicating every row on the normal preflight path.
+    rows = state['mods']
+    if not isinstance(rows, list) or any('latest_known_version' in row for row in rows):
+        state['mods'] = mod_rows_without_version_notices(rows)
     return digest(json.dumps(['profile-revision-v2', state], sort_keys=True).encode())
 
 
@@ -62,6 +104,11 @@ def atomic_write(path, data, *, before_replace=None):
 
 def write_json(path, value):
     atomic_write(path, json.dumps(value, indent=2, ensure_ascii=False).encode('utf-8'))
+
+
+def write_backup_snapshot(path, value):
+    # before.json readers validate the decoded snapshot's legacy revision.
+    atomic_write(path, json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
 
 
 def safe_name(value):

@@ -1,11 +1,13 @@
 """Shared-folder rename integration using disposable MO2 model and disk fixtures."""
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import mcp_server
 import test_bridge
+from mo2_codex_bridge import mod_rename
 
 
 class PlannedModRenameTests(unittest.TestCase):
@@ -378,6 +380,121 @@ class PlannedModRenameTests(unittest.TestCase):
         self.assertEqual(secondary_list.read_bytes(), expected_bytes)
         self.assertTrue(result["backup_id"])
 
+    def test_save_at_deadline_allows_one_rename_and_refreshes_cached_origin(self):
+        plan = self.preview()
+        secondary = self.secondary / 'modlist.txt'
+        expected = self.rename_rows(secondary.read_bytes(), self.old_name, self.new_name)
+
+        def wait(check, timeout):
+            self.assertEqual(timeout, 5000)
+            self.assertFalse(check())
+            secondary.write_bytes(expected)
+            return False
+
+        def edit(*args):
+            result = self.fake_native_rename(*args, profiles_to_skip=(self.secondary,))
+            self.pl.origin = lambda name: self.old_name if name == 'Child.esp' else 'Data'
+            return result
+
+        def refresh():
+            self.assertEqual(secondary.read_bytes(), expected)
+            self.pl.origin = lambda name: self.new_name if name == 'Child.esp' else 'Data'
+
+        self.ops.wait_until = wait
+        self.ops.refresh = Mock(side_effect=refresh)
+        with patch(self.native_target, side_effect=edit) as native:
+            result = self.apply(plan)
+        native.assert_called_once_with(self.organizer, self.old_name, self.new_name)
+        self.ops.refresh.assert_called_once_with()
+        self.assertTrue(result['plugin_state_verified'])
+        self.assertEqual(self.pl.origin('Child.esp'), self.new_name)
+
+    def test_wait_reads_only_outstanding_modlists_until_multiple_delayed_saves_finish(self):
+        plan = self.preview()
+        current = self.current / "modlist.txt"
+        secondary = self.secondary / "modlist.txt"
+
+        def finish(path):
+            path.write_bytes(self.rename_rows(path.read_bytes(), self.old_name, self.new_name))
+
+        def wait(check, timeout):
+            self.assertEqual(timeout, 5000)
+            self.assertFalse(check())
+            with patch.object(mod_rename, "read_profile_files", wraps=mod_rename.read_profile_files) as reads:
+                self.assertFalse(check())
+                finish(current)
+                self.assertFalse(check())
+                self.assertFalse(check())
+                finish(secondary)
+                self.assertTrue(check())
+            self.assertEqual([(call.args[0], list(call.args[1])) for call in reads.call_args_list], [
+                (self.current, ["modlist.txt"]), (self.current, ["modlist.txt"]),
+                (self.secondary, ["modlist.txt"]), (self.secondary, ["modlist.txt"]),
+                (self.secondary, ["modlist.txt"]),
+            ])
+            return True
+
+        self.ops.wait_until = wait
+        with patch(self.native_target, side_effect=lambda *args: self.fake_native_rename(
+                *args, profiles_to_skip=(self.current, self.secondary))):
+            result = self.apply(plan)
+        self.assertCountEqual(result["verified_profiles"], ["Current", "Secondary", "Unrelated"])
+
+    def test_equal_length_rename_with_restored_timestamp_is_seen_during_wait(self):
+        self.new_name = "Z"
+        self.destination = self.mods / self.new_name
+        self.intent["new_name"] = self.new_name
+        plan = self.preview()
+        path = self.secondary / "modlist.txt"
+        stamp = path.stat()
+
+        def wait(check, timeout):
+            self.assertFalse(check())
+            path.write_bytes(self.rename_rows(path.read_bytes(), self.old_name, self.new_name))
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            return check()
+
+        self.ops.wait_until = wait
+        with patch(self.native_target, side_effect=lambda *args: self.fake_native_rename(
+                *args, profiles_to_skip=(self.secondary,))):
+            self.assertTrue(self.apply(plan)["changed"])
+
+    def test_full_check_catches_same_size_timestamp_preserving_edit_before_refresh(self):
+        plan = self.preview()
+        secondary = self.secondary / "modlist.txt"
+        untouched = self.unaffected / "modlist.txt"
+        self.ops.refresh = Mock()
+
+        def wait(check, timeout):
+            self.assertFalse(check())
+            secondary.write_bytes(self.rename_rows(secondary.read_bytes(), self.old_name, self.new_name))
+            self.assertTrue(check())
+            stamp = untouched.stat()
+            untouched.write_bytes(untouched.read_bytes().replace(b"+B", b"-B"))
+            os.utime(untouched, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            return True
+
+        self.ops.wait_until = wait
+        with (patch(self.native_target, side_effect=lambda *args: self.fake_native_rename(
+                *args, profiles_to_skip=(self.secondary,))),
+              self.assertRaisesRegex(RuntimeError, "unrelated profile modlist changed") as failure):
+            self.apply(plan)
+        self.ops.refresh.assert_not_called()
+        self.assert_uncertain_result(failure.exception)
+
+    def test_full_check_after_refresh_catches_changed_inactive_profile_plugin_list(self):
+        plan = self.preview()
+        path = self.secondary / "plugins.txt"
+
+        def refresh():
+            path.write_bytes(path.read_bytes().replace(b"Child.esp", b"Other.esp"))
+
+        self.ops.refresh = Mock(side_effect=refresh)
+        with (patch(self.native_target, side_effect=self.fake_native_rename),
+              self.assertRaisesRegex(RuntimeError, "Other profile lists changed") as failure):
+            self.apply(plan)
+        self.ops.refresh.assert_called_once_with()
+        self.assert_uncertain_result(failure.exception)
 
     def test_partial_profile_rewrite_is_never_success_and_preserves_recovery(self):
         plan = self.preview()

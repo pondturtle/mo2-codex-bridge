@@ -13,14 +13,15 @@ from pathlib import Path
 from .common import atomic_write, contained_path
 from .disk_work import defer_disk_read
 from .nexus_archive import (
-    NexusArchiveBlocker, capture_archive_baseline, capture_nexus_transfer_start, capture_retry_baseline,
+    DownloadDirectoryLimit, IncompleteDownloadIdentity,
+    capture_archive_baseline, capture_nexus_transfer_start, capture_retry_baseline,
     current_nexus_handoff, current_nexus_handoffs, current_nexus_start_root, inspect_existing_nexus_archive, inspect_nexus_archive,
-    inspect_nexus_submission,
-    revalidate_existing_archive, revalidate_nexus_start_baseline, revalidate_nexus_transfer_start,
+    inspect_existing_nexus_archives, inspect_nexus_submission, revalidate_existing_archives,
+    release_nexus_pins, revalidate_existing_archive, revalidate_nexus_start_baseline, revalidate_nexus_transfer_start,
     revalidate_retry_baseline, revalidate_verified_archive,
 )
 from .nexus_archive_hashes import ArchiveDigests
-from .nexus_catalog import PublicCatalogBackoff, PublicCatalogCooldown, fetch_public_files
+from .nexus_catalog import CatalogCancellation, PublicCatalogBackoff, PublicCatalogCooldown, fetch_public_files
 from .nexus_links import NexusLink, managed_nexus_game, normalize_nexus_file, normalize_nexus_files, parse_nexus_link
 from .nexus_native import NexusNative
 
@@ -31,6 +32,8 @@ _MAX_LOOKUPS = 16
 _MAX_EXACT_TIMEOUTS = 256
 _MAX_CHECKS = 8
 _MAX_EXISTING_CHECKS = 4
+_MAX_ARCHIVE_ITEMS = 8
+_LOCAL_RESULTS = {"not_found", "incomplete", "ambiguous", "metadata_only", "verified"}
 _ARCHIVE_RESULT_RETENTION = 180
 _DOWNLOAD_DISK_WAIT_MS = 15_000
 _MAX_RECEIPT = 4 * 1024 * 1024
@@ -44,6 +47,10 @@ _EXACT_TIMEOUT = {
 
 class _NativeEvidenceChanged(ValueError):
     """The reserved request is safe to block before the native handoff."""
+
+
+class _DownloadDiskTimeout(RuntimeError):
+    """The worker could not finish within the bounded final check."""
 
 
 class _DownloadDiskInterrupted(RuntimeError):
@@ -64,6 +71,30 @@ def _download_status_check(download_id):
     return {"action": "nexus_download_status", "params": {"download_id": download_id}}
 
 
+def _read_options(params, *, default=False):
+    compact = params.get("compact", default)
+    if type(compact) is not bool:
+        raise ValueError("compact must be a boolean")
+    return {k: v for k, v in params.items() if k != "compact"}, compact
+
+
+def _archive_reply(result, compact):
+    """Reduce only presentation fields. Never shorten failures or authorization steps."""
+    if not compact:
+        return result
+    result = dict(result, compact=True)
+    result.pop("archive_timings_ms", None)
+    if result["status"] == "verified":
+        result.pop("message", None)
+        result.pop("evidence", None)
+    elif result["status"] == "checking_archive" and "reason" not in result:
+        result.pop("message", None)
+    check = result.get("next_read_only_check")
+    if check and check["action"] in ("nexus_download_status", "nexus_find_archive"):
+        result["next_read_only_check"] = dict(check, params=dict(check["params"], compact=True))
+    return result
+
+
 def _pending_file_lookup(link):
     params = {"url": link.files_url}
     subject = "The public Nexus file list"
@@ -80,7 +111,9 @@ def _pending_file_lookup(link):
 
 
 def _unsubmitted(result, request_id, *, retry_of=None):
-    result = dict(result, provisional_download_id=request_id, new_download_submitted=False)
+    result = dict(result, provisional_download_id=request_id, new_download_submitted=False,
+                  request_id_hint="After this job completes, recheck approval and use a fresh request_id to proceed. "
+                                  "The same ID replays this answer. Recover uncertain jobs by their original ID.")
     if retry_of is not None:
         previous = result.setdefault("previous_download_id", retry_of)
         if previous != retry_of:
@@ -122,7 +155,9 @@ class NexusDownloads:
         self.archive_digests = ArchiveDigests(clock)
         self.pacing = None
         self.catalog_cooldown = PublicCatalogCooldown(data, clock=clock, wall_clock=wall_clock)
+        self._catalog_cancel = CatalogCancellation()
         self.lookups = {}
+        self._pending_selections = {}
         self._native_timeouts = set()
         self.checks = {}
         self.existing_checks = {}
@@ -160,8 +195,20 @@ class NexusDownloads:
                                 "and launch tracking is clear. Then repeat this same check.")
         return None
 
+    def cancel_catalog_reads(self):
+        """Cancel pending public metadata only. MO2's own transfers are independent."""
+        self._catalog_cancel.cancel()
+        self._pending_selections.clear()
+        for key, entry in list(self.lookups.items()):
+            if "future" in entry:
+                entry["future"].cancel()
+                del self.lookups[key]
+        if not self.cancelled.is_set():
+            self._catalog_cancel = CatalogCancellation()
+
     def close(self):
         self.cancelled.set()
+        self.cancel_catalog_reads()
         self.cancel_archive_reads()
         for entry in self.lookups.values():
             cancel = entry.get("cancel")
@@ -218,7 +265,11 @@ class NexusDownloads:
         return True
 
     @staticmethod
-    def _archive_check_response(result, status, message, **details):
+    def _archive_check_response(result, status, message, *, work=None, repeated=False, **details):
+        # Advisory only. A caller can always collect a ready result immediately.
+        # A fresh observation or a progress refresh starts at the shorter interval.
+        if work is not None and not work.done():
+            details["retry_after_seconds"] = 1 if repeated else 0.25
         return dict(result, status=status, message=message,
                     result_retention_seconds=_ARCHIVE_RESULT_RETENTION, **details)
 
@@ -241,13 +292,13 @@ class NexusDownloads:
             if self.wait_until is not None and not future.done():
                 self.wait_until(lambda: future.done() or cancelled(), _DOWNLOAD_DISK_WAIT_MS)
                 if not future.done() and not cancelled():
-                    raise RuntimeError("Downloads verification did not finish during the wait")
+                    raise _DownloadDiskTimeout("Downloads verification did not finish during the wait")
             if cancelled():
                 raise _DownloadDiskInterrupted("Downloads verification was interrupted")
             try:
                 result = future.result(timeout=_DOWNLOAD_DISK_WAIT_MS / 1000)
             except TimeoutError as error:
-                raise RuntimeError("The Downloads verification wait expired") from error
+                raise _DownloadDiskTimeout("The Downloads verification wait expired") from error
             if cancelled():
                 raise _DownloadDiskInterrupted("Downloads verification was interrupted")
             return result
@@ -388,10 +439,12 @@ class NexusDownloads:
         if cancel is not None:
             cancel()
 
-    def _fetch_catalog(self, game, mod_id):
-        if self.catalog is fetch_public_files:
-            return self.catalog(game, mod_id, cooldown=self.catalog_cooldown, cancelled=self.cancelled.is_set)
-        return self.catalog_cooldown.request(lambda: self.catalog(game, mod_id), cancelled=self.cancelled.is_set)
+    @staticmethod
+    def _fetch_catalog(game, mod_id, catalog, cooldown, cancelled):
+        # A resolver can finish after close. The task must not retain MO2 objects.
+        if catalog is fetch_public_files:
+            return catalog(game, mod_id, cooldown=cooldown, cancelled=cancelled)
+        return cooldown.request(lambda: catalog(game, mod_id), cancelled=cancelled)
 
     def _catalog_result(self, key, item):
         cooled = self._public_backoff(self.clock())
@@ -403,7 +456,33 @@ class NexusDownloads:
             result["message"] = "The Nexus catalog cooldown ended. Repeat the lookup if needed."
         return result
 
-    def _lookup(self, link, *, retry_lookup=False):
+    def _make_lookup_room(self, key, selection, now):
+        # A Premium caller needs the public list and exact reply together.
+        # Protect both slots between polls, including not-yet-dispatched
+        # exact requests. Shared catalogs count once. No background queue.
+        protected = {key}
+        for pair, deadline in list(self._pending_selections.items()):
+            catalog = (*pair[:2], None)
+            if (now >= deadline or catalog not in self.lookups or pair in self._native_timeouts
+                    or any(self.lookups.get(k, {}).get("status") in {"unavailable", "rate_limited"}
+                           for k in (catalog, pair))):
+                del self._pending_selections[pair]
+            else:
+                protected.update((catalog, pair))
+        if selection is not None:
+            protected.update(((*selection[:2], None), selection))
+        excess = len(self.lookups.keys() | protected) - _MAX_LOOKUPS
+        if excess <= 0:
+            return True
+        replaceable = [k for k, item in self.lookups.items()
+                       if k not in protected and item["status"] != "pending"]
+        if len(replaceable) < excess:
+            return False
+        for cached in replaceable[:excess]:
+            del self.lookups[cached]
+        return True
+
+    def _lookup(self, link, *, retry_lookup=False, selection=None):
         now = self.clock()
         key = (link.game, link.mod_id, link.file_id)
         for cached, item in list(self.lookups.items()):
@@ -421,6 +500,11 @@ class NexusDownloads:
                 self._expire_native_lookup(cached, item)
             else:
                 del self.lookups[cached]
+        if ((selection is not None or key not in self.lookups)
+                and not self._make_lookup_room(key, selection, now)):
+            return {"status": "busy", "reason": "lookup_capacity", "lookup_limit": _MAX_LOOKUPS,
+                    "message": "Nexus metadata slots are full. Finish a pending selection first. "
+                               "No download was submitted."}
         item = self.lookups.get(key)
         if item is not None:
             if item["status"] == "rate_limited":
@@ -441,14 +525,9 @@ class NexusDownloads:
             cooled = self._public_backoff(now)
             if cooled is not None:
                 return cooled
-        if len(self.lookups) >= _MAX_LOOKUPS:
-            previous = next((cached for cached, entry in self.lookups.items()
-                             if entry["status"] != "pending" or
-                             (entry.get("future") is not None and entry["future"].done())), None)
-            if previous is None:
-                raise ValueError("Too many Nexus lookups are pending. Check an existing lookup first.")
-            del self.lookups[previous]
-        item = {"status": "pending", "expires": now + _LOOKUP_TIMEOUT}
+        # Bound public metadata age from dispatch, even if nobody collects the completed future.
+        ttl = _LOOKUP_TTL if link.file_id is None else _LOOKUP_TIMEOUT
+        item = {"status": "pending", "expires": now + ttl}
         self.lookups[key] = item
         self._native_timeouts.discard(key)
 
@@ -479,7 +558,8 @@ class NexusDownloads:
 
         try:
             if link.file_id is None:
-                item["future"] = self.executor.submit(self._fetch_catalog, link.game, link.mod_id)
+                item["future"] = self.executor.submit(self._fetch_catalog, link.game, link.mod_id,
+                                                      self.catalog, self.catalog_cooldown, self._catalog_cancel)
             else:
                 cancel = self.native.request_file(link.game, link.mod_id, link.file_id, succeeded, failed)
                 if item["status"] == "pending":
@@ -506,7 +586,7 @@ class NexusDownloads:
         item.pop("future")
         try:
             data = normalize_nexus_files(future.result())
-            item.update(status="available", data=data, expires=now + _LOOKUP_TTL)
+            item.update(status="available", data=data)
         except PublicCatalogBackoff as delay:
             item.update(self._rate_limited(delay.retry_after_seconds))
         except Exception:
@@ -530,7 +610,7 @@ class NexusDownloads:
                   "file_id": link.file_id, "files_url": link.files_url}
         if "message" in info:
             result["message"] = info["message"]
-        for field in ("retry_after_seconds", "lookup_timed_out"):
+        for field in ("retry_after_seconds", "lookup_timed_out", "reason", "lookup_limit"):
             if field in info:
                 result[field] = info[field]
         if info["status"] == "available":
@@ -545,15 +625,38 @@ class NexusDownloads:
         return result
 
     def find_archive(self, params):
-        link = self._link(params, {"url", "file_id"})
-        if link.file_id is None:
+        batch = "items" in params
+        params, compact = _read_options(params, default=batch)
+        if batch and set(params) != {"items"}:
+            raise ValueError("Supply items or a single Nexus URL, not both")
+        items = params["items"] if batch else [params]
+        if (not isinstance(items, list) or not 1 <= len(items) <= _MAX_ARCHIVE_ITEMS
+                or not all(isinstance(item, dict) for item in items)):
+            raise ValueError(f"Supply 1 to {_MAX_ARCHIVE_ITEMS} exact Nexus file requests")
+        links = tuple(self._link(item, {"url", "file_id"}) for item in items)
+        if any(link.file_id is None for link in links):
             raise ValueError("An exact Nexus file ID is required")
+        if len(set(links)) != len(links):
+            raise ValueError("Duplicate Nexus file identity in items")
+        return _archive_reply(self._find_local(links, batch, compact), compact)
+
+    def _find_local(self, links, batch, compact):
         game, short, root = self._scope()
-        if (game, short) != (link.game, link.game_short) or not Path(root).is_absolute():
+        if not Path(root).is_absolute() or any((game, short) != (link.game, link.game_short) for link in links):
             raise ValueError("The current MO2 game or Downloads path could not be verified")
-        target = {"game": game, "game_short": short, "mod_id": link.mod_id, "file_id": link.file_id}
-        public = {"game": game, "mod_id": link.mod_id, "file_id": link.file_id}
-        check = {"action": "nexus_find_archive", "params": {"url": link.file_url, "file_id": link.file_id}}
+        targets = [{"game": game, "game_short": short, "mod_id": link.mod_id, "file_id": link.file_id}
+                   for link in links]
+        if batch:
+            target = targets
+            public = {"game": game}
+            repeat = {"items": [{"url": link.file_url} for link in links]}
+            if not compact:
+                repeat["compact"] = False
+        else:
+            target = targets[0]
+            public = {"game": game, "mod_id": target["mod_id"], "file_id": target["file_id"]}
+            repeat = {"url": links[0].file_url, "file_id": links[0].file_id}
+        check = {"action": "nexus_find_archive", "params": repeat}
         pending = dict(public, next_read_only_check=check)
         deferred = self._archive_read_deferred(pending)
         if deferred is not None:
@@ -566,12 +669,12 @@ class NexusDownloads:
             return recheck("unverified", "The completed observation expired. Repeat the exact lookup.",
                            reason="result_expired")
 
-        def changed(observation):
-            if observation["status"] == "verified":
+        def changed(rows):
+            if any(row["status"] == "verified" for row in rows):
                 self.archive_digests.invalidate_evidence()
             return recheck("unverified", "Archive evidence changed during the check. Repeat the exact lookup.")
 
-        key = (root, link)
+        key = (root, links if batch else links[0])
         future = self.existing_checks.get(key)
         deferred = self._disk_read_deferred(future, pending, check["action"], check["params"])
         if deferred is not None:
@@ -586,28 +689,59 @@ class NexusDownloads:
                 if self._result_expired(observed_at):
                     return expired()
                 baseline, result = observed
-                if result["status"] in {"not_found", "incomplete", "ambiguous", "metadata_only", "verified"}:
+                if batch and baseline is None:
+                    if result.get("coverage") == "incomplete":
+                        return dict(public, **result)
+                    self.archive_digests.invalidate_evidence()
+                    return recheck("unverified", "The Downloads batch could not be verified. Repeat the exact lookup.")
+                rows = result if batch else [result]
+                if len(rows) != len(links) or (batch and any(
+                        row["status"] not in _LOCAL_RESULTS and row["status"] != "unverified" for row in rows)):
+                    return changed(rows)
+                if any(row["status"] in _LOCAL_RESULTS for row in rows):
                     handoff = {}
-                    if not self._wait_for_disk(revalidate_existing_archive, root, target, baseline, result,
-                                               handoff=handoff):
-                        return changed(result)
+                    verify = revalidate_existing_archives if batch else revalidate_existing_archive
+                    if not self._wait_for_disk(verify, root, target, baseline, result,
+                                               handoff=handoff, raise_on_limit=True):
+                        return changed(rows)
+                    deferred = self._archive_read_deferred(pending)
+                    if deferred is not None:
+                        return deferred
                     if self._scope() != (game, short, root):
                         return recheck("unverified", "MO2's game or Downloads path changed. Repeat the exact lookup.")
                     timings["delivery_evidence"] = _elapsed_ms(collecting)
                     self._archive_phase("rechecking-nexus-result")
                     rechecking = time.perf_counter_ns()
-                    if not current_nexus_handoff(root, baseline, handoff, read_only=True):
-                        return changed(result)
+                    if not current_nexus_handoff(root, baseline, handoff, read_only=True, raise_on_limit=True):
+                        return changed(rows)
                     timings["gui_file_recheck"] = _elapsed_ms(rechecking)
                     if self._result_expired(observed_at):
                         return expired()
+            except DownloadDirectoryLimit as error:
+                self.archive_digests.invalidate_evidence()
+                return dict(public, **error.report())
+            except _DownloadDiskTimeout:
+                return dict(public if batch else pending, status="unverified", reason="archive_recheck_timeout",
+                            message="Final archive check timed out. Check one file at a time when the disk is idle. "
+                                    "Do not infer absence or queue another download.")
             except _DownloadDiskInterrupted:
                 return (self._archive_read_deferred(pending)
                         or recheck("unverified", "Archive verification was interrupted. Repeat the exact lookup."))
             except Exception:
                 return recheck("unverified", "The existing-archive check could not be completed.")
+            if batch:
+                items = []
+                for link, row in zip(links, rows):
+                    item = {"mod_id": link.mod_id, "file_id": link.file_id, "status": row["status"]}
+                    if row["status"] == "verified":
+                        item["archive"] = dict(row["archive"])
+                    if not compact or row["status"] != "verified":
+                        item.update({k: v for k, v in row.items() if k in ("message", "reason")})
+                    items.append(item)
+                return dict(public, status="complete", items=items, archive_timings_ms=timings)
             if result["status"] != "verified":
-                response = pending if result["status"] == "unverified" else public
+                response = (pending if result["status"] == "unverified"
+                            and result.get("coverage") != "incomplete" else public)
                 return dict(response, **{name: value for name, value in result.items() if not name.startswith("_")},
                             archive_timings_ms=timings)
             return dict(public, status="verified", archive=dict(result["archive"]),
@@ -618,10 +752,13 @@ class NexusDownloads:
                 self.existing_checks, key, _MAX_EXISTING_CHECKS, self._inspect_existing_archive, root, target):
             return recheck("busy", "Collect already-started existing-archive checks, then repeat this lookup.",
                            reason="archive_check_capacity")
-        return recheck("checking_archive", "Checking this exact file in MO2 Downloads.")
+        return recheck("checking_archive", "Checking the requested files in MO2 Downloads." if batch
+                       else "Checking this exact file in MO2 Downloads.",
+                       work=self.existing_checks[key], repeated=future is not None)
 
     def _inspect_existing_archive(self, root, target, *, cancelled):
-        return inspect_existing_nexus_archive(root, target, cancelled=cancelled, digests=self.archive_digests)
+        inspect = inspect_existing_nexus_archives if isinstance(target, list) else inspect_existing_nexus_archive
+        return inspect(root, target, cancelled=cancelled, digests=self.archive_digests, defer_warm_recheck=True)
 
     @staticmethod
     def _public(record):
@@ -659,18 +796,27 @@ class NexusDownloads:
 
     def _premium_info(self, link):
         catalog_link = NexusLink(link.game, link.mod_id, None, link.game_short)
-        catalog = self._lookup(catalog_link)
+        selection = (link.game, link.mod_id, link.file_id)
+        self._pending_selections.pop(selection, None)
+        catalog = self._lookup(catalog_link, selection=selection)
+        if catalog["status"] == "busy":
+            return catalog
         cooled = self._public_backoff(self.clock())
-        if cooled is not None:
-            return cooled
-        if catalog["status"] == "rate_limited":
-            return {key: catalog[key] for key in ("status", "retry_after_seconds", "message")}
+        if cooled is not None or catalog["status"] == "rate_limited":
+            delay = cooled or catalog
+            return {"status": "rate_limited", "retry_after_seconds": delay["retry_after_seconds"],
+                    "message": delay["message"],
+                    "next_read_only_check": {"action": "nexus_files", "params": {"url": catalog_link.files_url}}}
         if catalog["status"] != "available":
             if catalog["status"] == "pending":
+                self._pending_selections[selection] = self.clock() + _LOOKUP_TIMEOUT
                 return _pending_file_lookup(catalog_link)
             raise ValueError("The public Nexus catalog could not be verified. Use the manual Mod Manager Download workflow.")
-        info = self._lookup(link)
+        info = self._lookup(link, selection=selection)
+        if info["status"] == "busy":
+            return info
         if info["status"] == "pending":
+            self._pending_selections[selection] = info["expires"]
             return _pending_file_lookup(link)
         if info["status"] != "available":
             raise ValueError("MO2 could not confirm this exact Nexus file. Use nexus_files with retry_lookup=true "
@@ -687,7 +833,8 @@ class NexusDownloads:
                  if type(size) is int and size > 0}
         if len(sizes) > 1:
             raise ValueError("Nexus metadata disagrees on the exact file size. Refresh its Files page.")
-        return {"size_bytes": next(iter(sizes), None), "expected_name": file_info.get("file_name")}
+        return {"size_bytes": next(iter(sizes), None), "expected_name": file_info.get("file_name"),
+                "expires": min(info["expires"], catalog["expires"])}
 
     def _pacing_path(self):
         directory = self.store.parent
@@ -943,7 +1090,7 @@ class NexusDownloads:
             return True
         if "relocation" in state:
             return self._relocation_still_holds(state, handoffs=handoffs)
-        due = state.get("confirmed", state["submitted"]) + _NATIVE_START_INTERVAL
+        due = max(state["submitted"], state.get("confirmed", state["submitted"])) + _NATIVE_START_INTERVAL
         if self.clock() < due:
             return False
         record = state["record"]
@@ -984,7 +1131,7 @@ class NexusDownloads:
                 state.setdefault("confirmed", observed)
                 state["evidence"] = evidence
 
-        due = state.get("confirmed", state["submitted"]) + _NATIVE_START_INTERVAL
+        due = max(state["submitted"], state.get("confirmed", state["submitted"])) + _NATIVE_START_INTERVAL
         if now < due and (retry_of == previous or "absent" in state or "confirmed" in state):
             return {"status": "download_paced", "previous_download_id": previous,
                     "retry_after_seconds": math.ceil(due - now),
@@ -1008,7 +1155,8 @@ class NexusDownloads:
                            "take a fresh snapshot and repeat the exact approved request. The start interval still applies. "
                            "If the status lists files with uncertain identity, resolve the listed evidence before retrying."}
 
-    def _claim_and_submit(self, record, scope, native_call, *, ready, revalidate, before_claim=None, retry_of=None):
+    def _claim_and_submit(self, record, scope, native_call, *, ready, revalidate, expires,
+                          before_claim=None, retry_of=None):
         previous = None
         if native_call is not None:
             previous = self._load_pacing(scope)
@@ -1017,11 +1165,13 @@ class NexusDownloads:
                 if deferred["status"] == "waiting_for_previous_download" and "relocation" not in previous:
                     check = _download_status_check(deferred["previous_download_id"])
                 else:
-                    check = {"action": "snapshot", "params": {}}
+                    check = {"action": "snapshot", "params": {"compact": True}}
                 return _unsubmitted(dict(deferred, next_read_only_check=check), record["download_id"],
                                     retry_of=retry_of)
         if retry_of is None and not ready():
             raise ValueError("Downloads evidence changed before reservation. Check for the exact file in MO2 Downloads.")
+        if native_call is not None and self.clock() >= expires:
+            raise ValueError("Nexus file metadata expired before reservation. Check nexus_files again.")
         if before_claim is not None:
             before_claim()
         if not self._reserve(record):
@@ -1043,29 +1193,39 @@ class NexusDownloads:
             return result
         expected = None if previous is None else previous["record"]["download_id"]
         approved = []
+        needs_idle = retry_of is not None
 
         def final_ready():
+            nonlocal needs_idle
             witnesses = []
+            # An absence or relocation proof depends on an idle queue. The next
+            # disk wait can process MO2 events, so retain that condition until submission.
+            if previous is not None and ("absent" in previous or "relocation" in previous):
+                needs_idle = True
             try:
                 if (self._scope() != scope
                         or not self._preceding_start_still_holds(previous, retry_of, handoffs=witnesses)
                         or not ready(handoffs=witnesses)
                         or self._public_backoff(self.clock()) is not None
-                        or not current_nexus_handoffs(witnesses)):
+                        or self.clock() >= expires
+                        or not current_nexus_handoffs(witnesses, retain_pins=True)):
                     return False
+                approved[:] = witnesses
+                return True
             except (OSError, ValueError, RuntimeError):
                 return False
-            approved[:] = witnesses
-            return True
+            finally:
+                if not approved:
+                    release_nexus_pins(witnesses)
 
         def before_native():
             try:
                 revalidate()
                 return (bool(approved) and self._scope() == scope
-                        and (retry_of is None or self._queue_idle(record["target"]["game"]))
+                        and (not needs_idle or self._queue_idle(record["target"]["game"]))
                         and self._public_backoff(self.clock()) is None
                         and self._pacing_marker() == record["download_id"]
-                        and current_nexus_handoffs(approved))
+                        and current_nexus_handoffs(approved) and self.clock() < expires)
             except (OSError, ValueError, RuntimeError):
                 return False
 
@@ -1085,11 +1245,19 @@ class NexusDownloads:
                           message="The start interval record could not be saved. "
                                   "This request was not submitted. Check the reserved ID.")
             return result
+        finally:
+            release_nexus_pins(approved)
+        submitted = self.pacing
         try:
             native_call()
         except Exception:
             result.update(status="submission_uncertain",
                           message="MO2 may have received the request. Check this ID and the Downloads pane before taking action.")
+        finally:
+            # Marker durability precedes dispatch. Its preparation time cannot
+            # count toward the fallback wait after a failed or uncertain attempt.
+            if self.pacing is submitted and submitted["record"] is record:
+                submitted["submitted"] = self.clock()
         return result
 
     def start(self, params, *, revalidate, before_claim=None):
@@ -1115,14 +1283,15 @@ class NexusDownloads:
         expected_name = None
         if mode == "premium":
             info = self._premium_info(link)
-            if info.get("status") == "file_lookup_pending":
+            if info.get("status") in {"file_lookup_pending", "rate_limited", "busy"}:
                 return _unsubmitted(info, download_id)
-            if info.get("status") == "rate_limited":
-                return info
             if info["size_bytes"] is not None:
                 target["size_bytes"] = info["size_bytes"]
             expected_name = info["expected_name"]
-        baseline, evidence = self._wait_for_disk(inspect_nexus_submission, root, target, expected_name=expected_name)
+        try:
+            baseline, evidence = self._wait_for_disk(inspect_nexus_submission, root, target, expected_name=expected_name)
+        except IncompleteDownloadIdentity as error:
+            return _unsubmitted(error.report(), download_id)
         native_call = None
         revalidate()
         scope = game, short_name, root
@@ -1142,7 +1311,7 @@ class NexusDownloads:
                     and _finish_file_observation(root, baseline, handoff, handoffs))
 
         return self._claim_and_submit(record, scope, native_call, ready=ready, revalidate=revalidate,
-                                      before_claim=before_claim)
+                                      expires=info["expires"] if mode == "premium" else None, before_claim=before_claim)
 
     def _queue_idle(self, game):
         return (self.native.only_live_mo2_instance() is True
@@ -1172,10 +1341,8 @@ class NexusDownloads:
         name = prior.get("expected_name")
         if prior["mode"] == "premium":
             info = self._premium_info(link)
-            if info.get("status") == "file_lookup_pending":
+            if info.get("status") in {"file_lookup_pending", "rate_limited", "busy"}:
                 return _unsubmitted(info, _retry_identity(prior["download_id"]), retry_of=prior["download_id"])
-            if info.get("status") == "rate_limited":
-                return info
             size = info["size_bytes"]
             name = info["expected_name"] or name
             if size is not None:
@@ -1183,8 +1350,12 @@ class NexusDownloads:
                     raise ValueError("The exact Nexus file's byte count disagrees with the original request")
                 target["size_bytes"] = size
             native_call = self.native.prepare_queue(game, link.mod_id, link.file_id)
-        baseline = self._wait_for_disk(capture_retry_baseline, root, target, prior["baseline"],
-                                        expected_name=name)
+        try:
+            baseline = self._wait_for_disk(capture_retry_baseline, root, target, prior["baseline"],
+                                           expected_name=name)
+        except IncompleteDownloadIdentity as error:
+            return _unsubmitted(error.report(), _retry_identity(prior["download_id"]),
+                                retry_of=prior["download_id"])
         revalidate()
         if self._scope() != scope or not current_nexus_start_root(root, baseline) or not self._queue_idle(game):
             raise ValueError("MO2's download queue or managed location changed before the retry")
@@ -1205,6 +1376,7 @@ class NexusDownloads:
                     and _finish_file_observation(root, baseline, handoff, handoffs))
 
         return self._claim_and_submit(record, scope, native_call, ready=ready, revalidate=revalidate,
+                                      expires=info["expires"] if native_call is not None else None,
                                       before_claim=before_claim, retry_of=prior["download_id"])
 
     @staticmethod
@@ -1216,20 +1388,15 @@ class NexusDownloads:
             raise ValueError("This Nexus download belongs to the original MO2 Downloads directory. "
                              "Restore that location to check or retry the same ID.")
 
-    def _inspect_tracked_archive(self, record, *, cancelled):
-        result = inspect_nexus_archive(record["downloads_root"], record["target"], record["baseline"],
-                                       cancelled=cancelled, digests=self.archive_digests)
-        if result["status"] in {"waiting", "metadata_only"}:
-            try:
-                absence = capture_retry_baseline(record["downloads_root"], record["target"], record["baseline"],
-                                                 expected_name=record.get("expected_name"), cancelled=cancelled)
-                if absence["_directory_proof"] == result.get("_directory_proof"):
-                    result["_absence"] = absence
-            except NexusArchiveBlocker as error:
-                result["_absence_blocker"] = {"blockers": error.blockers,
-                                              "blockers_truncated": error.blockers_truncated}
-            except (OSError, ValueError, RuntimeError):
-                pass  # An incomplete scan cannot establish absence.
+    def _inspect_tracked_archive(self, record, refreshed=False, *, cancelled):
+        try:
+            result = inspect_nexus_archive(record["downloads_root"], record["target"], record["baseline"],
+                                           cancelled=cancelled, digests=self.archive_digests,
+                                           include_absence=True, expected_name=record.get("expected_name"))
+        except DownloadDirectoryLimit as error:
+            return error.report()
+        if refreshed:
+            result["_progress_recheck"] = True
         if result["status"] != "verified" or record["mode"] != "premium":
             return result
 
@@ -1277,14 +1444,16 @@ class NexusDownloads:
         try:
             same_absence = absence is not None and self._recheck_disk_evidence(
                 revalidate_retry_baseline, record, absence, handoffs=witnesses,
-                expected_name=record.get("expected_name"))
+                expected_name=record.get("expected_name"), raise_on_limit=True)
+        except DownloadDirectoryLimit:
+            raise
         except (OSError, ValueError, RuntimeError):
             same_absence = False
         if same_absence and self._scope() == scope and self._queue_idle(game):
             handoffs.extend(witnesses)
             return {
                 "status": "no_archive", "queue_idle": True, "_absence": absence,
-                "next_read_only_check": {"action": "snapshot", "params": {}},
+                "next_read_only_check": {"action": "snapshot", "params": {"compact": True}},
                 "message": "The MO2 queue is idle and this receipt has no matching archive or partial file. "
                            "To continue a different approved request that was waiting on this one, take a fresh snapshot "
                            "and repeat that request. To try this same file again, use an explicitly approved retry.",
@@ -1303,6 +1472,10 @@ class NexusDownloads:
                 "message": "The bridge could not confirm the archive is absent. Check the same ID or inspect MO2 Downloads."}
 
     def status(self, params):
+        params, compact = _read_options(params)
+        return _archive_reply(self._tracked_status(params), compact)
+
+    def _tracked_status(self, params):
         if set(params) != {"download_id"}:
             raise ValueError("Check one exact Nexus download ID")
         download_id = params["download_id"]
@@ -1335,6 +1508,15 @@ class NexusDownloads:
                 observed, observed_at, background_ms = future.result()
                 timings["background_verification"] = background_ms
                 evidence = self._check_tracked_delivery(record, scope, observed, observed_at, witnesses)
+            except DownloadDirectoryLimit as error:
+                self.archive_digests.invalidate_evidence()
+                witnesses.clear()
+                evidence = error.report()
+            except _DownloadDiskTimeout:
+                result.pop("next_read_only_check", None)
+                return dict(result, status="unverified", reason="archive_recheck_timeout",
+                            message="Final archive check timed out. Inspect Downloads and check this same ID "
+                                    "when the disk is idle. Do not queue another download.")
             except _DownloadDiskInterrupted:
                 return (self._archive_read_deferred(result)
                         or self._archive_check_response(result, "unverified", "Archive verification was interrupted. "
@@ -1359,7 +1541,13 @@ class NexusDownloads:
                 timings["delivery_evidence"] = _elapsed_ms(collecting)
                 self._archive_phase("rechecking-nexus-result")
                 rechecking = time.perf_counter_ns()
-                if not idle or not current_nexus_handoffs(witnesses, read_only=report_only):
+                try:
+                    current = idle and current_nexus_handoffs(witnesses, read_only=report_only, raise_on_limit=True)
+                except DownloadDirectoryLimit as error:
+                    self.archive_digests.invalidate_evidence()
+                    result.pop("next_read_only_check", None)
+                    return dict(result, **error.report())
+                if not current:
                     if evidence["status"] == "verified":
                         self.archive_digests.invalidate_evidence()
                     if (evidence.get("_progress_blocker")
@@ -1370,18 +1558,26 @@ class NexusDownloads:
                 timings["gui_file_recheck"] = _elapsed_ms(rechecking)
             if evidence.get("_refresh") is not None:
                 refresh = evidence["_refresh"]
+                if refresh == "progress_changed" and observed.get("_progress_recheck"):
+                    # Recheck once for genuine progress. An ordinary locked sidecar
+                    # can stay unprovable indefinitely. Never infer absence from it.
+                    result.pop("next_read_only_check", None)
+                    return dict(result, status="unverified", reason="download_identity_unverified",
+                                message="Downloads changed or metadata could not be read. Inspect MO2 Downloads "
+                                        "and check this ID again once the files are stable and readable.")
                 future = None
             else:
                 if "_pacing_start" in evidence:
                     self._remember_verified_start(state, *evidence["_pacing_start"])
                 if evidence["status"] == "no_archive" and state is not None:
                     state["absent"] = evidence["_absence"]
-                if evidence["status"] == "verified":
+                if evidence["status"] == "verified" or evidence.get("coverage") == "incomplete":
                     result.pop("next_read_only_check", None)
                 return dict(result, **{key: value for key, value in evidence.items() if not key.startswith("_")},
                             archive_timings_ms=timings)
         if future is None and not self._schedule_archive_check(
-                self.checks, download_id, _MAX_CHECKS, self._inspect_tracked_archive, record):
+                self.checks, download_id, _MAX_CHECKS, self._inspect_tracked_archive, record,
+                refresh == "progress_changed"):
             return self._archive_check_response(
                 result, "busy", "Collect already-started download checks, then check this same ID again.",
                 reason="archive_check_capacity")
@@ -1389,26 +1585,31 @@ class NexusDownloads:
             message = ("The previous observation expired. Checking this same download ID again."
                        if refresh == "result_expired" else
                        "Download progress changed. Checking this same download ID again.")
-            return self._archive_check_response(result, "checking_archive", message, reason=refresh)
+            return self._archive_check_response(result, "checking_archive", message, reason=refresh,
+                                                work=self.checks[download_id])
         return self._archive_check_response(
-            result, "checking_archive", "Checking this exact file in MO2's Downloads directory.")
+            result, "checking_archive", "Checking this exact file in MO2's Downloads directory.",
+            work=self.checks[download_id], repeated=future is not None)
 
     def _check_tracked_delivery(self, record, scope, evidence, observed_at, handoffs):
         if self._result_expired(observed_at):
             return {"_refresh": "result_expired"}
         if evidence["status"] == "verified":
-            if not self._recheck_disk_evidence(revalidate_verified_archive, record, evidence, handoffs=handoffs):
+            if not self._recheck_disk_evidence(revalidate_verified_archive, record, evidence,
+                                               handoffs=handoffs, raise_on_limit=True):
                 self.archive_digests.invalidate_evidence()
                 return {"status": "unverified", "message": "The archive changed after verification. Check this same download ID again."}
         elif evidence["status"] in {"waiting", "metadata_only", "incomplete", "ambiguous"}:
             if evidence["status"] in {"waiting", "metadata_only"} and self._queue_idle(record["target"]["game"]):
                 absence = self._checked_absence(record, evidence, scope, handoffs)
                 if ("blockers" in absence
-                        and not self._recheck_disk_evidence(revalidate_existing_archive, record, evidence, handoffs=handoffs)):
+                        and not self._recheck_disk_evidence(revalidate_existing_archive, record, evidence,
+                                                            handoffs=handoffs, raise_on_limit=True)):
                     return {"_refresh": "progress_changed"}
                 if "blockers" in absence:
                     absence["_progress_blocker"] = True
                 evidence = absence
-            elif not self._recheck_disk_evidence(revalidate_existing_archive, record, evidence, handoffs=handoffs):
+            elif not self._recheck_disk_evidence(revalidate_existing_archive, record, evidence,
+                                                 handoffs=handoffs, raise_on_limit=True):
                 return {"_refresh": "progress_changed"}
         return {"_refresh": "result_expired"} if self._result_expired(observed_at) else evidence

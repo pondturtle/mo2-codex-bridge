@@ -41,9 +41,20 @@ class OrderRestoreSequenceTests(unittest.TestCase):
         self.assertIn('tracked-game.exe',self.ops.running)
 
     def test_profile_switch_from_set_load_order_blocks_next_setter(self):
+        plugins = self.organizer.pl
+        plugins.order.append('Other.esp')
+        plugins.active.add('Other.esp')
+        plugins.refresh_indexes()
+        plugins.write_files()
         source = self.change('set_mod_priority', mod='A', priority=1)
-        real_order = self.organizer.pl.setLoadOrder
-        real_state = self.organizer.pl.setState
+        # Require a real order and activation change so the native callback
+        # can occur before a subsequent setter.
+        plugins.order = ['Master.esm', 'Other.esp', 'Child.esp']
+        plugins.active.remove('Other.esp')
+        plugins.refresh_indexes()
+        plugins.write_files()
+        real_order = plugins.setLoadOrder
+        real_state = plugins.setState
         writes_after_switch = []
         def order_then_switch(order):
             real_order(order)
@@ -59,6 +70,7 @@ class OrderRestoreSequenceTests(unittest.TestCase):
             self.change('restore_order', backup_id=source['backup_id'])
         except (ValueError,RuntimeError) as error:
             rejection = error
+        self.assertEqual(self.organizer.profileName(), 'Other profile')
         self.assertEqual(writes_after_switch,[],'State setters ran after a native callback switched profile')
         self.assertIsNotNone(rejection)
 

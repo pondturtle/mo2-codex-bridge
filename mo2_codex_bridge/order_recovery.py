@@ -90,7 +90,7 @@ def _named(items, label, *, key_for=windows_name_key):
             raise ValueError('Duplicate case-insensitive ' + label + ' identity: ' + item['name'])
         if type(item.get('priority')) is not int:
             raise ValueError('Invalid ' + label + ' priority: ' + item['name'])
-        if type(item.get('active')) is not bool:
+        if type(item.get('active')) is not bool or item.get('activation_unknown'):
             raise ValueError('Invalid ' + label + ' enabled state: ' + item['name'])
         result[key] = item
     return result

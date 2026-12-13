@@ -43,7 +43,7 @@ class CooldownTests(unittest.TestCase):
         self.mono = 1000.0
         self.wall = 123456.0
         self.gate = self.reopen()
-        timer = patch.object(nexus_catalog, "Timer")
+        timer = patch.object(nexus_catalog.CatalogCancellation, "watch")
         timer.start()
         self.addCleanup(timer.stop)
 

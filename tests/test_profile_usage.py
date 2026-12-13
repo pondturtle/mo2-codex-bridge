@@ -4,6 +4,7 @@ import os
 import tempfile
 import types
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -82,7 +83,7 @@ class ProfileUsageTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.o = FakeOrganizer(self.root)
         self.ops = types.SimpleNamespace(o=self.o, data=self.root / 'bridge-data', m=types.SimpleNamespace(
-            ModState=types.SimpleNamespace(ACTIVE=1), PluginState=types.SimpleNamespace(ACTIVE=1)))
+            ModState=types.SimpleNamespace(ACTIVE=1), PluginState=types.SimpleNamespace(ACTIVE=1, INACTIVE=0)))
         self.saved('Current', b'# Native\r\n+A\r\n-OtherMod\r\n')
         self.saved('Other', b'-A\n+OtherMod\n')
     def tearDown(self): self.temp.cleanup()
@@ -213,6 +214,42 @@ class ProfileUsageTests(unittest.TestCase):
             result = self.report()
             self.assertTrue(all(row['saved']['state'] == 'unknown' for row in result['profiles']))
 
+    def test_saved_list_read_uses_verified_size_plus_one(self):
+        read_sizes = []
+        original_open = Path.open
+
+        @contextmanager
+        def capture(path, *args, **kwargs):
+            with original_open(path, *args, **kwargs) as stream:
+                def read(size):
+                    read_sizes.append(size)
+                    return stream.read(size)
+
+                yield types.SimpleNamespace(fileno=stream.fileno, read=read)
+
+        for data in (b'', b'+A\n'):
+            path = self.saved('Read size', data)
+            budget = [4096]
+            with patch.object(Path, 'open', capture):
+                self.assertEqual(usage._read_saved(path, budget), data)
+            self.assertEqual(budget[0], 4096 - len(data))
+        self.assertEqual(read_sizes, [1, 4])
+
+    def test_saved_list_read_rejects_growth_even_if_metadata_recovers(self):
+        path = self.saved('Changing', b'+A\n')
+        original_open = Path.open
+
+        @contextmanager
+        def grow(path, *args, **kwargs):
+            with original_open(path, *args, **kwargs) as stream:
+                # Simulate the extra byte observed while reading before the
+                # writer restores the original size and metadata.
+                yield types.SimpleNamespace(fileno=stream.fileno, read=lambda size: b'+A\nX'[:size])
+
+        with patch.object(Path, 'open', grow):
+            with self.assertRaisesRegex(ValueError, 'changed while being read'):
+                usage._read_saved(path, [4096])
+
     def test_profile_count_limit_is_explicitly_incomplete(self):
         with patch.object(usage, 'MAX_PROFILES', 1):
             result = self.report()
@@ -273,6 +310,36 @@ class ProfileUsageTests(unittest.TestCase):
         result = self.report()['current_active_plugins']
         self.assertEqual(result['provided_by_mod'], [])
         self.assertIn('disagree', result['unknown'][0]['reason'])
+
+    def test_unavailable_activation_keeps_confirmed_providers_but_marks_dependents_partial(self):
+        state = self.o.pl.state
+        for missing in (None, 99, RuntimeError('unavailable')):
+            def observe(name):
+                if name != 'Dep.esp':
+                    return state(name)
+                if isinstance(missing, Exception):
+                    raise missing
+                return missing
+
+            with self.subTest(missing=missing), patch.object(self.o.pl, 'state', side_effect=observe):
+                result = self.report()['current_active_plugins']
+                self.assertEqual(result['status'], 'partial')
+                self.assertEqual(result['unknown_count'], 1)
+                self.assertEqual(result['unknown'][0]['plugin'], 'Dep.esp')
+                provider, = result['provided_by_mod']
+                self.assertEqual(provider['name'], 'A.esp')
+                self.assertEqual(provider['active_dependents'], [])
+                self.assertFalse(provider['dependents_complete'])
+        self.assertNotIn('Dep.esp', self.o.resolve_calls)
+
+    def test_unavailable_provider_activation_is_unknown_even_if_no_winner_is_reported(self):
+        state = self.o.pl.state
+        with patch.object(self.o.pl, 'state', side_effect=lambda n: None if n == 'A.esp' else state(n)):
+            result = self.report()['current_active_plugins']
+        self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(result['unknown_count'], 1)
+        self.assertEqual(result['provided_by_mod'], [])
+        self.assertNotIn('A.esp', self.o.resolve_calls)
 
     def test_out_of_mods_native_path_is_rejected_before_any_disk_stat(self):
         outside = self.root / 'outside'; outside.mkdir(); self.o.ml.mods['A'].path = outside

@@ -114,7 +114,7 @@ class InstallerChoiceTests(unittest.TestCase):
         self.profile, self.allow = 'Test Profile', True
         self.owner = types.SimpleNamespace(busy=True, archive_native_active=True, active_job={'job_id': 'fixtureinstall', 'action': 'install_archive',
             'params': {'expected_profile': 'Test Profile', 'name': 'fixture AI MADE'}}, name=lambda: 'bridge',
-            ops=types.SimpleNamespace(running=set()), organizer=types.SimpleNamespace(
+            connection_allows_write=lambda: True, ops=types.SimpleNamespace(running=set()), organizer=types.SimpleNamespace(
                 profileName=lambda: self.profile, pluginSetting=lambda *_: self.allow))
         self.dialog = Dialog()
         Application.dialog = self.dialog
@@ -196,7 +196,7 @@ class InstallerChoiceTests(unittest.TestCase):
     def test_closed_connection_prevents_explicit_installer_control(self):
         ok = Button('option', checkable=True)
         self.dialog.children = [ok]
-        self.owner.organizer.pluginSetting = lambda _, setting: setting != 'enabled'
+        self.owner.connection_allows_write = lambda: False
         with self.assertRaisesRegex(ValueError, 'connection is disabled') as caught:
             dialogs.choose(self.owner, self.request(ok, checked=True))
         self.assertIs(caught.exception.bridge_failure["changes_may_have_occurred"], False)

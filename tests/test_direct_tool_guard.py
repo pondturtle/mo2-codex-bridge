@@ -98,7 +98,7 @@ class DirectToolGuardTests(unittest.TestCase):
             data = Path(folder) / "bridge"
             operations = Operations(None, None, data, None)
             operations.running = self.guard
-            operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact"})
+            operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": []})
             operations._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             operations.install_archive = Mock(return_value={"simulated": True})
             params = {"expected_profile": "Fixture", "expected_revision": "exact"}
@@ -200,7 +200,12 @@ class DirectToolGuardTests(unittest.TestCase):
         self.assertIn("legacy", self.observer.calls)
         self.observer.exit(root)
         self.guard.finished(SSEEDIT, 0)
-        self.assertFalse(self.guard)
+        self.assertTrue(self.guard)
+        state = self.records()[SSEEDIT]
+        self.assertEqual(state["tracking"], "path_only")
+        self.assertEqual(state["completion_state"], "restart_required")
+        self.assertTrue(state["observed_after_launch"])
+        self.assertEqual(state["instances"], [])
         self.assertEqual(self.observer.handles, [])
 
     def test_unsupported_process_sequences_after_start_cannot_downgrade_proof(self):

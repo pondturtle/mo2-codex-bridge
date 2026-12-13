@@ -175,6 +175,7 @@ def _game_membership(game, method, name):
 
 
 def preview_optional_plugin(ops, params):
+    from .plugin_order_locks import deactivation_impact
     if set(params) != {"plugin"}:
         raise ValueError("Supply only an exact visible plugin name")
     name = params["plugin"]
@@ -204,11 +205,14 @@ def preview_optional_plugin(ops, params):
         blockers.append("force_enabled_by_game")
     if dependencies["active_dependent_count"]:
         blockers.append("active_dependents")
+    lock_effect = deactivation_impact(ops, name, profile, names, states)
+    if active and lock_effect['status'] == 'blocked':
+        blockers.append('native_plugin_order_locked')
     if blockers:
         assessment = "blocked"
     elif active is False:
         assessment = "already_inactive"
-    elif (active is None or primary is None or forced is None
+    elif (active is None or primary is None or forced is None or lock_effect["status"] == "unverified"
           or not dependencies["active_dependent_evidence_complete"]):
         assessment = "unknown"
     else:
@@ -219,6 +223,7 @@ def preview_optional_plugin(ops, params):
 
     return {"profile": profile[0], "plugin": name, "active": active, "primary_game_plugin": primary,
             "force_enabled_by_game": forced, "provider": provider, **dependencies,
+            "order_locks": lock_effect,
             "deactivation": {"status": assessment, "blockers": blockers},
             "scope": "Current profile plugin-list and indexed MO2 file evidence. Optionality, "
                      "asset and save effects, and other profiles require separate evidence."}

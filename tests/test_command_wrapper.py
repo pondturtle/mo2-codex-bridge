@@ -57,7 +57,7 @@ class CommandWrapperTests(unittest.TestCase):
             data = Path(folder) / "bridge"
             ops = Operations(None, None, data, None)
             ops.running = self.guard
-            ops.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact"})
+            ops.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": []})
             ops._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             ops.install_archive = Mock(return_value={"simulated": True})
             params = {"expected_profile": "Fixture", "expected_revision": "exact"}

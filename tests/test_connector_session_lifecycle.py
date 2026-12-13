@@ -53,7 +53,7 @@ class ConnectorLifecycleTests(unittest.TestCase):
         plugin = next(node for node in ast.parse(source).body
                       if isinstance(node, ast.ClassDef) and node.name == 'BridgePlugin')
         selected = {'__init__', 'update_connection_label', 'start', 'retry_start', 'start_connection',
-                    'record_connection_error', 'retire_session', 'service_active_work', 'stop'}
+                    'record_connection_error', 'retire_session', 'service_active_work', 'connection_allows_write', 'stop'}
         methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in selected]
         fixture = ast.ClassDef(name='FixturePlugin', bases=[], keywords=[], body=methods, decorator_list=[])
         timer = Mock(side_effect=allocations(FixtureTimer, 'timer'))
@@ -218,7 +218,7 @@ class ConnectorLifecycleTests(unittest.TestCase):
 
     def test_native_setting_read_failure_reports_and_retries_before_allocating(self):
         owner = self.plugin()
-        owner.isActive.side_effect = [OSError('fixture setting lookup failed'), True]
+        owner.isActive.side_effect = [OSError('fixture setting lookup failed'), True, True]
         owner.start(self.window)
         self.assertEqual(len(self.scheduled), 1)
         self.assertEqual(self.started, [])

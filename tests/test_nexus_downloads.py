@@ -389,7 +389,8 @@ class DownloadsFixture(TestCase):
             found = self.bridge.files(check["params"])
             self.assertEqual(found["status"], "available")
             self.assertEqual([row["file_id"] for row in found["files"]], [41, 42, 43])
-            submit.assert_called_once_with(self.bridge._fetch_catalog, "skyrimspecialedition", 91)
+            submit.assert_called_once_with(self.bridge._fetch_catalog, "skyrimspecialedition", 91,
+                                           self.bridge.catalog, self.bridge.catalog_cooldown, self.bridge._catalog_cancel)
 
         accepted = self.start(mode="premium")
         self.assertEqual(accepted["download_id"], pending["provisional_download_id"])
@@ -1044,7 +1045,7 @@ class DownloadsFixture(TestCase):
         self.assertEqual([item[2] for item in self.native.queued], [42])
 
     def test_verified_archive_does_not_admit_unclassified_expected_alias(self):
-        with patch.object(self.bridge, "_premium_info", return_value={"size_bytes": 7, "expected_name": "expected.zip"}):
+        with patch.object(self.bridge, "_premium_info", return_value={"size_bytes": 7, "expected_name": "expected.zip", "expires": self.now + 300}):
             original = self.start(mode="premium")["download_id"]
         self.make_download("actual.zip")
         (self.downloads / "2_expected.zip.unfinished").write_bytes(b"partial")
@@ -1140,7 +1141,7 @@ class DownloadsFixture(TestCase):
         self.assertEqual((absent["status"], absent["download_id"]), ("no_archive", previous))
         self.assertTrue(absent["queue_idle"])
         self.assertNotIn("archive", absent)
-        self.assertEqual(absent["next_read_only_check"], {"action": "snapshot", "params": {}})
+        self.assertEqual(absent["next_read_only_check"], {"action": "snapshot", "params": {"compact": True}})
         self.assertEqual([row[2] for row in self.native.queued], [42])
 
         paced = premium(original_url)
@@ -1148,7 +1149,7 @@ class DownloadsFixture(TestCase):
         self.assertEqual(paced["provisional_download_id"], provisional_id)
         self.assertEqual(paced["previous_download_id"], previous)
         self.assertFalse(paced["new_download_submitted"])
-        self.assertEqual(paced["next_read_only_check"], {"action": "snapshot", "params": {}})
+        self.assertEqual(paced["next_read_only_check"], {"action": "snapshot", "params": {"compact": True}})
         self.now += 4.999
         last_wait = premium(original_url)
         self.assertEqual((last_wait["status"], last_wait["retry_after_seconds"]), ("download_paced", 1))

@@ -21,6 +21,7 @@ class NativeInsertionTests(base.OperationFixture):
         self.organizer.pl.refresh_indexes()
         self.organizer.pl.write_files()
         self.organizer.appVersion=lambda:types.SimpleNamespace(displayString=lambda:'2.5.2')
+        self.enterContext(mock.patch('mo2_codex_bridge.plugin_order_locks.live_locked_names', return_value=()))
         self.organizer.pl.pluginNames=lambda:sorted(self.organizer.pl.order,key=str.casefold)
         self.existing_order=list(self.organizer.pl.order)
         self.existing_states=set(self.organizer.pl.active)
@@ -63,6 +64,7 @@ class NativeInsertionTests(base.OperationFixture):
         self.new_specs['Child.esp']=dict(self.registry['A']['Child.esp'])
         for name in self.registry['A']:
             self.new_specs.setdefault(name,dict(self.registry['A'][name]))
+        self.write_fixture_archive()
         result=self.change('update_archive',mod='A',archive=str(self.archive),name='Updated',activate_update=True)
         self.assertEqual([n for n in self.organizer.pl.order if n in self.existing_order],self.existing_order)
         self.assertEqual(self.organizer.pl.active.intersection(self.existing_order),self.existing_states)
@@ -200,6 +202,7 @@ class NativeInsertionTests(base.OperationFixture):
 
     def test_no_new_identities_do_not_authorize_correction_of_external_order(self):
         self.new_specs={name:dict(value) for name,value in self.registry['A'].items()}
+        self.write_fixture_archive()
         original=self.ops.refresh
         def drift():
             original()

@@ -269,6 +269,7 @@ def _apply(ops, backup, descriptor, identity, path, before, after, manifest, pro
     progress['stage'] = 'last-target-check'
     _guard(ops, descriptor, identity, path, before)
     if before != after:
+        ops.check_write_policy()
         progress.update(stage='apply-target', changes_may_have_occurred=True)
         if after is None:
             path.unlink()
@@ -278,6 +279,7 @@ def _apply(ops, backup, descriptor, identity, path, before, after, manifest, pro
                 # before replacement, including the preserved recovery payload.
                 _verify_prepared(ops, backup, descriptor, identity, manifest, before)
                 _guard(ops, descriptor, identity, path, before)
+                ops.check_write_policy()
             atomic_write(path, after, before_replace=before_replace)
         if (before is None) != (after is None):
             progress['stage'] = 'refresh'

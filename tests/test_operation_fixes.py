@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from zipfile import ZipFile
 
 import test_bridge
 from mo2_codex_bridge import managed_operations as managed
@@ -34,7 +35,7 @@ class OperationFixture(unittest.TestCase):
         self.install_calls=[]
         self.install_hook=None
         self.archive=self.root/'downloads/fixture.zip'
-        self.archive.write_bytes(b'archive bytes consumed only by fake native SDK')
+        self.write_fixture_archive()
         self.organizer.pl.origin=lambda name:self.available[name]['origin']
         self.organizer.pl.masters=lambda name:self.available[name]['masters']
         self.organizer.pl.isMasterFlagged=lambda name:self.available[name]['master']
@@ -52,6 +53,13 @@ class OperationFixture(unittest.TestCase):
         (self.root / 'mods/A/Child.esp').write_bytes(plugin_bytes())
         self.ops.refresh=self.refresh
         self.organizer.installMod=self.install
+
+    def write_fixture_archive(self):
+        # Match the exact files the fake native installer will materialize.
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('options.ini', b'value=new\n')
+            for name, spec in self.new_specs.items():
+                archive.writestr(name, plugin_bytes(**spec))
 
     def provider_path(self, origin, name):
         if origin == 'Data':
@@ -305,6 +313,7 @@ class ProspectiveUpdateTests(OperationFixture):
 
     def test_same_plugin_names_change_provider_and_preserve_disabled_optional(self):
         self.prepare_old_optional()
+        self.write_fixture_archive()
         result=self.change('update_archive',mod='A',archive=str(self.archive),name='Updated',activate_update=True)
         self.assertEqual(self.organizer.pl.origin('Child.esp'),'Updated')
         self.assertEqual(self.organizer.pl.origin('Optional.esp'),'Updated')
@@ -317,6 +326,7 @@ class ProspectiveUpdateTests(OperationFixture):
 
     def test_new_missing_master_refuses_before_old_disable_or_priority_move(self):
         self.new_specs={'Child.esp':{'masters':['Missing.esm'],'master':False,'light':False}}
+        self.write_fixture_archive()
         with (mock.patch.object(self.organizer.ml,'setActive',wraps=self.organizer.ml.setActive) as active,
               mock.patch.object(self.organizer.ml,'setPriority',wraps=self.organizer.ml.setPriority) as moved):
             with self.assertRaisesRegex(ValueError,'Prospective activation') as caught:
@@ -330,6 +340,7 @@ class ProspectiveUpdateTests(OperationFixture):
     def test_missing_old_plugin_identity_refuses_before_old_disable(self):
         self.prepare_old_optional()
         self.new_specs.pop('Optional.esp')
+        self.write_fixture_archive()
         with mock.patch.object(self.organizer.ml,'setActive',wraps=self.organizer.ml.setActive) as active:
             with self.assertRaisesRegex(ValueError,'omit an existing plugin'):
                 self.change('update_archive',mod='A',archive=str(self.archive),name='Updated',activate_update=True)

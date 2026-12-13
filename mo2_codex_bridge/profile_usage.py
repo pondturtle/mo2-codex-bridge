@@ -9,9 +9,13 @@ import json
 import os
 import stat
 from collections import Counter
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from itertools import islice
 from pathlib import Path
 
+from .conflict_scan import _TreeWatch
+from .nexus_archive import _DOWNLOAD_CHANGES
+from .nexus_file_identity import pin_directory, pinned_path_change_signature
 from .plugin_identity import plugin_filename_key, windows_name_key
 
 MAX_PROFILES = 128
@@ -82,7 +86,9 @@ def _read_saved(path, budget, *, file_limit=None):
         opened = os.fstat(stream.fileno())
         if opened.st_nlink != 1 or _signature(opened) != _signature(before):
             raise ValueError('Saved profile file changed before it could be read: ' + path.name)
-        data = stream.read(min(file_limit, budget[0]) + 1)
+        # The verified size already fits both budgets. Read one extra byte
+        # to detect growth without allocating the whole file-size limit.
+        data = stream.read(opened.st_size + 1)
         budget[0] -= len(data)
         after_handle = os.fstat(stream.fileno())
     after_path = _safe_stat(path)
@@ -166,8 +172,14 @@ def _current_plugins(ops, target, root):
             raise ValueError('Visible plugin identities are ambiguous')
         active = []
         for name in names:
-            if pl.state(name) == ops.m.PluginState.ACTIVE:
-                active.append(name)
+            try:
+                state = pl.state(name)
+                if state == ops.m.PluginState.ACTIVE:
+                    active.append(name)
+                elif state != ops.m.PluginState.INACTIVE:
+                    raise ValueError('Plugin activation is unknown')
+            except Exception as error:
+                result['unknown'].append({'plugin': str(name), 'reason': str(error)})
         facts = {}
         for name in active:
             try:
@@ -180,6 +192,9 @@ def _current_plugins(ops, target, root):
                                'origin': str(pl.origin(name))}
             except Exception as error:
                 result['unknown'].append({'plugin': str(name), 'reason': str(error)})
+        # A missing activation or master list can hide an active dependent
+        # of any provider, even if its own winner is conclusive.
+        dependencies_known = not result['unknown']
         reverse_masters = {}
         for child, row in facts.items():
             for master in row['master_keys']:
@@ -205,7 +220,7 @@ def _current_plugins(ops, target, root):
                 provided.append({'name': name, 'active': True, 'native_origin': facts[name]['origin'],
                                  'resolved_path': str(winner), 'provider_evidence': 'current resolvePath exact mod child',
                                  'active_dependents': sorted(dependents, key=str.casefold)[:MAX_DEPENDENTS],
-                                 'dependents_complete': len(dependents) <= MAX_DEPENDENTS and len(facts) == len(active)})
+                                 'dependents_complete': dependencies_known and len(dependents) <= MAX_DEPENDENTS})
             except Exception as error:
                 result['unknown'].append({'plugin': str(name), 'reason': str(error)})
         result['provided_by_mod'] = provided
@@ -333,6 +348,61 @@ def capture_removal_scope(ops, target):
     """Verify the shared folder and bounded saved profile evidence for removal."""
     ml, mod = _regular_mod(ops, target)
     return _removal_scope(ops, mod, _saved_profile_usage(ops, target, ml))
+
+
+@contextmanager
+def pin_saved_lists(paths):
+    """Keep earlier Windows list samples stable until the whole check finishes."""
+    with ExitStack() as held:
+        if os.name == 'nt':
+            for path in paths:
+                # Ordinary directory notifications can miss a mapped edit.
+                # Keep the no-write handles, with no reliance on a USN journal.
+                _safe_stat(path)
+                pinned_path_change_signature(path, held=held)
+        yield
+
+
+@contextmanager
+def observe_removal_scope(ops, scope, check_saved_profile):
+    """Cover earlier rows and profile membership through the last native checks."""
+    root = Path(ops.o.profilePath()).parent
+    _safe_stat(root, directory=True)
+
+    def observe():
+        return closing(_TreeWatch(root, changes=_DOWNLOAD_CHANGES)) if os.name == 'nt' else nullcontext()
+
+    def check():
+        if capture_removal_scope(ops, scope['mod']) != scope:
+            raise ValueError('Removal scope changed before native removal; review mod_profile_usage again')
+
+    # Pin each approved modlist and the active plugin lists across both
+    # observations. Watch directory membership separately. All pins must
+    # be released before MO2 can rewrite lists as part of native removal.
+    paths = [Path(row['path']) / 'modlist.txt' for row in scope['profiles']]
+    active = Path(next(row['path'] for row in scope['profiles'] if row['current']))
+    paths.extend(active / name for name in ('plugins.txt', 'loadorder.txt'))
+    with pin_directory(root, verify_filesystem=True) as stable:
+        if not stable:
+            raise ValueError('Removal requires verified profile directory change tracking')
+        with pin_saved_lists(paths):
+            check_saved_profile()
+            with observe() as watch:
+                check()
+                yield
+                if watch is not None and watch.current():
+                    return
+            # A notification can also be an unrelated settings save. Allow one
+            # bounded recheck with fresh coverage. Never chase ongoing writes.
+            # NTFS may deliver a directory's pending last-write notification when
+            # that directory is first statted after a child was created.
+            for row in scope['profiles']:
+                Path(row['path']).lstat()
+            with observe() as retry:
+                check_saved_profile()
+                check()
+                if retry is not None and not retry.current():
+                    raise ValueError('Profile files changed during the final removal check')
 
 
 def report_mod_profile_usage(ops, params):

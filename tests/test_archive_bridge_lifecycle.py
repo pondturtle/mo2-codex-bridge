@@ -10,17 +10,54 @@ from unittest.mock import Mock
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class Signal:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def emit(self, value):
+        for slot in self.slots:
+            slot(value)
+
+
+class FixtureCheckBox:
+    """setChecked emits toggled on change. A user click also emits clicked."""
+    def __init__(self):
+        self.checked = False
+        self.enabled = True
+        self.clicked = Signal()
+        self.toggled = Signal()
+
+    def setToolTip(self, text):
+        self.tooltip = text
+
+    def setChecked(self, checked):
+        if self.checked != checked:
+            self.checked = checked
+            self.toggled.emit(checked)
+
+    def setEnabled(self, enabled):
+        self.enabled = enabled
+
+    def click(self):
+        if self.enabled:
+            self.setChecked(not self.checked)
+            self.clicked.emit(self.checked)
+
+
 class ArchiveBridgeLifecycleTests(unittest.TestCase):
     def setUp(self):
         source = ast.parse((ROOT / "mo2_codex_bridge/plugin.py").read_text(encoding="utf-8"))
         plugin = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "BridgePlugin")
-        selected = {"settings", "display", "before_native_write", "archive_installer", "stop"}
+        selected = {"settings", "display", "before_native_write", "connection_allows_write", "archive_installer", "stop"}
         methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in selected]
         fixture_class = ast.ClassDef(name="TestPlugin", bases=[], keywords=[], body=methods, decorator_list=[])
         fixture = ast.fix_missing_locations(ast.Module(body=[fixture_class], type_ignores=[]))
         self.modal = Mock(return_value=None)
-        self.checkbox = Mock()
-        self.removal_checkbox = Mock()
+        self.checkbox = FixtureCheckBox()
+        self.removal_checkbox = FixtureCheckBox()
         checkboxes = {'Allow changes to mods and configuration': self.checkbox,
                       'Allow permanent mod removal': self.removal_checkbox}
         namespace = {"ExitStack": ExitStack, "contextmanager": contextmanager,
@@ -32,7 +69,9 @@ class ArchiveBridgeLifecycleTests(unittest.TestCase):
         self.owner = namespace["TestPlugin"]()
         self.owner.archive_native_active = False
         self.owner.stopping = False
+        self.owner.disable_epoch = 0
         self.owner.owner_error = None
+        self.owner.dialog = None
         self.owner.isActive = Mock(return_value=True)
         self.owner.name = lambda: "Fixture bridge"
         self.owner.organizer = SimpleNamespace(pluginSetting=Mock(return_value=True), setPluginSetting=Mock())
@@ -55,36 +94,85 @@ class ArchiveBridgeLifecycleTests(unittest.TestCase):
             self.owner.before_native_write()
 
     def test_write_checkbox_reflects_only_explicit_permission_and_keeps_default(self):
-        self.assertIs(dict(self.owner.settings())["allow_changes"], True)
+        self.assertIs(dict(self.owner.settings())["allow_changes"], False)
         self.assertIs(dict(self.owner.settings())["allow_permanent_removal"], False)
         for value in (True, False, None, 0, 1, "false", "true", [], {}):
             with self.subTest(value=value):
-                self.owner.dialog = None
                 self.owner.organizer.pluginSetting.return_value = value
                 self.owner.display()
-                self.assertIs(self.checkbox.setChecked.call_args.args[0], value is True)
-                self.assertIs(self.removal_checkbox.setChecked.call_args.args[0], value is True)
-        callback = self.checkbox.toggled.connect.call_args.args[0]
-        callback(False)
-        self.owner.organizer.setPluginSetting.assert_called_once_with("Fixture bridge", "allow_changes", False)
+                self.assertIs(self.checkbox.checked, value is True)
+                self.assertIs(self.removal_checkbox.checked, value is True)
+                self.assertIs(self.removal_checkbox.enabled, value is True)
+        self.owner.organizer.setPluginSetting.assert_not_called()
 
     def test_removal_checkbox_changes_its_own_setting_only(self):
-        self.owner.dialog = None
         self.owner.organizer.pluginSetting.side_effect = lambda name, key: key == 'allow_changes'
         self.owner.display()
-        self.checkbox.setChecked.assert_called_once_with(True)
-        self.removal_checkbox.setChecked.assert_called_once_with(False)
-        self.removal_checkbox.toggled.connect.call_args.args[0](True)
+        self.assertTrue(self.checkbox.checked)
+        self.assertFalse(self.removal_checkbox.checked)
+        self.removal_checkbox.click()
         self.owner.organizer.setPluginSetting.assert_called_once_with("Fixture bridge", "allow_permanent_removal", True)
+
+    def test_removal_preference_survives_disabling_changes_toggling_and_reopening(self):
+        settings = {'allow_changes': False, 'allow_permanent_removal': True}
+        self.owner.organizer.pluginSetting.side_effect = lambda name, key: settings[key]
+        self.owner.organizer.setPluginSetting.side_effect = lambda name, key, value: settings.update({key: value})
+        for preference in (True, False):
+            with self.subTest(preference=preference):
+                settings.update(allow_changes=False, allow_permanent_removal=preference)
+                self.owner.organizer.setPluginSetting.reset_mock()
+                self.owner.display()
+                self.assertFalse(self.checkbox.checked)
+                self.assertFalse(self.removal_checkbox.enabled)
+                self.assertIs(self.removal_checkbox.checked, preference)
+                self.removal_checkbox.click()
+                self.owner.organizer.setPluginSetting.assert_not_called()
+                for general in (True, False, True):
+                    self.checkbox.click()
+                    self.assertIs(self.removal_checkbox.enabled, general)
+                    self.assertIs(self.removal_checkbox.checked, preference)
+                    self.assertEqual(settings, {'allow_changes': general, 'allow_permanent_removal': preference})
+                self.owner.dialog.close()
+                self.owner.display()
+                self.assertTrue(self.removal_checkbox.enabled)
+                self.assertIs(self.removal_checkbox.checked, preference)
+                self.assertEqual(self.owner.organizer.setPluginSetting.call_count, 3)
+
+    def test_reopening_reads_changes_made_in_native_settings_without_writing(self):
+        settings = {'allow_changes': True, 'allow_permanent_removal': True}
+        self.owner.organizer.pluginSetting.side_effect = lambda name, key: settings[key]
+        self.owner.display()
+        self.assertTrue(self.removal_checkbox.enabled)
+        self.owner.dialog.close()
+        settings.update(allow_changes=False, allow_permanent_removal=False)
+        self.owner.display()
+        self.assertFalse(self.checkbox.checked)
+        self.assertFalse(self.removal_checkbox.checked)
+        self.assertFalse(self.removal_checkbox.enabled)
+        self.owner.organizer.setPluginSetting.assert_not_called()
+
+    def test_visual_checkbox_toggle_is_not_permission_and_reopens_from_saved_state(self):
+        self.owner.organizer.pluginSetting.return_value = False
+        self.owner.display()
+        self.checkbox.setChecked(True)
+        self.assertTrue(self.checkbox.checked)
+        self.assertFalse(self.removal_checkbox.enabled)
+        with self.assertRaisesRegex(RuntimeError, 'disabled in MO2'):
+            self.owner.before_native_write()
+        self.owner.display()
+        self.assertFalse(self.checkbox.checked)
+        self.owner.organizer.setPluginSetting.assert_not_called()
+        self.checkbox.click()
+        self.owner.organizer.setPluginSetting.assert_called_once_with('Fixture bridge', 'allow_changes', True)
 
     def test_denied_owner_cannot_toggle_shared_write_settings(self):
         self.owner.owner_error = "Another MO2 process owns this bridge data directory"
-        self.owner.dialog = None
         self.owner.display()
-        self.checkbox.setEnabled.assert_called_once_with(False)
-        self.removal_checkbox.setEnabled.assert_called_once_with(False)
-        self.checkbox.toggled.connect.assert_not_called()
-        self.removal_checkbox.toggled.connect.assert_not_called()
+        self.assertFalse(self.checkbox.enabled)
+        self.assertFalse(self.removal_checkbox.enabled)
+        self.checkbox.click()
+        self.removal_checkbox.click()
+        self.owner.organizer.setPluginSetting.assert_not_called()
 
     def test_unknown_permission_during_native_handoff_refuses_before_mutation(self):
         for value in (None, 0, 1, "false", "true", [], {}):

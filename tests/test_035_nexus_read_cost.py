@@ -44,8 +44,23 @@ class NexusReadCostTests(TestCase):
         self.assertEqual(sidecar.stat().st_mtime_ns, before.st_mtime_ns)
         self.assertEqual(sidecar.stat().st_size, before.st_size)
 
+    @staticmethod
+    def journaled(path):
+        if os.name != "nt":
+            return True
+        with path.open("rb") as stream:
+            return archive._download_signature(stream)[-1] is not None
+
+    @skipUnless(os.name == "nt", "Windows native handle counts")
+    def test_warm_lookup_without_change_records_rehashes_at_delivery(self):
+        with patch.object(identity, "_file_usn", return_value=None):
+            self.check_warm_cost()
+
     @skipUnless(os.name == "nt", "Windows native handle counts")
     def test_warm_exact_lookup_keeps_the_same_receipt_using_fewer_open_calls(self):
+        self.check_warm_cost()
+
+    def check_warm_cost(self):
         exact = self.fixture.make_download("Exact.7z")
         payload = b"A" * (8 * 1024 * 1024)
         exact.write_bytes(payload)
@@ -54,8 +69,10 @@ class NexusReadCostTests(TestCase):
         first = self.lookup()
         self.assertEqual(first["status"], "verified")
         self.assertEqual(first["archive"]["sha256"], sha256(payload).hexdigest())
-        expected_metadata_bytes = 3 * sum(path.stat().st_size for path in exact.parent.glob("*.meta"))
-        expected_metadata_bytes += 2 * self.sidecar(exact).stat().st_size
+        # Unrelated journaled files use a handle check on the worker, then
+        # another under the GUI's joint pins. All four selected reads remain.
+        expected_metadata_bytes = sum(path.stat().st_size for path in exact.parent.glob("*.meta"))
+        expected_metadata_bytes += 3 * self.sidecar(exact).stat().st_size
         stable_read = archive._stable_read
         metadata_bytes, payload_bytes = [], []
 
@@ -85,11 +102,17 @@ class NexusReadCostTests(TestCase):
         self.assertEqual(warm["status"], "verified")
         self.assertEqual(warm["archive"], first["archive"])
         self.assertEqual(warm["evidence"], first["evidence"])
-        payload_hashes.assert_not_called()
-        self.assertEqual(sum(payload_bytes), 0)
+        journaled = self.journaled(exact)
+        self.assertEqual(payload_hashes.call_count, 0 if journaled else 2)
+        self.assertEqual(sum(payload_bytes), 0 if journaled else 2 * len(payload))
         raw_metadata_opens = sum(call.args[1].suffix.casefold() == ".meta" for call in opens.call_args_list)
         metrics = (opens.call_count, raw_metadata_opens, len(metadata_bytes), sum(metadata_bytes), final.call_count)
-        self.assertEqual(metrics, (2005, 2002, 1502, expected_metadata_bytes, 501))
+        if journaled:
+            self.assertEqual(metrics, (1505, 1502, 503, expected_metadata_bytes, 1000))
+        else:
+            # Without change records, both handoffs must re-read every sidecar.
+            total = sum(path.stat().st_size for path in exact.parent.glob("*.meta"))
+            self.assertEqual(metrics, (3006, 3002, 2002, 4 * total + 2 * self.sidecar(exact).stat().st_size, 1002))
         self.assertEqual(self.fixture.native.requests, [])
         self.assertEqual(self.fixture.native.queued, [])
 
@@ -125,21 +148,67 @@ class NexusReadCostTests(TestCase):
         self.assertEqual(competing["status"], "ambiguous")
         self.assertNotIn("archive", competing)
 
+    def test_warm_lookup_fully_rechecks_competing_sidecars_before_handoff(self):
+        self.fixture.make_download("Exact.zip")
+        other = self.fixture.make_download("Other.zip", file_id=41)
+        self.assertEqual(self.lookup()["status"], "verified")
+        if not self.journaled(other):
+            # The cache is deliberately bypassed. Inject at the equivalent hash boundary.
+            original = archive._hash_payload
+
+            def change_during_rehash(*args):
+                digest = original(*args)
+                self.rewrite(self.sidecar(other), b"fileID=41", b"fileID=42")
+                return digest
+
+            with patch.object(archive, "_hash_payload", side_effect=change_during_rehash) as hashes:
+                self.assert_repeat_exact_lookup(self.lookup())
+            hashes.assert_called_once()
+            self.assertEqual(self.lookup()["status"], "ambiguous")
+            return
+        resolve = self.bridge.archive_digests.resolve
+
+        def change_during_reuse(*args):
+            digest = resolve(*args)
+            self.rewrite(self.sidecar(other), b"fileID=41", b"fileID=42")
+            return digest
+
+        with (patch.object(self.bridge.archive_digests, "resolve", side_effect=change_during_reuse) as reuse,
+              patch.object(archive, "_hash_payload", wraps=archive._hash_payload) as payload_hashes,
+              patch.object(nexus_downloads, "revalidate_existing_archive",
+                           wraps=nexus_downloads.revalidate_existing_archive) as delivery):
+            stale = self.lookup()
+        reuse.assert_called_once()
+        payload_hashes.assert_not_called()
+        delivery.assert_called_once()
+        self.assert_repeat_exact_lookup(stale)
+        self.assertEqual(self.lookup()["status"], "ambiguous")
+
     def test_late_competing_sidecar_still_fails_the_delivery_handoff(self):
         self.fixture.make_download("Exact.zip")
         other = self.fixture.make_download("Other.zip", file_id=41)
         sidecar = self.sidecar(other)
         revalidate = nexus_downloads.revalidate_existing_archive
+        pinned = not self.journaled(sidecar)
 
         def change_after_worker(*args, **kwargs):
             valid = revalidate(*args, **kwargs)
             self.assertTrue(valid)
-            self.rewrite(sidecar, b"fileID=41", b"fileID=42")
+            if pinned:
+                with self.assertRaises(PermissionError):
+                    self.rewrite(sidecar, b"fileID=41", b"fileID=42")
+            else:
+                self.rewrite(sidecar, b"fileID=41", b"fileID=42")
             return valid
 
-        with patch.object(nexus_downloads, "revalidate_existing_archive", side_effect=change_after_worker):
+        with patch.object(nexus_downloads, "revalidate_existing_archive", side_effect=change_after_worker) as delivery:
             stale = self.lookup()
-        self.assert_repeat_exact_lookup(stale)
+        delivery.assert_called_once()
+        if pinned:
+            self.assertEqual(stale["status"], "verified")
+            self.rewrite(sidecar, b"fileID=41", b"fileID=42")
+        else:
+            self.assert_repeat_exact_lookup(stale)
         self.assertEqual(self.lookup()["status"], "ambiguous")
 
     def test_tracked_archive_keeps_its_existing_classification_rescan(self):

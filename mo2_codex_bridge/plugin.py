@@ -15,8 +15,8 @@ from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLabel, QPushButton, QVBoxLayout
 
 from .audit_log import append_audit
-from .common import VERSION, write_json
-from .operations import Operations, WRITE_ACTIONS
+from .common import VERSION, RemovedActionError, removed_action_message, write_json
+from .operations import Operations, READ_ACTIONS, WRITE_ACTIONS
 from .session_file import acquire_bridge_owner, publish_session, remove_owned_session
 from .transport import LocalTransport
 from .job_store import JobStore, SubmissionQueueFull, WritePermissionDenied, public_job
@@ -32,7 +32,6 @@ class BridgePlugin(mobase.IPluginTool):
         self.pending = queue.Queue(maxsize=64)
         self.busy = False
         self.active_staged_inspection = None
-        self.active_cleanup_preview = None
         self.archive_native_active = False
         self.stopping = False
         self.server = None
@@ -42,11 +41,16 @@ class BridgePlugin(mobase.IPluginTool):
         self.owner_error = None
         self.connection_resources = None
         self.connection_label = None
+        self.run_veto_label = None
+        self.last_run_veto = ''
         self.quit_connected = False
+        self.start_disabled = False
         self.start_retry_used = False
         self.start_retry_pending = False
         self.start_failed = False
         self.dialog = None
+        self.disable_epoch = 0
+        self.disabled_seen = False
 
     def name(self):
         return 'MO2 Codex Bridge'
@@ -69,12 +73,55 @@ class BridgePlugin(mobase.IPluginTool):
         return version
 
     def isActive(self):
-        value = self.organizer.pluginSetting(self.name(), 'enabled')
-        return True if value is None else bool(value)
+        # MO2 migrates the reserved "enabled" preference out of pluginSetting.
+        # Query the container on the GUI thread even when a signal was received.
+        try:
+            enabled = self.organizer.isPluginEnabled(self.name())
+        except Exception:
+            enabled = None
+        if enabled is not True:
+            self.invalidate_connection()
+            if type(enabled) is not bool:
+                raise RuntimeError('MO2 plugin state unavailable')
+            return False
+        self.disabled_seen = False
+        return True
+
+    def invalidate_connection(self):
+        if self.disabled_seen or self.stopping:
+            return
+        self.disabled_seen = True
+        self.disable_epoch += 1
+        # MO2 suppresses launch callbacks while disabled. A quick off/on
+        # cycle must never revive old requests or certify unseen tools.
+        self.ops.restart_after_plugin_disable = True
+        if not self.ops.running.global_uncertainty:
+            self.ops.running.global_uncertainty = (
+                'Bridge tracking was interrupted. Close games and tools and restart MO2 before making changes.')
+        if self.active_staged_inspection is not None:
+            self.active_staged_inspection.set()
+        if self.ops.nexus is not None:
+            for cancel in (self.ops.nexus.cancel_archive_reads, self.ops.nexus.cancel_catalog_reads):
+                try:
+                    cancel()
+                except Exception:
+                    # Interruption is best effort. Never lift the write guard.
+                    self.record_connection_error('cancel', RuntimeError('Could not interrupt a background read'))
+
+    def plugin_disabled(self):
+        self.invalidate_connection()
+        self.update_connection_label()
+
+    def connection_allows_write(self):
+        try:
+            return not self.stopping and self.isActive() and not self.disable_epoch
+        except RuntimeError:
+            return False
 
     def settings(self):
-        return [mobase.PluginSetting('enabled', 'Enable the local Codex connection', True),
-                mobase.PluginSetting('allow_changes', 'Allow Codex to change mods and configuration', True),
+        # Keep the legacy declaration for MO2's migration of existing preferences.
+        return [mobase.PluginSetting('enabled', 'Enable the local Codex connection. Restart MO2 after changing this setting.', True),
+                mobase.PluginSetting('allow_changes', 'Allow Codex to change mods and configuration', False),
                 mobase.PluginSetting('allow_permanent_removal', 'Allow permanent mod removal', False)]
 
     def init(self, organizer):
@@ -91,8 +138,11 @@ class BridgePlugin(mobase.IPluginTool):
             return True
         self.ops = Operations(organizer, mobase, self.data, self.refresh_sync, self.select_profile, self.wait_until,
                               archive_wait_until=self.wait_until,
-                              archive_prepare_rearm=self.deliver_pending_quit)
+                              archive_prepare_rearm=self.deliver_pending_quit,
+                              wait_for_native_idle=self.wait_for_native_idle)
         self.ops.write_policy_guard = self.before_native_write
+        self.ops.permission_probe = lambda: (organizer.pluginSetting(self.name(), 'allow_changes'),
+                                             QApplication.activeModalWidget() is not None, self.stopping)
         self.ops.removal_policy_guard = lambda: organizer.pluginSetting(self.name(), 'allow_permanent_removal')
         self.ops.archive_installer = self.archive_installer
         self.jobs = JobStore(self.data)
@@ -100,7 +150,6 @@ class BridgePlugin(mobase.IPluginTool):
         self.ops.recovery_job = lambda job_id: self.jobs.get(job_id)
         self.ops.report_job_phase = lambda phase: self.jobs.report_phase(getattr(self, 'active_job', None), phase)
         self.ops.staged_inspection_interruption = lambda: self.active_staged_inspection
-        self.ops.cleanup_preview_interruption = lambda: self.active_cleanup_preview
         try:
             mo2_version = organizer.appVersion().displayString()
         except Exception:
@@ -110,6 +159,18 @@ class BridgePlugin(mobase.IPluginTool):
         self.ops.running.mods_path = lambda: organizer.modsPath()
         self.ops.running.game_data_path = lambda: organizer.managedGame().dataDirectory().absolutePath()
         self.ops.job_retention = self.jobs.describe
+        try:
+            if organizer.onPluginDisabled(self.name(), self.plugin_disabled) is False:
+                raise RuntimeError('Disable notification unavailable')
+        except Exception:
+            # Without this signal we cannot detect an off/on cycle between requests.
+            self.owner_error = 'Cannot monitor MO2 plugin disabling. Check the MO2 version and restart MO2.'
+            return True
+        try:
+            organizer.onPluginEnabled(self.name(), self.update_connection_label)
+        except Exception:
+            # Cosmetic only. Reopening the panel also refreshes it.
+            pass
         try:
             about = organizer.onAboutToRun(self.before_run)
             finished = organizer.onFinishedRun(self.finished_run)
@@ -134,69 +195,126 @@ class BridgePlugin(mobase.IPluginTool):
             self.dialog = QDialog(self._parentWidget())
             self.dialog.setWindowTitle(self.name())
             layout = QVBoxLayout(self.dialog)
-            label = QLabel('Codex can inspect and manage this MO2 while it stays open.\n'
+            label = QLabel('When connected, Codex can inspect and manage this MO2.\n'
                            'Configuration changes and ordering changes are backed up.\n'
                            'Close games and other MO2 tools before making changes.')
             label.setWordWrap(True)
             layout.addWidget(label)
-            allowed = QCheckBox('Allow changes to mods and configuration')
-            allowed.setChecked(self.organizer.pluginSetting(self.name(), 'allow_changes') is True)
-            if self.owner_error is None:
-                allowed.toggled.connect(lambda checked: self.organizer.setPluginSetting(self.name(), 'allow_changes', checked))
-            else:
-                allowed.setEnabled(False)
+            self.allow_changes_box = allowed = QCheckBox('Allow changes to mods and configuration')
             layout.addWidget(allowed)
-            removal = QCheckBox('Allow permanent mod removal')
+            self.permanent_removal_box = removal = QCheckBox('Allow permanent mod removal')
             removal.setToolTip('Removal requires both settings. Restoring removed files requires your own backup.')
-            removal.setChecked(self.organizer.pluginSetting(self.name(), 'allow_permanent_removal') is True)
             if self.owner_error is None:
-                removal.toggled.connect(lambda checked: self.organizer.setPluginSetting(
+                allowed.clicked.connect(lambda checked: self.organizer.setPluginSetting(
+                    self.name(), 'allow_changes', checked))
+                allowed.clicked.connect(removal.setEnabled)
+                removal.clicked.connect(lambda checked: self.organizer.setPluginSetting(
                     self.name(), 'allow_permanent_removal', checked))
             else:
-                removal.setEnabled(False)
+                allowed.setEnabled(False)
             layout.addWidget(removal)
             self.connection_label = QLabel()
+            self.connection_label.setWordWrap(True)
             layout.addWidget(self.connection_label)
+            self.run_veto_label = QLabel()
+            self.run_veto_label.setWordWrap(True)
+            layout.addWidget(self.run_veto_label)
             close = QPushButton('Close')
             close.clicked.connect(self.dialog.close)
             layout.addWidget(close)
+        # MO2's generic plugin settings can change while this dialog is closed.
+        # setChecked does not emit clicked, so refreshing never writes either preference.
+        allow_changes = self.organizer.pluginSetting(self.name(), 'allow_changes') is True
+        self.allow_changes_box.setChecked(allow_changes)
+        self.permanent_removal_box.setChecked(
+            self.organizer.pluginSetting(self.name(), 'allow_permanent_removal') is True)
+        self.permanent_removal_box.setEnabled(self.owner_error is None and allow_changes)
         self.update_connection_label()
+        notice = getattr(self, 'last_run_veto', '')
+        self.run_veto_label.setText(notice)
+        self.run_veto_label.setVisible(bool(notice))
         self.dialog.show()
         self.dialog.raise_()
 
     def update_connection_label(self):
         if self.connection_label is None:
             return
-        if self.owner_error is not None:
+        if self.stopping:
+            status = 'Connection stopped.'
+        elif self.owner_error is not None:
             status = 'Connection unavailable. ' + self.owner_error
-        elif self.server is not None:
-            status = 'Connection ready'
         elif self.start_retry_pending:
             status = 'Connection unavailable. Retrying once.'
         elif self.start_failed:
             status = 'Connection unavailable. Check startup-error.json in the bridge data folder.'
         else:
-            status = 'Connection unavailable'
-        self.connection_label.setText(status)
+            # Inspect local Qt state only when presenting the connection. A
+            # listener created at startup can outlive the enabled preference.
+            status = 'Connection unavailable. Check bridge settings and restart MO2.'
+            try:
+                enabled = self.isActive()
+                if not enabled:
+                    status = 'Connection disabled. To connect, enable it in settings and restart MO2.'
+                ready = (self.server is not None and self.connection_resources is not None and self.token
+                         and (not hasattr(self.server, 'server') or self.server.server.isListening())
+                         and self.timer.isActive() and self.observation_timer.isActive())
+                if ready and not enabled:
+                    status = ('New requests disabled. Existing job results remain available. '
+                              'To close the listener, restart MO2.')
+                elif ready and self.disable_epoch:
+                    status = ('Connected for reads. Launch tracking was interrupted. '
+                              'Close games and tools and restart MO2 before making changes.')
+                elif ready:
+                    status = 'Connection ready'
+                elif enabled and self.start_disabled:
+                    status = 'Connection enabled. To start the listener, restart MO2.'
+            except Exception:
+                # The settings or native objects may already be unavailable.
+                pass
+        try:
+            self.connection_label.setText(status)
+        except RuntimeError:
+            # The dialog may have been destroyed before aboutToQuit.
+            self.connection_label = None
+
+    def show_run_veto(self, action):
+        # The supplied command line, parameters and unknown action names are private.
+        if self.stopping:
+            message = 'Run blocked by Codex while MO2 is closing. Wait for MO2 to exit before reopening it.'
+        elif self.archive_native_active:
+            message = 'Run blocked by Codex. Wait for the MO2 installer to finish, then try again.'
+        else:
+            step = action.replace('_', ' ') if action in READ_ACTIONS or action in WRITE_ACTIONS else 'bridge operation'
+            message = f'Run blocked by Codex ({step}). Wait for the operation to finish, then try again.'
+        self.last_run_veto = 'Last blocked launch\n' + message
+        if self.run_veto_label is not None:
+            try:
+                self.run_veto_label.setText(self.last_run_veto)
+                self.run_veto_label.setVisible(True)
+            except RuntimeError:
+                self.run_veto_label = None
+        self.main_window.statusBar().showMessage(message, 8000)
 
     def before_run(self, executable, *args):
         # A nested native dialog/event loop must not launch a game in the
         # middle of a bridge mutation. Read-only verification can yield.
         inspection = getattr(self, 'active_staged_inspection', None) if self.busy else None
-        preview = getattr(self, 'active_cleanup_preview', None) if self.busy else None
         if self.busy:
             active_job = getattr(self, 'active_job', None) or {}
             nexus_read_wait = (active_job.get('action') in {'nexus_find_archive', 'nexus_download_status'}
                                and getattr(getattr(self.ops, 'disk_work', None), 'recheck_active', False))
-            if getattr(self, 'stopping', False) or (inspection is None and preview is None and not nexus_read_wait):
+            if getattr(self, 'stopping', False) or (inspection is None and not nexus_read_wait):
+                try:
+                    self.show_run_veto(active_job.get('action'))
+                except Exception:
+                    # Missing or destroyed Qt controls must never lift the veto.
+                    pass
                 return False
         if self.ops.nexus is not None:
             self.ops.nexus.cancel_archive_reads()
         self.ops.running.starting(str(executable))
         if inspection is not None:
             inspection.set()
-        if preview is not None:
-            preview.set()
         return True
 
     def finished_run(self, executable, *args):
@@ -209,7 +327,7 @@ class BridgePlugin(mobase.IPluginTool):
         combo.setCurrentIndex(combo.findText(name))
 
     def before_native_write(self):
-        if self.stopping or not self.isActive():
+        if not self.connection_allows_write():
             raise RuntimeError('The bridge connection stopped before the write')
         if self.organizer.pluginSetting(self.name(), 'allow_changes') is not True:
             raise RuntimeError('Changes are disabled in MO2 Codex Bridge settings')
@@ -269,33 +387,46 @@ class BridgePlugin(mobase.IPluginTool):
 
     def refresh_sync(self):
         """Wait for MO2's documented asynchronous refresh without blocking Qt events."""
+        self.organizer.refresh(True)
+        self.wait_for_native_refresh()
+
+    def wait_for_native_idle(self):
+        # MO2 can discard a new directory rebuild while an older one runs.
+        if self.wait_for_native_refresh() and self.organizer.onNextRefresh(lambda: None, True):
+            raise RuntimeError('MO2 started another refresh. Inspect live state before retrying.')
+
+    def wait_for_native_refresh(self):
         loop = QEventLoop()
         done = [False]
         timeout = QTimer()
         timeout.setSingleShot(True)
         timeout.timeout.connect(loop.quit)
-        self.organizer.refresh(True)
 
         def completed():
             done[0] = True
             loop.quit()
 
         self.organizer.onNextRefresh(completed, True)
-        if not done[0]:
+        waited = not done[0]
+        if waited:
             timeout.start(15000)
             loop.exec()
         timeout.stop()
         if not done[0]:
             raise RuntimeError('MO2 refresh timed out. Inspect live state before retrying.')
+        return waited
 
     def start(self, main_window):
-        if self.owner_error is not None or self.stopping or self.server is not None or self.start_retry_pending:
+        if (self.owner_error is not None or self.stopping or self.server is not None
+                or self.start_retry_pending or self.start_disabled):
             return
         try:
             if not self.quit_connected:
                 QApplication.instance().aboutToQuit.connect(self.stop)
                 self.quit_connected = True
             if not self.isActive():
+                self.start_disabled = True
+                self.start_failed = False
                 self.update_connection_label()
                 return
             self.start_connection(main_window)
@@ -357,6 +488,8 @@ class BridgePlugin(mobase.IPluginTool):
                     if not timer.isActive():
                         raise RuntimeError(f'Bridge {purpose} timer did not start')
                     timers.append(timer)
+                if self.stopping or not self.isActive():
+                    raise RuntimeError('Bridge disabled during startup')
                 self.ops.nexus, self.server = nexus, server
                 self.timer, self.observation_timer = timers
                 pending.callback(self.retire_session, self.token)
@@ -400,6 +533,13 @@ class BridgePlugin(mobase.IPluginTool):
         })
 
     def audit_job(self, job):
+        # Completion can turn an oversized read into a failure. Only omit
+        # successful reads after applying the store's retention limits.
+        completed_read = job.get('_mutation') is False and job['status'] == 'done'
+        if completed_read:
+            self.jobs.complete(job)
+            if job['status'] == 'done':
+                return
         failure = job.get('failure', {})
         try:
             append_audit(getattr(self, 'audit_data', self.data), {
@@ -418,7 +558,12 @@ class BridgePlugin(mobase.IPluginTool):
             if job['status'] == 'done' and isinstance(job.get('result'), dict):
                 job['result'] = dict(job['result'], **warning)
         finally:
-            if isinstance(self.jobs, JobStore):
+            if completed_read:
+                # A retention refusal gained audit fields after completion.
+                with self.jobs.lock:
+                    job.pop('_retained_size', None)
+                    self.jobs.prune()
+            elif isinstance(self.jobs, JobStore):
                 self.jobs.complete(job)
 
     def enqueue(self, request):
@@ -431,6 +576,8 @@ class BridgePlugin(mobase.IPluginTool):
             raise ValueError('Invalid request ID')
         if not isinstance(action, str) or not isinstance(params, dict):
             raise ValueError('Invalid request structure')
+        if message := removed_action_message(action):
+            raise RemovedActionError(message)
         params = json.loads(json.dumps(params, ensure_ascii=False, allow_nan=False))
         if not isinstance(self.jobs, JobStore):
             self.jobs = JobStore(self.data, self.jobs)
@@ -441,7 +588,18 @@ class BridgePlugin(mobase.IPluginTool):
                 if previous.get('recovery_required'):
                     receipt.update(recovery_required=True, message=previous['message'])
                 return receipt
+            # Keep exact replay and receipt lookup available to existing
+            # clients. Refuse even immediate installer actions before reserve.
+            try:
+                enabled = not getattr(self, 'stopping', False) and self.isActive()
+            except Exception:
+                raise WritePermissionDenied('Could not verify the bridge setting. Nothing was submitted.') from None
+            if not enabled:
+                raise WritePermissionDenied('The bridge connection is disabled or stopping. Nothing was submitted.')
             mutation = action in WRITE_ACTIONS or action == 'installer_choose'
+            if mutation and self.disable_epoch:
+                raise WritePermissionDenied('Launch tracking was interrupted. Close games and tools and restart MO2. '
+                                            'Nothing was submitted.')
             if mutation and self.organizer.pluginSetting(self.name(), 'allow_changes') is not True:
                 raise WritePermissionDenied('Changes are disabled in MO2 Codex Bridge settings. Nothing was submitted.')
             if action == 'remove_mod' and self.organizer.pluginSetting(self.name(), 'allow_permanent_removal') is not True:
@@ -449,7 +607,7 @@ class BridgePlugin(mobase.IPluginTool):
             immediate = action in {'installer_state', 'installer_choose'}
             if not immediate and self.pending.full():
                 raise SubmissionQueueFull('Bridge request queue is full. Nothing was submitted. Wait for the queue to drain before retrying.')
-            job = {'job_id': job_id, 'action': action, 'params': params,
+            job = {'job_id': job_id, 'action': action, 'params': params, '_epoch': self.disable_epoch,
                    'created': time.monotonic(), 'status': 'running' if immediate else 'queued'}
             # A persisted mutation claim precedes any native action or enqueue.
             self.jobs.reserve(job, mutation=mutation)
@@ -479,7 +637,7 @@ class BridgePlugin(mobase.IPluginTool):
         listings = getattr(self.ops, 'recovery_history_listings', None)
         if listings is not None:
             listings.prune()
-        if self.busy and self.archive_native_active:
+        if self.busy and self.archive_native_active and self.connection_allows_write():
             dialogs.accept_quick_install(self)
 
     def tick(self):
@@ -502,11 +660,13 @@ class BridgePlugin(mobase.IPluginTool):
         try:
             if job['action'] == 'inspect_staged_update':
                 self.active_staged_inspection = Event()
-            elif job['action'] == 'preview_recovery_cleanup':
-                self.active_cleanup_preview = Event()
             if not self.isActive():
                 raise RuntimeError('The connection is disabled in MO2 settings')
+            if job.get('_epoch', 0) != self.disable_epoch:
+                raise RuntimeError('The bridge was disabled while this request was queued. Nothing was executed.')
             if job['action'] in WRITE_ACTIONS:
+                if self.disable_epoch:
+                    raise RuntimeError('Close games and tools and restart MO2 after re-enabling the bridge')
                 if self.organizer.pluginSetting(self.name(), 'allow_changes') is not True:
                     raise RuntimeError('Changes are disabled in MO2 Codex Bridge settings')
                 if QApplication.activeModalWidget() is not None:
@@ -523,15 +683,28 @@ class BridgePlugin(mobase.IPluginTool):
                           changes_may_have_occurred=operation_started and job['action'] in WRITE_ACTIONS)
         finally:
             self.active_staged_inspection = None
-            self.active_cleanup_preview = None
             self.busy = False
             self.active_job = None
             self.audit_job(job)
+
+    def finish_revoked_queue(self):
+        # A normal disable drains via tick. If MO2 closes first, preserve
+        # definite refusals for durable queued writes, never the active job.
+        while True:
+            try:
+                job_id = self.pending.get_nowait()
+            except queue.Empty:
+                return
+            job = self.jobs.get(job_id)
+            if job and job['status'] == 'queued' and job.get('_mutation'):
+                self.fail_job(job, RuntimeError('Bridge disabled before execution'), phase='queued')
+                self.audit_job(job)
 
     def stop(self):
         if self.stopping:
             return
         self.stopping = True
+        self.update_connection_label()
         self.archive_native_active = False
         self.start_retry_pending = False
         self.ops.nexus, self.server, self.timer, self.token = None, None, None, ''
@@ -539,6 +712,8 @@ class BridgePlugin(mobase.IPluginTool):
         resources, self.connection_resources = self.connection_resources, None
         try:
             with ExitStack() as cleanup:
+                if self.disable_epoch:
+                    cleanup.callback(self.finish_revoked_queue)
                 if resources is not None:
                     cleanup.callback(resources.close)
                 scans = getattr(self.ops, 'conflict_scans', None)

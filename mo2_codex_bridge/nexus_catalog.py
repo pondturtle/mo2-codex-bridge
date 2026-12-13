@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import socket
 import stat
-from threading import Lock, Timer
+from threading import Condition, Lock, Thread
 from time import monotonic, time
 from weakref import WeakValueDictionary
 
@@ -90,9 +90,13 @@ def _mutex_api():
     return kernel
 
 
-def _next_wait(deadline, cancelled):
+def _check_cancelled(cancelled):
     if cancelled is not None and cancelled():
         raise PublicCatalogError("The local Nexus catalog request was canceled")
+
+
+def _next_wait(deadline, cancelled):
+    _check_cancelled(cancelled)
     return min(0.1, max(0, deadline - monotonic()))
 
 
@@ -292,8 +296,7 @@ class PublicCatalogCooldown:
         with _catalog_dispatch(self._dispatch_name, timeout, cancelled) as acquired:
             if not acquired:
                 raise PublicCatalogError("The local Nexus catalog request timed out waiting for another request")
-            if cancelled is not None and cancelled():
-                raise PublicCatalogError("The local Nexus catalog request was canceled")
+            _check_cancelled(cancelled)
             try:
                 self._refresh()
                 if self._reanchor or self._persist_retry:
@@ -309,6 +312,7 @@ class PublicCatalogCooldown:
                 raise PublicCatalogBackoff(wait)
             if self._persist_failed:
                 raise PublicCatalogError("The local Nexus cooldown record could not be verified")
+            _check_cancelled(cancelled)
             try:
                 return operation()
             except PublicCatalogBackoff as delay:
@@ -354,11 +358,44 @@ def _remaining(deadline):
     return allowance
 
 
-def _interrupt(sock):
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
+class CatalogCancellation:
+    """One generation of public metadata reads, with no GUI or transfer references."""
+
+    def __init__(self):
+        self._wake = Condition()
+        self._cancelled = False
+
+    def __call__(self):
+        return self._cancelled
+
+    def cancel(self):
+        with self._wake:
+            self._cancelled = True
+            self._wake.notify_all()
+
+    def watch(self, sock, deadline):
+        # Reuse the one deadline thread per request. Never call shutdown or
+        # wait for network I/O on the thread closing the bridge.
+        finished = False
+
+        def watch_deadline():
+            with self._wake:
+                self._wake.wait_for(lambda: finished or self._cancelled, max(0, deadline - monotonic()))
+                if finished:
+                    return
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The worker may already have closed this socket.
+
+        def finish():
+            nonlocal finished
+            with self._wake:
+                finished = True
+                self._wake.notify_all()
+
+        Thread(target=watch_deadline, daemon=True, name="mo2-nexus-deadline").start()
+        return finish
 
 
 def _object(pairs):
@@ -374,7 +411,7 @@ def _nonfinite(_):
     raise PublicCatalogError("Nexus returned an invalid catalog number")
 
 
-def _graph(query, variables, deadline):
+def _graph(query, variables, deadline, cancelled=None):
     """POST a fixed query to a TLS-verified peer; leave redirects to the user."""
     transport = getattr(http.client, "HTTPSConnection", None)
     if transport is None:
@@ -387,14 +424,19 @@ def _graph(query, variables, deadline):
         "Application-Name": "MO2 Codex Bridge",
         "Application-Version": VERSION,
     }
+    _check_cancelled(cancelled)
     connection = transport(_HOST, timeout=_remaining(deadline))
     stop = None
     try:
+        _check_cancelled(cancelled)
         connection.connect()
-        # A peer trickling a response must not extend the request deadline.
-        stop = Timer(_remaining(deadline), _interrupt, args=(connection.sock,))
-        stop.daemon = True
-        stop.start()
+        # DNS and TLS connection setup may finish after cancellation.
+        # Reject the late connection before sending a POST.
+        _check_cancelled(cancelled)
+        guard = cancelled if isinstance(cancelled, CatalogCancellation) else CatalogCancellation()
+        stop = guard.watch(connection.sock, deadline)
+        _remaining(deadline)
+        _check_cancelled(cancelled)
         connection.request("POST", _PATH, body, headers)
         with connection.getresponse() as response:
             if response.status != 200:
@@ -403,6 +445,7 @@ def _graph(query, variables, deadline):
                     if delay is not None:
                         raise PublicCatalogBackoff(delay)
                 raise PublicCatalogError("Nexus did not return a public file catalog")
+            _check_cancelled(cancelled)
             mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
             encoding = response.getheader("Content-Encoding", "identity").lower()
             if mime not in {"application/graphql-response+json", "application/json"} or encoding != "identity":
@@ -411,6 +454,7 @@ def _graph(query, variables, deadline):
             if length is not None and (_NUMERIC_TEXT.fullmatch(length) is None or int(length) > _MAX_BYTES):
                 raise PublicCatalogError("The Nexus catalog response exceeded the supported size")
             raw = response.read(_MAX_BYTES + 1)
+        _check_cancelled(cancelled)
         _remaining(deadline)
         if not raw or len(raw) > _MAX_BYTES or (length is not None and len(raw) != int(length)):
             raise PublicCatalogError("The Nexus catalog response was incomplete or too large")
@@ -421,8 +465,9 @@ def _graph(query, variables, deadline):
         raise PublicCatalogError("The public Nexus file catalog could not be read") from None
     finally:
         if stop is not None:
-            stop.cancel()
+            stop()
         connection.close()
+    _check_cancelled(cancelled)
     if (not isinstance(result, dict) or "errors" in result
             or not isinstance(result.get("data"), dict)):
         raise PublicCatalogError("Nexus did not return a verifiable public file catalog")
@@ -451,8 +496,8 @@ def fetch_public_files(game, mod_id, *, cooldown=None, cancelled=None):
     deadline = monotonic() + _TIMEOUT
     def query(document, variables):
         if cooldown is None:
-            return _graph(document, variables, deadline)
-        return cooldown.request(lambda: _graph(document, variables, deadline), cancelled=cancelled,
+            return _graph(document, variables, deadline, cancelled)
+        return cooldown.request(lambda: _graph(document, variables, deadline, cancelled), cancelled=cancelled,
                                 timeout=_remaining(deadline))
 
     game_data = query(_GAME_QUERY, {"domain": game})
@@ -472,6 +517,7 @@ def fetch_public_files(game, mod_id, *, cooldown=None, cancelled=None):
         raise PublicCatalogError("The Nexus catalog was unavailable or too large")
     files = []
     for raw in source:
+        _check_cancelled(cancelled)
         if (not isinstance(raw, dict) or type(raw.get("modId")) is not int
                 or raw["modId"] != mod_id or _bound_game(raw.get("game"), game) != game_id):
             raise PublicCatalogError("Nexus returned a file from a different game or mod")

@@ -1,5 +1,6 @@
 """Read and revalidate a saved pre-activation checkpoint without making changes."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -81,6 +82,11 @@ def stage_payload_warnings(checkpoint):
     # Report the bridge's own finding without echoing arbitrary journal text.
     if checkpoint.get('proof_reason') == STAGED_PAYLOAD_MISMATCH:
         return {'warnings': [STAGED_PAYLOAD_MISMATCH]}
+    if isinstance(checkpoint.get('proof_failure'), str):
+        return {'warnings': ['Staged ZIP payload could not be verified. Inspect the original job before activation.']}
+    if checkpoint.get('phase') == 'completed' and checkpoint.get('proof_reason') in (
+            'A FOMOD layout needs manual review', 'Automatic stage verification requires a simple ZIP'):
+        return {'warnings': ['Native installer layout. Verify the installed files separately.']}
     return {}
 
 
@@ -309,11 +315,12 @@ class _VerifiedStage:
 def inspect_staged_update(ops, params):
     from .staged_resume import prepare_resume
 
-    return _inspect_staged_update(ops, params,
-                                  on_verified=lambda info, stage: prepare_resume(ops, info, stage))
+    with ExitStack() as resources:
+        return _inspect_staged_update(ops, params, resources=resources,
+                                      on_verified=lambda info, stage: prepare_resume(ops, info, stage))
 
 
-def _inspect_staged_update(ops, params, *, approval=None, on_verified=None):
+def _inspect_staged_update(ops, params, *, resources, approval=None, on_verified=None):
     if (set(params) != {'job_id'} or not isinstance(params['job_id'], str)
             or not _JOB_ID.fullmatch(params['job_id'])):
         raise ValueError('Specify only the exact update_archive job_id')
@@ -485,6 +492,9 @@ def _inspect_staged_update(ops, params, *, approval=None, on_verified=None):
     try:
         options = {'interrupt': interrupt} if interrupt is not None else {}
         evidence = ops.archive_verifier.run(verify_staged_payload, replacement_path, proof, **options)
+        if evidence is None:
+            return manual('staged_payload_reverification_failed')
+        resources.callback(evidence.close)
     except (OSError, ValueError, RuntimeError) as error:
         if interrupted():
             return deferred_for_launch()
@@ -522,8 +532,8 @@ def _inspect_staged_update(ops, params, *, approval=None, on_verified=None):
             return deferred_for_launch()
         return manual('recovery_state_revalidation_failed')
 
-    def recheck_payload(before_watch_sample=None):
-        confirm_staged_payload_current(replacement_path, evidence, before_watch_sample=before_watch_sample)
+    def recheck_payload(before_watch_sample=None, *, held=None):
+        confirm_staged_payload_current(replacement_path, evidence, before_watch_sample=before_watch_sample, held=held)
 
     try:
         recheck_payload()

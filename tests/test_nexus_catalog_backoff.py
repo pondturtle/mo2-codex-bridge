@@ -23,7 +23,7 @@ class PublicCatalogBackoffTests(unittest.TestCase):
         transport_patch = patch.object(nexus_catalog.http.client, "HTTPSConnection", self.transport)
         transport_patch.start()
         self.addCleanup(transport_patch.stop)
-        timer_patch = patch.object(nexus_catalog, "Timer")
+        timer_patch = patch.object(nexus_catalog.CatalogCancellation, "watch")
         timer_patch.start()
         self.addCleanup(timer_patch.stop)
 

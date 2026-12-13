@@ -256,7 +256,11 @@ class RunningApplicationTests(unittest.TestCase):
         self.assertIn(self.path, list(self.guard))
         self.instances.clear()
         self.guard.finished(self.path, 0)
-        self.assertFalse(self.guard)
+        self.assertTrue(self.guard)
+        launch, = self.guard.describe()["launches"]
+        self.assertEqual(launch["pending_attempts"], 0)
+        self.assertEqual(launch["instances"], [])
+        self.assertEqual(launch["completion_state"], "restart_required")
 
     def test_canceled_or_failed_unobserved_attempt_is_not_guessed_away(self):
         for _ in range(3):
@@ -350,10 +354,14 @@ class RunningApplicationTests(unittest.TestCase):
             owner = types.SimpleNamespace(refresh_sync=lambda: None, select_profile=lambda name: None,
                                           wait_until=lambda *args: True, before_run=lambda *args: True,
                                           deliver_pending_quit=lambda: None,
+                                          wait_for_native_idle=lambda: None,
                                           finished_run=lambda *args: None, start=lambda *args: None,
                                           audit_skse_event=lambda event: None,
-                                          before_native_write=lambda: None, archive_installer=lambda: None)
+                                          before_native_write=lambda: None, archive_installer=lambda: None,
+                                          name=lambda: 'Fixture', plugin_disabled=mock.Mock(),
+                                          update_connection_label=mock.Mock())
             organizer = types.SimpleNamespace(onAboutToRun=lambda _: False, onFinishedRun=lambda _: True,
+                                              onPluginDisabled=mock.Mock(), onPluginEnabled=mock.Mock(),
                                               onUserInterfaceInitialized=lambda _: True)
             self.assertTrue(namespace["init"](owner, organizer))
             namespace["acquire_bridge_owner"].assert_called_once_with(owner.data)

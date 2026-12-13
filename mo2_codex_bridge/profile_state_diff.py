@@ -124,27 +124,36 @@ def _key_rows(rows, name):
     return indexed
 
 
-def _live_rows(snapshot, primary):
+def _live_rows(snapshot, primary, gaps):
     mods = sorted((row for row in snapshot['mods'] if not row['overwrite']), key=lambda row: row['priority'])
     plugins = snapshot['plugins']
-    if [row['priority'] for row in mods] != list(range(len(mods))):
-        raise ValueError('Live mod priorities are ambiguous')
+    live = {}
+    if not gaps.get('omitted_mod_count'):
+        if [row['priority'] for row in mods] != list(range(len(mods))):
+            raise ValueError('Live mod priorities are ambiguous')
+        native_mods = [(label, _mod_state(marker)) for marker, label in expected_modlist(mods)]
+        live['modlist.txt'] = (_key_rows(native_mods, 'modlist.txt'), set())
+    if gaps.get('priority_index_unverified'):
+        return live
     priorities = [row['priority'] for row in plugins]
     if priorities != sorted(set(priorities)) or any(priority < 0 for priority in priorities):
         raise ValueError('Live plugin priorities are ambiguous')
-    native_mods = [(label, _mod_state(marker)) for marker, label in expected_modlist(mods)]
     # MO2 2.5.2 writes all visible plugins to loadorder.txt. Its Skyrim SE
     # writer skips primary plugins in plugins.txt and writes inactive
     # non-primary rows without a star.
-    return {
-        'modlist.txt': (_key_rows(native_mods, 'modlist.txt'), set()),
-        'loadorder.txt': (_key_rows([(row['name'], None) for row in plugins], 'loadorder.txt'), set()),
-        'plugins.txt': (
-            _key_rows([(row['name'], 'enabled' if row['active'] else 'disabled')
-                       for row in plugins], 'plugins.txt'),
-            primary,
-        ),
-    }
+    live['loadorder.txt'] = (_key_rows([(row['name'], None) for row in plugins], 'loadorder.txt'), set())
+    if not gaps.get('unknown_activation_count'):
+        flags = [(row['name'], 'enabled' if row['active'] else 'disabled') for row in plugins]
+        live['plugins.txt'] = (_key_rows(flags, 'plugins.txt'), primary)
+    return live
+
+
+def _snapshot(ops):
+    gaps = {}
+    snapshot = ops.snapshot(read_gaps=gaps)
+    if ops._priority_index_unverified:
+        gaps['priority_index_unverified'] = True
+    return snapshot, gaps
 
 
 def _compare_rows(live, saved, optional_live, limit):
@@ -180,7 +189,7 @@ def profile_state_diff(ops, params):
     limit = params.get('limit', _DEFAULT_LIMIT)
     if type(limit) is not int or not 1 <= limit <= _MAX_LIMIT:
         raise ValueError('Profile difference example limit must be an integer from 1 to 50')
-    before = ops.snapshot()
+    before, gaps = _snapshot(ops)
     profile, revision = before['profile'], before['revision']
     if params.get('expected_profile', profile) != profile or params.get('expected_revision', revision) != revision:
         raise ValueError('MO2 state changed before the profile comparison')
@@ -191,6 +200,8 @@ def profile_state_diff(ops, params):
                  'Order examples refer to shared rows in native file order. A missing row is a '
                  'list-membership discrepancy and does not by itself establish an activation change.',
     }
+    if gaps:
+        result.update(incomplete=True, reason='The live MO2 inventory is incomplete', **gaps)
     game = ops.o.managedGame()
     if game.gameShortName().casefold() != 'skyrimse':
         return {**result, 'reason': 'Native profile comparison supports Skyrim Special Edition only'}
@@ -203,7 +214,7 @@ def profile_state_diff(ops, params):
         return {**result, 'reason': 'Active profile directory identity could not be verified'}
     first = _saved_observations(folder)
     try:
-        live = _live_rows(before, set(map(plugin_filename_key, game.primaryPlugins())))
+        live = _live_rows(before, set(map(plugin_filename_key, game.primaryPlugins())), gaps)
     except ValueError as error:
         return {**result, 'reason': str(error)}
     for name, (_, data, error) in first.items():
@@ -215,6 +226,12 @@ def profile_state_diff(ops, params):
         except ValueError as error:
             result['files'][name] = {'status': 'unreadable', 'reason': str(error), 'sha256': digest(data)}
             continue
+        if name not in live:
+            result['files'][name] = {
+                'status': 'inconclusive', 'reason': 'Live evidence for this list is incomplete',
+                'sha256': digest(data), 'format': formatting,
+            }
+            continue
         counts, examples = _compare_rows(live[name][0], saved, live[name][1], limit)
         result['files'][name] = {
             'status': 'different' if counts else 'match',
@@ -222,8 +239,8 @@ def profile_state_diff(ops, params):
             'examples': examples, 'examples_truncated': sum(counts.values()) > len(examples),
         }
     second = _saved_observations(folder)
-    current = ops.snapshot()
-    if any(current[key] != before[key] for key in ('profile', 'profile_path', 'revision')):
+    current, current_gaps = _snapshot(ops)
+    if current_gaps != gaps or any(current[key] != before[key] for key in ('profile', 'profile_path', 'revision')):
         return {**result, 'files': {}, 'reason': 'MO2 profile or revision changed during the comparison'}
     try:
         same_directory = _directory_identity(folder) == directory
@@ -238,6 +255,6 @@ def profile_state_diff(ops, params):
             result['files'][name] = {'status': 'unreadable', 'reason': 'Saved file changed during the comparison'}
         result['reason'] = 'The saved lists did not remain stable throughout the comparison'
     statuses = {file['status'] for file in result['files'].values()}
-    if 'unreadable' not in statuses:
+    if statuses <= {'different', 'match'}:
         result['status'] = 'different' if 'different' in statuses else 'match'
     return result

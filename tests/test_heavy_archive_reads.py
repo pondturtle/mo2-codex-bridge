@@ -131,8 +131,10 @@ class HeavyArchiveReadTests(TestCase):
                 if os.name == "nt":
                     with self.assertRaises(PermissionError):
                         archive.open("r+b").close()
-                    with self.assertRaises(PermissionError):
-                        sidecar.open("r+b").close()
+                    # The exact metadata is now sampled briefly and checked
+                    # again at delivery, even while a long hash is running.
+                    sidecar.write_bytes(original_meta.replace(b"fileID=42", b"fileID=41"))
+                    self.assertNotEqual(sidecar.read_bytes(), original_meta)
                 self.assertTrue(self.before_run(self.owner, self.launch))
                 self.assertEqual(engine.find_archive(self.lookup)["status"], "deferred")
                 self.running.clear()

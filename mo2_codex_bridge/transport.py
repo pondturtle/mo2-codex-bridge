@@ -8,13 +8,13 @@ import time
 from PyQt6.QtCore import QTimer
 from PyQt6.QtNetwork import QHostAddress, QTcpServer
 
+from .common import MAX_REQUEST_BYTES, RemovedActionError
 from .job_store import SubmissionQueueFull, WritePermissionDenied
 
 
 _MAX_CONNECTIONS = 16
 _SOCKET_READ_BUFFER = 64 * 1024
 _MAX_HEADER_BYTES = 16 * 1024
-_MAX_BODY_BYTES = 2 * 1024 * 1024
 _HEADER_END = b'\r\n\r\n'
 _CONNECTION_SECONDS = 5
 
@@ -94,7 +94,7 @@ class LocalTransport:
         request.buffer = None
         body = json.dumps(value, ensure_ascii=False).encode('utf-8')
         title = {200: 'OK', 202: 'Accepted', 400: 'Bad Request', 403: 'Forbidden',
-                 404: 'Not Found', 503: 'Service Unavailable'}.get(code, 'Error')
+                 404: 'Not Found', 410: 'Gone', 503: 'Service Unavailable'}.get(code, 'Error')
         header = (f'HTTP/1.1 {code} {title}\r\nContent-Type: application/json; charset=utf-8\r\n'
                   f'Content-Length: {len(body)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n').encode('ascii')
         socket.write(header + body)
@@ -131,7 +131,7 @@ class LocalTransport:
         if 'transfer-encoding' in headers:
             raise ValueError('Chunked requests are not accepted')
         size = int(headers.get('content-length', '0'))
-        if not 0 <= size <= _MAX_BODY_BYTES:
+        if not 0 <= size <= MAX_REQUEST_BYTES:
             raise ValueError('Request too large')
         if not (method == 'GET' and route.startswith('/jobs/')) and (
                 method != 'POST' or route != '/rpc'
@@ -168,6 +168,11 @@ class LocalTransport:
             del buffer
             try:
                 result = self.owner.enqueue(request)
+            except RemovedActionError as error:
+                return self.respond(socket, 410, {
+                    'error': str(error), 'error_code': 'action_removed',
+                    'request_id': request.get('request_id'), 'submitted': False,
+                })
             except WritePermissionDenied as error:
                 return self.respond(socket, 403, {
                     'error': str(error), 'error_code': 'write_permission_denied',

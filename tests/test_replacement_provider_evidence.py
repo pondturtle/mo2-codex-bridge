@@ -19,6 +19,7 @@ class ReplacementProviderEvidenceTests(OperationFixture):
         return self.ops.dispatch('preview_mod_replacement', {'mod': 'A', 'replacement': 'Staged'})
 
     def update(self):
+        self.write_fixture_archive()
         return self.change('update_archive', mod='A', archive=str(self.archive),
                            name='Updated', activate_update=True)
 

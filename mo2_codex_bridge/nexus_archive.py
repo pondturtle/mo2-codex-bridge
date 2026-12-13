@@ -9,13 +9,14 @@ import unicodedata
 
 from .conflict_scan import _TreeWatch
 from .nexus_file_identity import (
-    file_handle_signature, open_windows_file, path_change_signature, pinned_path_change_signature,
+    download_signature, file_handle_signature, open_windows_file, path_change_signature, pinned_path_change_signature,
     supports_archive_hash_reuse,
     windows_files as _windows_files,
 )
 
 
 _ARCHIVE_EXTENSIONS = {".zip", ".7z", ".rar", ".omod", ".fomod"}
+_INVENTORY_EXTENSIONS = _ARCHIVE_EXTENSIONS | {".001"}
 _UNFINISHED = ".unfinished"
 _META = ".meta"
 _MAX_DIRECTORY_ENTRIES = 8192
@@ -76,6 +77,18 @@ def _fingerprint(info):
     return signature if os.name == "nt" else (*signature, info.st_ctime_ns)
 
 
+class DownloadDirectoryLimit(ValueError):
+    def __init__(self):
+        super().__init__(f'The MO2 download directory exceeds the verification entry limit '
+                         f'({_MAX_DIRECTORY_ENTRIES} entries before filtering). '
+                         'Check Downloads in MO2. Do not infer absence or queue another copy.')
+
+    def report(self):
+        return {'status': 'unverified', 'reason': 'downloads_directory_limit',
+                'coverage': 'incomplete', 'entries_seen_at_least': _MAX_DIRECTORY_ENTRIES + 1,
+                'entry_limit': _MAX_DIRECTORY_ENTRIES, 'message': str(self)}
+
+
 class _VerificationCancelled(RuntimeError):
     pass
 
@@ -93,6 +106,15 @@ class NexusArchiveBlocker(ValueError):
                 self.blockers.append({"name": name, "reason": reason})
             else:
                 self.blockers.append({"reason": "unsafe_filename"})
+
+
+class IncompleteDownloadIdentity(NexusArchiveBlocker):
+    """A competing payload has metadata whose contents cannot be ruled out."""
+
+    def report(self):
+        return {"status": "unverified", "reason": "download_identity_unverified",
+                "coverage": "incomplete", "message": str(self), "blockers": self.blockers,
+                "blockers_truncated": self.blockers_truncated}
 
 
 def _check_cancelled(cancelled):
@@ -114,7 +136,9 @@ def _stable_read(path, limit):
     signature = _fingerprint(before)
     fd = _read_handle(path)
     try:
-        stream = os.fdopen(fd, "rb")
+        # Newer Python versions may otherwise allocate 128 KiB per pinned
+        # stream. Hashing already reads in full-sized chunks.
+        stream = os.fdopen(fd, "rb", buffering=8192)
     except BaseException:
         os.close(fd)
         raise
@@ -129,6 +153,11 @@ def _stable_read(path, limit):
 
 def _handle_signature(stream):
     return file_handle_signature(stream.fileno())
+
+
+def _download_signature(stream):
+    return download_signature(stream.fileno(), _handle_signature(stream))
+
 
 def _directory_signature(root, identity):
     if _root(root)[1] != identity:
@@ -151,16 +180,17 @@ def _metadata_bytes(stream, size, budget):
 
 def _metadata_proof(stream, raw):
     # A same-size in-place rewrite can retain both Windows timestamps.
-    return {"file": _handle_signature(stream), "sha256": hashlib.sha256(raw).hexdigest()}
+    return {"file": _download_signature(stream), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def _read_meta(path, budget, proof=None):
     with _stable_read(path, _MAX_META_BYTES) as (stream, size):
         raw = _metadata_bytes(stream, size, budget)
         evidence = _metadata_proof(stream, raw) if proof is not None else None
+    values = _metadata(raw)
     if proof is not None:
         proof[path.name.casefold()] = evidence
-    return _metadata(raw)
+    return values
 
 
 def _metadata(raw):
@@ -170,10 +200,14 @@ def _metadata(raw):
     inside = False
     seen_general = False
     values = {}
-    for line in raw.decode("utf-8-sig").splitlines():
-        line = line.strip()
+    # QSettings separates physical lines at CR/LF only. Unicode separators
+    # inside a description cannot introduce another section or identity key.
+    for line in raw.decode("utf-8-sig").replace("\r", "\n").split("\n"):
+        line = line.strip(" \t")
         if line.startswith("["):
             inside = line == "[General]"
+            if not inside and line[1:].partition("]")[0].strip().casefold() == "general":
+                raise ValueError("Ambiguous General section in download metadata")
             if inside and seen_general:
                 raise ValueError("Duplicate General section in download metadata")
             seen_general = seen_general or inside
@@ -183,7 +217,14 @@ def _metadata(raw):
             if sep and field in _FIELDS:
                 if field in values:
                     raise ValueError("Duplicate identity field in download metadata")
-                values[field] = value.strip()
+                value = value.strip(" \t")
+                if len(value) >= 2 and value[0] == value[-1] == '"':
+                    value = value[1:-1]
+                # Only simple scalars are needed here. An INI escape, list,
+                # inline comment or ambiguous quote cannot prove a nonmatch.
+                if any(c in value for c in ('"', '\\', ';', ',', '@', '\0')):
+                    raise ValueError("Ambiguous download identity field")
+                values[field] = value
     return values
 
 
@@ -216,24 +257,33 @@ def _has_identity(values):
 
 
 def _download_name(name):
-    folded = name.casefold()
-    plain = folded.removesuffix(_META).removesuffix(_UNFINISHED)
-    if Path(plain).suffix in _ARCHIVE_EXTENSIONS:
-        return plain
-    return None
+    return name.casefold().removesuffix(_META).removesuffix(_UNFINISHED)
 
 
 def _download_files(path, cancelled=None):
     files = {}
+    other = []
     with os.scandir(path) as entries:
         for count, entry in enumerate(entries, start=1):
             _check_cancelled(cancelled)
             if count > _MAX_DIRECTORY_ENTRIES:
-                raise ValueError("The MO2 download directory exceeds the verification entry limit")
+                raise DownloadDirectoryLimit()
             name = entry.name
-            if _download_name(name) is None:
-                continue
             folded = name.casefold()
+            suffix = Path(folded.removesuffix(_META).removesuffix(_UNFINISHED)).suffix
+            if suffix not in _INVENTORY_EXTENSIONS and not (suffix and folded.endswith(_META)):
+                if suffix:
+                    other.append((folded, name))
+                continue
+            if folded in files:
+                raise ValueError("The download directory contains ambiguous case-equivalent names")
+            files[folded] = name
+    # Installer-specific extensions still compete for identity. Pair them in
+    # either enumeration order without opening unrelated files or allowing
+    # unsupported formats through the installer.
+    for folded, name in other:
+        alias = folded.removesuffix(_UNFINISHED)
+        if alias + _META in files or alias + _UNFINISHED + _META in files:
             if folded in files:
                 raise ValueError("The download directory contains ambiguous case-equivalent names")
             files[folded] = name
@@ -264,12 +314,29 @@ def _sidecar_blockers(files, keys, reason):
     return [(files.get(key.removesuffix(_META), files.get(key, key)), reason) for key in sorted(keys)]
 
 
-def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None,
-          expected_only=False, proof=None):
+def _paired(key, files):
+    alias = key[:-len(_META)].removesuffix(_UNFINISHED)
+    return alias in files or alias + _UNFINISHED in files
+
+
+def _empty_sidecar(path):
+    try:
+        return _file_info(path).st_size == 0
+    except (OSError, ValueError):
+        return False
+
+
+def _scan(path, selector, **options):
+    files, groups = _scan_targets(path, [selector], **options)
+    return files, groups[0]
+
+
+def _scan_targets(path, selectors, *, cancelled=None, previous_names=None, expected=None,
+                  expected_only=False, proof=None, blockers=None):
     files = _download_files(path, cancelled)
-    rows = {}
-    if selector is None:
-        return files, rows
+    groups = [{} for _ in selectors]
+    if selectors == [None]:
+        return files, groups
     required = set()
     if previous_names is not None:
         for name in files:
@@ -279,6 +346,7 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None,
                 required.add(_sidecar_key(name))
     unclassified = required.copy()
     unreadable = set()
+    uncertain = []
     budget = [_MAX_SCAN_META_BYTES]
     for name_key, name in files.items():
         _check_cancelled(cancelled)
@@ -292,35 +360,52 @@ def _scan(path, selector, *, cancelled=None, previous_names=None, expected=None,
                 raise ValueError("Unsafe MO2 download metadata name")
             values = (_read_meta(path / name, budget) if proof is None
                       else _read_meta(path / name, budget, proof))
-            if name_key in required:
-                if not _has_identity(values):
-                    raise ValueError("The metadata does not identify its download")
-                unclassified.discard(name_key)
         except (OSError, ValueError):
+            # A stable exclusion is not a negative match. A readable empty
+            # sidecar has no identity bytes. Never open an unsafe name.
+            if (_paired(name_key, files) and len(uncertain) <= _MAX_BLOCKERS
+                    and (not _plain_filename(name) or not _empty_sidecar(path / name))):
+                uncertain.append((name, "unverified_metadata"))
             if name_key in required:
                 unreadable.add(name_key)
             continue
-        if not _matches(values, selector):
-            continue
-        ready = (name_key == archive_key + _META and archive_key in files
-                 and archive_key + _UNFINISHED not in files
-                 and values.get("paused") == "false" and values.get("removed") == "false")
-        if ready or archive_key not in rows:
-            # MO2 can leave the old .unfinished.meta after renaming its
-            # payload. A finished sidecar plus no unfinished payload wins.
-            rows[archive_key] = (files.get(archive_key, name[:-len(_META)]), ready)
-    if unreadable:
-        raise NexusArchiveBlocker("Relevant MO2 download metadata could not be identified safely",
-                                  _sidecar_blockers(files, unreadable, "unverified_metadata")
-                                  + _sidecar_blockers(files, unclassified - unreadable, "missing_metadata"))
+        if name_key in required:
+            if not _has_identity(values):
+                unreadable.add(name_key)
+                continue
+            unclassified.discard(name_key)
+        for selector, rows in zip(selectors, groups):
+            if not _matches(values, selector):
+                continue
+            ready = (Path(archive_key).suffix in _ARCHIVE_EXTENSIONS
+                     and name_key == archive_key + _META and archive_key in files
+                     and archive_key + _UNFINISHED not in files
+                     and values.get("paused") == "false" and values.get("removed") == "false")
+            if ready or archive_key not in rows:
+                # MO2 can leave the old .unfinished.meta after renaming its
+                # payload. A finished sidecar plus no unfinished payload wins.
+                rows[archive_key] = (files.get(archive_key, name[:-len(_META)]), ready)
+    if uncertain:
+        raise IncompleteDownloadIdentity(
+            "Download metadata could not be identified safely. Inspect MO2 Downloads for unreadable, "
+            "unusually named or oversized .meta files (1 MiB limit). Resolve them and recheck before "
+            "using an archive or starting another download.", uncertain)
     if unclassified:
-        raise NexusArchiveBlocker("A newer or expected download has no readable identifying metadata",
-                                  _sidecar_blockers(files, unclassified, "missing_metadata"))
-    return files, rows
+        error = NexusArchiveBlocker(
+            "Relevant MO2 download metadata could not be identified safely" if unreadable else
+            "A newer or expected download has no readable identifying metadata",
+            _sidecar_blockers(files, unreadable, "unverified_metadata")
+            + _sidecar_blockers(files, unclassified - unreadable, "missing_metadata"))
+        if blockers is None:
+            raise error
+        # A tracked read can report progress despite unrelated gaps. Only its
+        # optional proof of absence requires complete new/expected identities.
+        blockers.append(error)
+    return files, groups
 
 
-def _metadata_matches(root, files, proof, *, cancelled=None):
-    """Check bounded sidecar bytes without reparsing metadata or opening payloads."""
+def _metadata_matches(root, files, proof, *, cancelled=None, verified_sidecars=()):
+    """Recheck the whole inventory without reparsing metadata or opening payloads."""
     sidecars = {key for key in files if key.endswith(_META)}
     if sidecars != set(proof):
         return False
@@ -329,6 +414,23 @@ def _metadata_matches(root, files, proof, *, cancelled=None):
         _check_cancelled(cancelled)
         actual = None
         name = files[key]
+        # A previously empty sidecar can grow beyond the read limit, or
+        # an ignored orphan can acquire a payload before admission.
+        if (proof[key] is None and _paired(key, files)
+                and (not _plain_filename(name) or not _empty_sidecar(root / name))):
+            return False
+        # Only a fully verified read with a second, pinned GUI handoff can
+        # reuse unrelated sidecar bytes. Require the exact Windows file ID,
+        # change time and USN under a fresh writer-denying handle. Continue
+        # reading every selected sidecar, all unjournaled files and all
+        # admission, absence, partial and standalone verification evidence.
+        if (os.name == "nt" and verified_sidecars and key not in verified_sidecars
+                and proof[key] is not None and _plain_filename(name)):
+            signature = proof[key]["file"]
+            if len(signature) == 7 and signature[-1] is not None:
+                if pinned_path_change_signature(root / name, download=True) != signature:
+                    return False
+                continue
         if _plain_filename(name):
             try:
                 with _stable_read(root / name, _MAX_META_BYTES) as (stream, size):
@@ -408,8 +510,33 @@ def _watch_handoff(root, handoff):
             watch.close()
 
 
+class _DeliveryPins(ExitStack):
+    """Only for the short-lived handoff on Windows leaves without USN evidence."""
+    def __del__(self):
+        self.close()
+
+
+def _pin_unjournaled(root, signatures, sidecars, held, cancelled):
+    # Verified payloads are already pinned from the worker's second hash.
+    # Extend their pin and compare each sidecar's bytes under its own pin.
+    # Do this only on the worker, never from the owner-thread check.
+    budget = [_MAX_SCAN_META_BYTES]
+    for name, signature in signatures.items():
+        if signature[-1] is not None:
+            continue
+        _check_cancelled(cancelled)
+        path = root / name
+        if pinned_path_change_signature(path, download=True, held=held) != signature:
+            return False
+        if name.casefold().endswith(_META):
+            with _stable_read(path, _MAX_META_BYTES) as (stream, size):
+                if _metadata_proof(stream, _metadata_bytes(stream, size, budget)) != sidecars[name.casefold()]:
+                    return False
+    return True
+
+
 def _finish_inventory_check(root, identity, directory, files, *, cancelled=None, handoff=None,
-                            sidecars=None, archive=None, partial=None, watch=None):
+                            sidecars=None, archive=None, partial=None, watch=None, archives=()):
     _check_cancelled(cancelled)
     if _directory_signature(root, identity) != directory or _download_files(root, cancelled) != files:
         return False
@@ -424,7 +551,7 @@ def _finish_inventory_check(root, identity, directory, files, *, cancelled=None,
                 continue
             if proof is None:
                 stamp = _excluded_sidecar(root / name)
-                if stamp is None:
+                if stamp is None or (_paired(key, files) and stamp[2] != 0):
                     return False
                 excluded[name] = stamp
             else:
@@ -432,7 +559,14 @@ def _finish_inventory_check(root, identity, directory, files, *, cancelled=None,
         if archive is not None:
             name, signature = archive
             signatures[name] = signature
+        signatures.update(archives)
+        with _DeliveryPins() as pins:
+            if (os.name == 'nt' and any(sig[-1] is None for sig in signatures.values())):
+                if not _pin_unjournaled(root, signatures, sidecars, pins, cancelled):
+                    return False
+                handoff["_pins"] = pins.pop_all()
         if watch is not None and not watch.current():
+            handoff.pop("_pins", None)
             return False
         handoff.update(directory=directory, files=files, signatures=signatures, excluded=excluded, partial=partial)
         if watch is not None:
@@ -460,10 +594,19 @@ def current_nexus_start_root(downloads_root, baseline):
         return False
 
 
-def current_nexus_handoffs(witnesses, *, read_only=False):
+def release_nexus_pins(witnesses):
+    """Release fallback pins even when a pending handoff was abandoned."""
+    for _, _, handoff in witnesses:
+        pins = handoff.pop("_pins", None)
+        if pins is not None:
+            pins.close()
+
+
+def current_nexus_handoffs(witnesses, *, read_only=False, raise_on_limit=False, retain_pins=False):
     """Check every witness under the same change observation window."""
+    current = False
+    prepared = []
     try:
-        prepared = []
         watches = {}
         prior_watches = []
         with ExitStack() as held:
@@ -482,28 +625,39 @@ def current_nexus_handoffs(witnesses, *, read_only=False):
             # The target and predecessor normally use one Downloads directory.
             # Sample shared leaves once, while all roots remain watched.
             sampled = {}
-            return (all(_current_nexus_handoff(*witness, sampled=sampled, read_only=read_only)
-                        for witness in prepared)
-                    and all(watch.current() for watch in prior_watches)
-                    and all(watch.current() for watch in watches.values()))
-    except (KeyError, OSError, TypeError, ValueError):
+            current = (all(_current_nexus_handoff(*witness, sampled=sampled, read_only=read_only, held=held)
+                           for witness in prepared)
+                       and all(watch.current() for watch in prior_watches)
+                       and all(watch.current() for watch in watches.values()))
+            return current
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        if raise_on_limit and isinstance(error, DownloadDirectoryLimit):
+            raise
         return False
+    finally:
+        if not current or not retain_pins:
+            release_nexus_pins(prepared)
 
 
-def current_nexus_handoff(downloads_root, baseline, handoff, *, read_only=False):
+def current_nexus_handoff(downloads_root, baseline, handoff, *, read_only=False, raise_on_limit=False):
     """Check the worker's file observations at handoff without reading contents."""
-    return current_nexus_handoffs(((downloads_root, baseline, handoff),), read_only=read_only)
+    return current_nexus_handoffs(((downloads_root, baseline, handoff),), read_only=read_only,
+                                  raise_on_limit=raise_on_limit)
 
 
-def _current_nexus_handoff(root, identity, handoff, *, sampled, read_only):
+def _current_nexus_handoff(root, identity, handoff, *, sampled, read_only, held):
     directory = handoff["directory"]
     if _directory_signature(root, identity) != directory:
         return False
     for name, signature in handoff["signatures"].items():
+        if signature[-1] is None and "_pins" not in handoff:
+            return False
         path = root / name
         if path not in sampled:
-            sampled[path] = (pinned_path_change_signature(path) if read_only
-                             else path_change_signature(path, deny_writers=True))
+            # Keep sampled leaves pinned until the whole group has passed:
+            # directory notifications can miss a late memory-mapped edit.
+            sampled[path] = (pinned_path_change_signature(path, download=True, held=held) if read_only
+                             else path_change_signature(path, deny_writers=True, download=True, held=held))
         if sampled[path] != signature:
             return False
     if any(_excluded_sidecar(root / name) != stamp for name, stamp in handoff["excluded"].items()):
@@ -528,17 +682,26 @@ def capture_retry_baseline(downloads_root, target, previous_baseline, *, expecte
     sidecars = {}
     files, rows = _scan(root, selector, previous_names=previous_names, expected=expected, proof=sidecars,
                         cancelled=cancelled)
+    return _retry_baseline(root, identity, selector, previous_names, expected, before, files, rows,
+                           sidecars, cancelled)
+
+
+def _retry_baseline(root, identity, selector, previous_names, expected, before, files, rows,
+                    sidecars, cancelled):
+    """Use one classification, then independently check the complete sidecar and inventory proof."""
     names = {_download_name(name) for name in files}
     if len(rows) > 1:
         raise ValueError("Multiple downloads have the requested Nexus file identity")
     if rows:
         key = next(iter(rows))
         orphan_key = key + _UNFINISHED + _META
-        if (key in previous_names or orphan_key not in files
+        if (Path(key).suffix not in _ARCHIVE_EXTENSIONS or key in previous_names or orphan_key not in files
                 or any(candidate in files for candidate in (key, key + _UNFINISHED, key + _META))):
             raise ValueError("The exact Nexus download still has an archive, partial file, or unsafe metadata in MO2")
-        values = _read_meta(root / files[orphan_key], [_MAX_META_BYTES])
-        if (not _matches(values, selector) or values.get("removed") != "false"
+        orphan_proof = {}
+        values = _read_meta(root / files[orphan_key], [_MAX_META_BYTES], orphan_proof)
+        if (orphan_proof[orphan_key] != sidecars[orphan_key]
+                or not _matches(values, selector) or values.get("removed") != "false"
                 or values.get("paused") not in ("true", "false")):
             raise ValueError("The leftover MO2 download metadata could not be confirmed")
         names.remove(key)
@@ -556,7 +719,7 @@ def capture_retry_baseline(downloads_root, target, previous_baseline, *, expecte
 
 
 def revalidate_retry_baseline(downloads_root, target, previous_baseline, absence, *, expected_name=None,
-                              cancelled=None, handoff=None):
+                              cancelled=None, handoff=None, raise_on_limit=False):
     """Check that a worker's canceled-transfer absence evidence still holds."""
     try:
         if handoff is not None:
@@ -569,7 +732,9 @@ def revalidate_retry_baseline(downloads_root, target, previous_baseline, absence
                 and proof["previous_names"] == sorted(set(previous_baseline["names"]))
                 and proof["expected"] == _expected_archive_name(expected_name)
                 and _classification_matches(root, identity, proof, cancelled=cancelled, handoff=handoff))
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        if raise_on_limit and isinstance(error, DownloadDirectoryLimit):
+            raise
         return False
 
 
@@ -659,7 +824,7 @@ def revalidate_nexus_submission(downloads_root, target, baseline, *, expected_na
 def _transfer_paths(root, files, key, ready):
     payload_key = key if ready else key + _UNFINISHED
     meta_key = payload_key + _META
-    if (payload_key not in files or meta_key not in files
+    if (Path(key).suffix not in _ARCHIVE_EXTENSIONS or payload_key not in files or meta_key not in files
             or (not ready and (key in files or key + _META in files))
             or (ready and key + _UNFINISHED in files)
             or not _plain_filename(files[payload_key])):
@@ -731,11 +896,6 @@ def capture_nexus_transfer_start(downloads_root, target, baseline, *, expected_n
             watch.close()
 
 
-def observe_nexus_transfer_start(downloads_root, target, baseline, *, expected_name=None, cancelled=None):
-    return capture_nexus_transfer_start(downloads_root, target, baseline, expected_name=expected_name,
-                                        cancelled=cancelled) is not None
-
-
 def revalidate_nexus_transfer_start(downloads_root, target, baseline, evidence, *, expected_name=None,
                                     cancelled=None, handoff=None):
     """Recheck the predecessor's live MO2 state without rehashing or reading payload bytes."""
@@ -773,7 +933,7 @@ def revalidate_nexus_transfer_start(downloads_root, target, baseline, evidence, 
         final_archive = partial = None
         if handoff is not None:
             if ready:
-                signature = path_change_signature(payload)
+                signature = path_change_signature(payload, download=True)
                 if tuple(signature[:5]) != tuple(map(str, _fingerprint(info)[:5])):
                     return False
                 final_archive = (payload.name, signature)
@@ -788,47 +948,115 @@ def revalidate_nexus_transfer_start(downloads_root, target, baseline, evidence, 
         return False
 
 
-def inspect_nexus_archive(downloads_root, target, baseline, *, cancelled=None, digests=None):
+def inspect_nexus_archive(downloads_root, target, baseline, *, cancelled=None, digests=None,
+                          include_absence=False, expected_name=None):
     """Read the exact new final archive and return a stable local SHA-256."""
     try:
-        return _inspect_archive(downloads_root, target, baseline, cancelled, digests)
+        return _inspect_archive(downloads_root, target, baseline, cancelled, digests,
+                                include_absence=include_absence, expected_name=expected_name)
+    except IncompleteDownloadIdentity as error:
+        return error.report()
     except _VerificationCancelled:
         return _result("cancelled", "Archive verification was interrupted.")
 
 
-def inspect_existing_nexus_archive(downloads_root, target, *, cancelled=None, digests=None):
-    """Identify a completed local archive without attributing it to a bridge request."""
+def inspect_existing_nexus_archive(downloads_root, target, *, cancelled=None, digests=None,
+                                   defer_warm_recheck=False):
+    """Identify a completed local archive without attributing it to a bridge request.
+
+    Only defer a warm sidecar recheck when delivery calls revalidate_existing_archive.
+    """
     try:
         _check_cancelled(cancelled)
         root, identity = _root(downloads_root)
         # This scan is explicitly for existing files. It has no pre-request names
         # and never creates or updates a download reservation.
         baseline = {"root": str(root), "root_identity": identity, "names": []}
-        result = _inspect_archive(root, target, baseline, cancelled, digests, verify_initial_scan=True)
-        if result["status"] == "waiting":
-            result.update(_result("not_found", "No local archive with matching readable MO2 Nexus metadata was found."))
-            result["_classification_proof"]["status"] = "not_found"
+        result = _inspect_archive(root, target, baseline, cancelled, digests, verify_initial_scan=True,
+                                  defer_warm_recheck=defer_warm_recheck)
         return baseline, result
+    except (DownloadDirectoryLimit, IncompleteDownloadIdentity) as error:
+        return None, error.report()
     except _VerificationCancelled:
         return None, _result("cancelled", "Archive verification was interrupted.")
     except (OSError, RuntimeError, ValueError):
         return None, _result("unverified", "MO2's Downloads directory could not be checked safely.")
 
 
-def revalidate_existing_archive(downloads_root, target, baseline, evidence, *, cancelled=None, handoff=None):
+def _batch_selectors(targets):
+    if not isinstance(targets, (list, tuple)) or not 1 <= len(targets) <= 8:
+        raise ValueError("Expected one to eight exact Nexus targets")
+    selectors = [_selector(target) for target in targets]
+    if (any(games != selectors[0][0] for games, _, _ in selectors)
+            or len({(mod, file) for _, mod, file in selectors}) != len(selectors)):
+        raise ValueError("Expected distinct Nexus targets for a single game")
+    return selectors
+
+
+def inspect_existing_nexus_archives(downloads_root, targets, *, cancelled=None, digests=None,
+                                    defer_warm_recheck=False):
+    """One bounded classification for an ordered set of local queries. No reservation or cross-call cache."""
+    try:
+        _check_cancelled(cancelled)
+        selectors = _batch_selectors(targets)
+        root, identity = _root(downloads_root)
+        baseline = {"root": str(root), "root_identity": identity, "names": []}
+        before = _directory_signature(root, identity)
+        sidecars = {}
+        files, groups = _scan_targets(root, selectors, cancelled=cancelled, proof=sidecars)
+        classification = _classification_proof(files, sidecars, before)
+        results, signatures = [], []
+        check_all = False
+        # An observation watch denies no writes. Release each payload pair
+        # before hashing another, and independently check all identities
+        # again before returning. Delivery acquires its own fresh watch.
+        with _watch_handoff(root, {}) as watch:
+            def observe(name, signature, check_sidecars):
+                nonlocal check_all
+                signatures.append((name, signature))
+                check_all |= check_sidecars
+
+            for target, selector, rows in zip(targets, selectors, groups):
+                _check_cancelled(cancelled)
+                result = _inspect_rows(root, identity, target, baseline, selector, classification, rows,
+                                       cancelled=cancelled, digests=digests, verify_initial_scan=True,
+                                       defer_warm_recheck=defer_warm_recheck, observe=observe)
+                if result["status"] == "verified":
+                    result["_proof"].update(files=files, target=dict(target))
+                results.append(result)
+            if ((check_all and not _metadata_matches(root, files, sidecars, cancelled=cancelled))
+                    or not _finish_inventory_check(root, identity, before, files, cancelled=cancelled)
+                    or any(pinned_path_change_signature(root / name, download=True) != signature
+                           for name, signature in signatures)
+                    or (watch is not None and not watch.current())):
+                return None, _result("unverified", "Archive evidence changed during the check. Repeat the exact lookup.")
+        _check_cancelled(cancelled)
+        return baseline, results
+    except (DownloadDirectoryLimit, IncompleteDownloadIdentity) as error:
+        return None, error.report()
+    except _VerificationCancelled:
+        return None, _result("cancelled", "Archive verification was interrupted.")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None, _result("unverified", "MO2's Downloads directory could not be checked safely.")
+
+
+def revalidate_existing_archive(downloads_root, target, baseline, evidence, *, cancelled=None, handoff=None,
+                                raise_on_limit=False):
     """Recheck a read-only archive observation before delivering it."""
     try:
         if handoff is not None:
             handoff.clear()
         _check_cancelled(cancelled)
         if evidence["status"] == "verified":
-            return revalidate_verified_archive(downloads_root, target, baseline, evidence,
-                                              cancelled=cancelled, handoff=handoff)
+            return _revalidate_group(downloads_root, [target], baseline, [evidence], cancelled, handoff,
+                                     single=True, read_only=True, raise_on_limit=raise_on_limit)
         root, identity = _matching_root(downloads_root, baseline)
         proof = evidence["_classification_proof"]
         return (proof["status"] == evidence["status"] and proof["target"] == target
                 and _classification_matches(root, identity, proof, cancelled=cancelled, handoff=handoff))
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        if raise_on_limit and isinstance(error, DownloadDirectoryLimit):
+            raise
         return False
 
 
@@ -850,24 +1078,60 @@ def _hash_payload(stream, size, cancelled):
     return digest.hexdigest()
 
 
-def _inspect_archive(downloads_root, target, baseline, cancelled, digests, *, verify_initial_scan=False):
+def _inspect_archive(downloads_root, target, baseline, cancelled, digests, *, verify_initial_scan=False,
+                     defer_warm_recheck=False, include_absence=False, expected_name=None):
     _check_cancelled(cancelled)
     selector = _selector(target)
     root, identity = _matching_root(downloads_root, baseline)
     before = _directory_signature(root, identity)
     sidecars = {}
-    files, rows = _scan(root, selector, cancelled=cancelled, proof=sidecars)
-    classification = _classification_proof(files, sidecars, before)
+    expected = None
+    if include_absence:
+        try:
+            expected = _expected_archive_name(expected_name)
+        except ValueError:
+            include_absence = False  # Still report ordinary progress, never infer absence.
+    blockers = []
+    previous = set(baseline["names"]) if include_absence else None
+    files, rows = _scan(root, selector, cancelled=cancelled, proof=sidecars,
+                        previous_names=previous, expected=expected, blockers=blockers)
+    result = _inspect_rows(root, identity, target, baseline, selector, _classification_proof(files, sidecars, before),
+                           rows, cancelled=cancelled, digests=digests, verify_initial_scan=verify_initial_scan,
+                           defer_warm_recheck=defer_warm_recheck)
+    if include_absence and result["status"] in {"waiting", "metadata_only"}:
+        try:
+            if blockers:
+                raise blockers[0]
+            result["_absence"] = _retry_baseline(root, identity, selector, previous, expected,
+                                                 before, files, rows, sidecars, cancelled)
+        except NexusArchiveBlocker as error:
+            result["_absence_blocker"] = {"blockers": error.blockers,
+                                          "blockers_truncated": error.blockers_truncated}
+        except (_VerificationCancelled, DownloadDirectoryLimit):
+            raise
+        except (OSError, ValueError, RuntimeError):
+            pass  # An incomplete scan cannot establish absence.
+    return result
+
+
+def _inspect_rows(root, identity, target, baseline, selector, classification, rows, *,
+                  cancelled, digests, verify_initial_scan, defer_warm_recheck, observe=None):
+    files, sidecars, before = classification["files"], classification["sidecars"], classification["directory"]
 
     def classified(status, message):
         return {**_result(status, message), "_directory_proof": before,
                 "_classification_proof": {**classification, "status": status, "target": dict(target)}}
 
     if not rows:
+        if verify_initial_scan:
+            return classified("not_found", "No local archive with matching readable MO2 Nexus metadata was found.")
         return classified("waiting", "No download with the requested Nexus file identity is visible yet.")
     if len(rows) != 1:
         return classified("ambiguous", "Multiple downloads have the requested Nexus file identity.")
     archive_key, (name, ready) = next(iter(rows.items()))
+    if Path(archive_key).suffix not in _ARCHIVE_EXTENSIONS:
+        return _result("unverified", "Matching MO2 metadata identifies a split or unsupported archive. "
+                       "Inspect its files in Downloads before proceeding.")
     if archive_key in baseline["names"]:
         return _result("preexisting", "This download name was already present before the request.")
     if not ready:
@@ -880,53 +1144,64 @@ def _inspect_archive(downloads_root, target, baseline, cancelled, digests, *, ve
     meta = path.with_name(path.name + _META)
     _check_cancelled(cancelled)
     try:
-        # Pin the archive and its exact final metadata together while
-        # checking both identities. Verify the metadata bytes and inventory
-        # after hashing before handing off the path.
+        # Release metadata before a potentially long payload hash. Verify
+        # the same bytes and inventory again before publishing the result.
         with _stable_read(path, _MAX_ARCHIVE_BYTES) as (stream, size):
+            _check_cancelled(cancelled)
             with _stable_read(meta, _MAX_META_BYTES) as (meta_stream, meta_size):
-                _check_cancelled(cancelled)
                 raw = meta_stream.read(meta_size + 1)
-                values = _metadata(raw)
-                if (len(raw) != meta_size or not _matches(values, selector)
-                        or values.get("paused") != "false" or values.get("removed") != "false"):
-                    raise ValueError("The matching download metadata changed")
-                if target.get("size_bytes") not in (None, size):
-                    return _result("unverified", "The archive byte count differs from the Nexus file list.")
-                signature = _handle_signature(stream)
                 metadata = _metadata_proof(meta_stream, raw)
+            values = _metadata(raw)
+            if (len(raw) != meta_size or not _matches(values, selector)
+                    or values.get("paused") != "false" or values.get("removed") != "false"):
+                raise ValueError("The matching download metadata changed")
+            if target.get("size_bytes") not in (None, size):
+                return _result("unverified", "The archive byte count differs from the Nexus file list.")
+            signature = _download_signature(stream)
 
-                def hash_pinned_file():
-                    digest = _hash_payload(stream, size, cancelled)
-                    if _handle_signature(stream) != signature:
-                        raise ValueError("The archive changed while being hashed")
-                    return digest
+            hashed_payload = False
 
-                if digests is not None and supports_archive_hash_reuse(stream.fileno()):
-                    # The digest describes the pinned payload only. The sidecar
-                    # still needs fresh attribution and handoff validation below.
-                    key = (tuple(identity), _lexical(path), tuple(signature))
-                    digest = digests.resolve(key, hash_pinned_file, lambda: _check_cancelled(cancelled))
-                else:
-                    digest = hash_pinned_file()
+            def hash_pinned_file():
+                nonlocal hashed_payload
+                hashed_payload = True
+                digest = _hash_payload(stream, size, cancelled)
+                if _download_signature(stream) != signature:
+                    raise ValueError("The archive changed while being hashed")
+                return digest
 
-                if not verify_initial_scan:
-                    # A tracked transfer still takes a fresh classification.
-                    before = _directory_signature(root, identity)
-                    sidecars = {}
-                    files, seen = _scan(root, selector, cancelled=cancelled, proof=sidecars)
-                    if seen != rows:
-                        raise ValueError("Download evidence changed during archive verification")
-                # The read-only lookup can reuse its initial classification
-                # only while every sidecar byte proof and the inventory agree.
-                if (sidecars.get(meta.name.casefold()) != metadata
-                        or not _metadata_matches(root, files, sidecars, cancelled=cancelled)
-                        or not _finish_inventory_check(root, identity, before, files, cancelled=cancelled)
-                        or _handle_signature(stream) != signature):
-                    if verify_initial_scan:
-                        return _result("unverified", "Archive evidence changed during the check. Repeat the exact lookup.")
+            if digests is not None and signature[-1] is not None and supports_archive_hash_reuse(stream.fileno()):
+                # The digest describes the pinned payload only. The sidecar
+                # still needs fresh attribution and handoff validation below.
+                key = (tuple(identity), _lexical(path), tuple(signature))
+                digest = digests.resolve(key, hash_pinned_file, lambda: _check_cancelled(cancelled))
+            else:
+                digest = hash_pinned_file()
+
+            if not verify_initial_scan:
+                # A tracked transfer still takes a fresh classification.
+                before = _directory_signature(root, identity)
+                sidecars = {}
+                files, seen = _scan(root, selector, cancelled=cancelled, proof=sidecars)
+                if seen != rows:
                     raise ValueError("Download evidence changed during archive verification")
-                proof = {"directory": before, "archive": signature, "metadata": metadata, "sidecars": sidecars}
+            # For a reused digest, find_archive independently rechecks
+            # every sidecar in its delivery worker. Keep the
+            # immediate full check when this worker hashed a payload,
+            # or when the caller can use the result without delivery.
+            check_sidecars = not defer_warm_recheck or hashed_payload
+            if sidecars.get(meta.name.casefold()) != metadata:
+                raise ValueError("The exact sidecar changed during verification")
+            if observe is not None:
+                observe(name, signature, check_sidecars)
+            elif ((check_sidecars and not _metadata_matches(root, files, sidecars, cancelled=cancelled))
+                  or not _finish_inventory_check(root, identity, before, files, cancelled=cancelled)
+                  or _download_signature(stream) != signature):
+                if verify_initial_scan:
+                    return _result("unverified", "Archive evidence changed during the check. Repeat the exact lookup.")
+                raise ValueError("Download evidence changed during archive verification")
+            proof = {"directory": before, "archive": signature, "metadata": metadata, "sidecars": sidecars}
+    except DownloadDirectoryLimit:
+        raise
     except (OSError, ValueError):
         return _result("unverified", "The matching archive or metadata could not be read and verified safely.")
     _check_cancelled(cancelled)
@@ -938,48 +1213,104 @@ def _inspect_archive(downloads_root, target, baseline, cancelled, digests, *, ve
     }
 
 
-def revalidate_verified_archive(downloads_root, target, baseline, evidence, *, cancelled=None, handoff=None):
+def revalidate_verified_archive(downloads_root, target, baseline, evidence, *, cancelled=None, handoff=None,
+                                raise_on_limit=False):
     """Repin worker-verified evidence before publication."""
+    return _revalidate_group(downloads_root, [target], baseline, [evidence], cancelled, handoff,
+                             single=True, read_only=False, raise_on_limit=raise_on_limit)
+
+
+def revalidate_existing_archives(downloads_root, targets, baseline, results, *, cancelled=None, handoff=None,
+                                 raise_on_limit=False):
+    """Reject the entire delivery if any archive or shared classification has drifted."""
+    return _revalidate_group(downloads_root, targets, baseline, results, cancelled, handoff,
+                             single=False, read_only=True, raise_on_limit=raise_on_limit)
+
+
+def _pin_verified_archive(held, root, target, selector, baseline, evidence, cancelled):
+    candidate, proof = evidence["archive"], evidence["_proof"]
+    name = candidate["name"]
+    if (not _plain_filename(name) or Path(name).suffix.casefold() not in _ARCHIVE_EXTENSIONS
+            or name.casefold() in baseline["names"] or not re.fullmatch(r"[a-f0-9]{64}", candidate["sha256"])
+            or _lexical(root / name) != _lexical(candidate["path"])):
+        raise ValueError("Invalid archive evidence")
+    path = root / name
+    meta = path.with_name(name + _META)
+    stream, size = held.enter_context(_stable_read(path, _MAX_ARCHIVE_BYTES))
+    signature = _download_signature(stream)
+    if signature != proof["archive"]:
+        raise ValueError("Archive evidence changed before delivery")
+    if signature[-1] is None and _hash_payload(stream, size, cancelled) != candidate["sha256"]:
+        raise ValueError("Archive bytes changed before delivery")
+    with _stable_read(meta, _MAX_META_BYTES) as (meta_stream, meta_size):
+        raw = meta_stream.read(meta_size + 1)
+        metadata = _metadata_proof(meta_stream, raw)
+    values = _metadata(raw)
+    if (size != candidate["bytes"] or target.get("size_bytes") not in (None, size)
+            or len(raw) != meta_size or not _matches(values, selector)
+            or values.get("paused") != "false" or values.get("removed") != "false"
+            or _download_signature(stream) != signature
+            or metadata != proof["metadata"]
+            or proof["sidecars"].get(meta.name.casefold()) != proof["metadata"]):
+        raise ValueError("Archive evidence changed before delivery")
+    return name
+
+
+def _revalidate_group(downloads_root, targets, baseline, results, cancelled, handoff, *, single, read_only,
+                      raise_on_limit):
     try:
         if handoff is not None:
             handoff.clear()
         _check_cancelled(cancelled)
-        selector = _selector(target)
+        selectors = _batch_selectors(targets)
+        if len(results) != len(selectors) or (not single and baseline["names"]):
+            return False
         root, identity = _matching_root(downloads_root, baseline)
-        candidate, proof = evidence["archive"], evidence["_proof"]
-        name = candidate["name"]
-        if (evidence["status"] != "verified" or not _plain_filename(name)
-                or Path(name).suffix.casefold() not in _ARCHIVE_EXTENSIONS
-                or name.casefold() in baseline["names"]
-                or not re.fullmatch(r"[a-f0-9]{64}", candidate["sha256"])
-                or _directory_signature(root, identity) != proof["directory"]):
-            return False
-        path = root / name
-        if _lexical(path) != _lexical(candidate["path"]):
-            return False
-        meta = path.with_name(name + _META)
-        with (_watch_handoff(root, handoff) as watch,
-              _stable_read(path, _MAX_ARCHIVE_BYTES) as (stream, size)):
-            with _stable_read(meta, _MAX_META_BYTES) as (meta_stream, meta_size):
-                raw = meta_stream.read(meta_size + 1)
-                values = _metadata(raw)
-                if (size != candidate["bytes"] or target.get("size_bytes") not in (None, size)
-                        or len(raw) != meta_size or not _matches(values, selector)
-                        or values.get("paused") != "false" or values.get("removed") != "false"
-                        or _handle_signature(stream) != proof["archive"]
-                        or _metadata_proof(meta_stream, raw) != proof["metadata"]):
+        with _watch_handoff(root, handoff) as watch, ExitStack() as held:
+            before = _directory_signature(root, identity)
+            files = _download_files(root, cancelled)
+            sidecars = None
+            archives = {}
+            for target, selector, evidence in zip(targets, selectors, results):
+                _check_cancelled(cancelled)
+                status = evidence["status"]
+                if status == "verified":
+                    proof = evidence["_proof"]
+                elif single or "archive" in evidence:
                     return False
-                files = _download_files(root, cancelled)
-                if not _metadata_matches(root, files, proof["sidecars"], cancelled=cancelled):
+                elif status == "unverified":
+                    continue  # No archive or classification claim to publish.
+                else:
+                    proof = evidence["_classification_proof"]
+                    if status != proof["status"]:
+                        return False
+                if before != proof["directory"] or (not single and (
+                        target != proof["target"] or files != proof["files"])):
                     return False
+                if sidecars is None:
+                    sidecars = proof["sidecars"]
+                elif proof["sidecars"] is not sidecars and proof["sidecars"] != sidecars:
+                    return False
+                if status == "verified":
+                    if evidence["archive"]["name"] in archives:
+                        return False
+                    name = _pin_verified_archive(held, root, target, selector, baseline, evidence, cancelled)
+                    archives[name] = proof["archive"]
+            selected = ({name.casefold() + _META for name in archives}
+                        if read_only and watch is not None and len(archives) == len(results) else ())
+            if sidecars is None or not _metadata_matches(root, files, sidecars, cancelled=cancelled,
+                                                         verified_sidecars=selected):
+                return False
+            for name in archives:
                 try:
-                    path.with_name(name + _UNFINISHED).lstat()
+                    (root / (name + _UNFINISHED)).lstat()
                 except FileNotFoundError:
                     pass
                 else:
                     return False
-                return _finish_inventory_check(root, identity, proof["directory"], files,
-                                               cancelled=cancelled, handoff=handoff,
-                                               sidecars=proof["sidecars"], archive=(name, proof["archive"]), watch=watch)
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return _finish_inventory_check(root, identity, before, files, cancelled=cancelled,
+                                           handoff=handoff, sidecars=sidecars, archives=archives, watch=watch)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        if raise_on_limit and isinstance(error, DownloadDirectoryLimit):
+            raise
         return False

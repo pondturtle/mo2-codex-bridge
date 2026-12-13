@@ -1,6 +1,6 @@
 """Verify a disabled staged tree against a plain ZIP without extracting it."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -15,8 +15,8 @@ import zlib
 from .archive_worker import _parents, _pinned_archive, archive_path
 from .common import _validate_existing_component
 from .conflict_scan import _TreeWatch
-from .nexus_archive import _ARCHIVE_CHUNK, _file_info, _fingerprint, _handle_signature, _linked, _read_handle
-from .nexus_file_identity import path_change_signature
+from .nexus_archive import _ARCHIVE_CHUNK, _file_info, _fingerprint, _linked, _read_handle
+from .nexus_file_identity import content_signature, pinned_path_change_signature as path_change_signature
 
 
 _MAX_ENTRIES = 4096
@@ -38,7 +38,11 @@ STAGED_PAYLOAD_MISMATCH = 'Staged files do not match the direct ZIP payload'
 
 
 class StagedPayloadMismatch(ValueError):
-    """Identical archive and staged file paths have different bytes."""
+    """The staged files differ from the expected direct ZIP layout or bytes."""
+
+
+class StagedPayloadUnsupportedLayout(ValueError):
+    """Recognized installer layouts that require native FOMOD interpretation."""
 
 
 class StagedPayloadEvidenceChanged(ValueError):
@@ -51,10 +55,16 @@ class _StagedEvidence:
     listed: tuple
     signatures: dict
     watch: _TreeWatch | None
+    pins: ExitStack
 
     def close(self):
+        self.pins.close()
         if self.watch is not None:
             self.watch.close()
+
+    def __del__(self):
+        # Also release results abandoned during a worker interruption.
+        self.close()
 
 
 def _check_cancelled(cancelled):
@@ -62,8 +72,7 @@ def _check_cancelled(cancelled):
         raise RuntimeError('Staged payload verification was cancelled')
 
 
-def _read_digest(stream, size, cancelled):
-    digest = hashlib.sha256()
+def _payload_chunks(stream, size, cancelled):
     remaining = size
     while remaining:
         _check_cancelled(cancelled)
@@ -71,9 +80,15 @@ def _read_digest(stream, size, cancelled):
         if not chunk:
             raise ValueError('Payload size changed during verification')
         remaining -= len(chunk)
-        digest.update(chunk)
+        yield chunk
     if stream.read(1):
         raise ValueError('Payload exceeds its recorded size')
+
+
+def _read_digest(stream, size, cancelled):
+    digest = hashlib.sha256()
+    for chunk in _payload_chunks(stream, size, cancelled):
+        digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -110,8 +125,6 @@ def _parts(relative):
         _validate_existing_component(part)
     if len(relative.encode('utf-16-le')) // 2 > _MAX_RELATIVE_UNITS:
         raise ValueError('Staged payload path exceeds its verification limit')
-    if any(part.casefold() == 'fomod' for part in parts):
-        raise ValueError('A FOMOD layout needs manual review')
     return parts
 
 
@@ -165,6 +178,8 @@ def _zip_entries(stream, archive, count, directory_offset):
         raise ValueError('The source ZIP has conflicting directory records')
     entries, files, declared = {}, {}, set()
     total = 0
+    has_installer_config = False
+    has_fomod_directory = False
     for info in members:
         raw = info.orig_filename
         directory = info.is_dir()
@@ -198,17 +213,27 @@ def _zip_entries(stream, archive, count, directory_offset):
         for depth in range(1, len(parts)):
             _remember_entry(entries, '/'.join(parts[:depth]), True)
         _remember_entry(entries, name, directory)
+        folded_parts = [part.casefold() for part in parts]
+        if 'fomod' in (folded_parts if directory else folded_parts[:-1]):
+            has_fomod_directory = True
         if not directory:
+            # MO2's native FOMOD installers look for ModuleConfig.xml or
+            # an ordinary C# script directly under their fomod directory.
+            if (info.file_size and folded_parts[-2:-1] == ['fomod']
+                    and (folded_parts[-1] == 'moduleconfig.xml' or folded_parts[-1].endswith('.cs'))):
+                has_installer_config = True
             total += info.file_size
             if total > _MAX_BYTES:
                 raise ValueError('ZIP unpacked payload exceeds its verification limit')
             files[name] = info
+    if has_fomod_directory and not has_installer_config:
+        raise ValueError('The ZIP contains FOMOD metadata without a recognized installer configuration')
     if not files:
         raise ValueError('The source archive has no verifiable payload files')
-    return entries, files, total
+    return entries, files, total, has_installer_config
 
 
-def _zip_payload(path, expected_identity, cancelled):
+def _zip_payload(path, expected_identity, cancelled, *, source_pinned=False):
     if path.suffix.casefold() != '.zip':
         raise ValueError('Only direct-layout ZIP payloads can be verified')
     with _pinned_archive(path) as (stream, facts):
@@ -216,20 +241,32 @@ def _zip_payload(path, expected_identity, cancelled):
             raise ValueError('Source archive identity changed before staged verification')
         if facts['bytes'] > _MAX_BYTES:
             raise ValueError('Source ZIP exceeds its verification limit')
-        if _read_digest(stream, facts['bytes'], cancelled) != expected_identity.get('sha256'):
+        # A caller-held NTFS pin spans the successful full post-install
+        # hash and this worker. In all other cases, hash the raw ZIP again.
+        if not source_pinned and _read_digest(stream, facts['bytes'], cancelled) != expected_identity.get('sha256'):
             raise ValueError('Source archive bytes changed before staged verification')
         count, directory_offset = _zip_footer(stream, facts['bytes'])
         try:
             with zipfile.ZipFile(stream) as archive:
-                entries, files, total = _zip_entries(stream, archive, count, directory_offset)
+                entries, files, total, has_installer_config = _zip_entries(stream, archive, count, directory_offset)
                 hashes = {}
                 for name, info in files.items():
                     _check_cancelled(cancelled)
                     with archive.open(info) as member:
-                        hashes[name] = _read_digest(member, info.file_size, cancelled)
+                        if has_installer_config:
+                            # ZipExtFile validates the CRC as we read. There is
+                            # no staged ZIP proof that needs a member digest.
+                            for _ in _payload_chunks(member, info.file_size, cancelled):
+                                pass
+                        else:
+                            hashes[name] = _read_digest(member, info.file_size, cancelled)
         except (zipfile.BadZipFile, struct.error, zlib.error, NotImplementedError, EOFError) as error:
             raise ValueError('Could not verify the source ZIP payload') from error
-        return entries, hashes, total
+    # Only use the native fallback once the ZIP and every member's bytes
+    # were readable and the source identity was verified on closing the pin.
+    if has_installer_config:
+        raise StagedPayloadUnsupportedLayout('A FOMOD layout needs manual review')
+    return entries, hashes, total
 
 
 def _list_staged(root, cancelled):
@@ -247,7 +284,8 @@ def _list_staged(root, cancelled):
                 _check_cancelled(cancelled)
                 path = Path(entry.path)
                 relative = path.relative_to(root).as_posix()
-                _parts(relative)
+                if any(part.casefold() == 'fomod' for part in _parts(relative)):
+                    raise ValueError('A staged payload includes FOMOD installer metadata')
                 info = entry.stat(follow_symlinks=False)
                 if _linked(info):
                     raise ValueError('Links or reparse points cannot be verified in a staged payload')
@@ -286,37 +324,80 @@ def _staged_stream(path, expected):
     with stream:
         if _fingerprint(os.fstat(fd)) != expected or _parents(path) != parents:
             raise ValueError('Staged path changed before verification')
-        signature = _handle_signature(stream)
+        signature = content_signature(fd)
         yield stream, signature
-        if (_handle_signature(stream) != signature or _parents(path) != parents
+        if (content_signature(fd) != signature or _parents(path) != parents
                 or _fingerprint(_file_info(path)) != expected):
             raise ValueError('Staged file changed during verification')
 
 
-def _confirm_staged_evidence(stage, evidence, cancelled=None, *, before_watch_sample=None):
+def _same_names(root, listed):
+    # Every expected leaf is checked separately by handle. A names-only
+    # enumeration also catches additions and case changes without rebuilding
+    # the manifest or repeating path/attribute queries for every file.
+    entries, _, directories, _, metadata = listed
+    count = 0
+    for folder, stamp in directories.items():
+        if _fingerprint(_directory_info(folder)) != stamp:
+            return False
+        prefix = '' if folder == root else folder.relative_to(root).as_posix() + '/'
+        with os.scandir(folder) as listing:
+            for entry in listing:
+                name = prefix + entry.name
+                if (metadata is None or name != metadata[0]) and entries.get(name.casefold(), (None,))[0] != name:
+                    return False
+                count += 1
+    return count == len(entries) + (metadata is not None)
+
+
+def _confirm_staged_evidence(stage, evidence, cancelled=None, *, before_watch_sample=None, initial=False, held=None):
     root_state, listed = evidence.root_state, evidence.listed
     root, _, _ = root_state
-    if _stage_root(stage) != root_state or _list_staged(root, cancelled) != listed:
+    if _stage_root(stage) != root_state:
+        raise StagedPayloadEvidenceChanged('Staged directory changed after it was hashed')
+    if initial or evidence.watch is None:
+        same = _list_staged(root, cancelled) == listed
+    else:
+        same = _same_names(root, listed)
+    if not same:
         raise StagedPayloadEvidenceChanged('Staged payload changed after it was hashed')
     _, _, directories, _, _ = listed
-    # Windows path mtimes alone do not catch an in-place rewrite with restored mtime.
-    for name, signature in evidence.signatures.items():
-        _check_cancelled(cancelled)
-        if path_change_signature(root / name, deny_writers=True) != signature:
-            raise StagedPayloadEvidenceChanged('Staged file changed after it was hashed')
-    if (_stage_root(stage) != root_state
-            or any(_fingerprint(_directory_info(path)) != info for path, info in directories.items())):
-        raise StagedPayloadEvidenceChanged('Staged directory changed while its files were checked')
-    if before_watch_sample is not None:
-        before_watch_sample()
-    # Sample the original watcher even when native file timestamps alias.
-    if evidence.watch is not None:
-        try:
-            unchanged = evidence.watch.current()
-        except OSError as error:
-            raise StagedPayloadEvidenceChanged('Could not check the staged payload change monitor') from error
-        if not unchanged:
-            raise StagedPayloadEvidenceChanged('Staged payload changed during final evidence verification')
+    # A mapped rewrite can leave both Windows timestamps and the watcher
+    # unchanged. Check every file's sequence and keep earlier files pinned
+    # through the last check, including the final approval callback.
+    with (ExitStack() if held is None else nullcontext(held)) as pins:
+        for name, signature in evidence.signatures.items():
+            _check_cancelled(cancelled)
+            if path_change_signature(root / name, download=True, held=pins) != signature:
+                raise StagedPayloadEvidenceChanged('Staged file changed after it was hashed')
+        if (_stage_root(stage) != root_state
+                or any(_fingerprint(_directory_info(path)) != info for path, info in directories.items())):
+            raise StagedPayloadEvidenceChanged('Staged directory changed while its files were checked')
+        if before_watch_sample is not None:
+            before_watch_sample()
+        if evidence.watch is not None:
+            _require_quiet_watch(evidence.watch)
+        if held is not None:
+            # The caller runs lock and permission checks with the leaves pinned.
+            # Sample the namespace again after them and before releasing any pin.
+            # A refusal in those checks must keep its original error.
+            def before_release(kind, error, traceback):
+                if kind is None:
+                    if evidence.watch is not None:
+                        _require_quiet_watch(evidence.watch)
+                    elif not _same_names(root, listed):
+                        raise StagedPayloadEvidenceChanged('Staged directory changed before activation')
+
+            held.push(before_release)
+
+
+def _require_quiet_watch(watch):
+    try:
+        unchanged = watch.current()
+    except OSError as error:
+        raise StagedPayloadEvidenceChanged('Could not check the staged payload change monitor') from error
+    if not unchanged:
+        raise StagedPayloadEvidenceChanged('Staged payload changed during final evidence verification')
 
 
 def _stage_payload(stage, cancelled):
@@ -333,26 +414,32 @@ def _stage_payload(stage, cancelled):
             watch = _TreeWatch(root, changes=_STAGED_TREE_CHANGES)
         except OSError as error:
             raise StagedPayloadEvidenceChanged('Could not monitor the staged payload during verification') from error
+    hashes, signatures = {}, {}
+    evidence = _StagedEvidence(root_state, listed, signatures, watch, ExitStack())
     try:
-        hashes, signatures = {}, {}
+        # Without a Windows change sequence, retain a read-only pin from
+        # inside the original protected read until the operation ends.
+        def remember(name, signature):
+            if os.name == 'nt' and signature[-1] is None:
+                if path_change_signature(root / name, download=True, held=evidence.pins) != signature:
+                    raise StagedPayloadEvidenceChanged('Could not retain the staged file identity')
+            signatures[name] = signature
+
         for name, info in files.items():
             _check_cancelled(cancelled)
             with _staged_stream(root / name, info) as (stream, signature):
                 hashes[name] = _read_digest(stream, info[2], cancelled)
-                signatures[name] = signature
+                remember(name, signature)
         if native_metadata is not None:
             _check_cancelled(cancelled)
             name, info = native_metadata
             with _staged_stream(root / name, info) as (_, signature):
-                signatures[name] = signature
-        # Evidence owns the watcher through worker delivery and activation.
-        # Reopening it after hashing or on the GUI thread would miss earlier edits.
-        evidence = _StagedEvidence(root_state, listed, signatures, watch)
-        _confirm_staged_evidence(root, evidence, cancelled)
+                remember(name, signature)
+        _confirm_staged_evidence(root, evidence, cancelled, initial=True)
+        _check_cancelled(cancelled)
         return (entries, hashes, total, identity), evidence
     except BaseException:
-        if watch is not None:
-            watch.close()
+        evidence.close()
         raise
 
 
@@ -362,26 +449,16 @@ def _proof(entries, hashes, total, identity):
     return {'payload_sha256': digest, 'file_count': len(hashes), 'bytes': total, 'stage_identity': identity}
 
 
-def capture_staged_payload(archive, archive_identity, stage, cancelled=None):
-    """Return a JSON proof only after exact source-to-stage comparison."""
-    proof, evidence = capture_staged_payload_with_evidence(archive, archive_identity, stage, cancelled)
-    evidence.close()
-    return proof
-
-
-def capture_staged_payload_with_evidence(archive, archive_identity, stage, cancelled=None):
-    """Return proof for the checkpoint and file evidence for the live activation."""
+def capture_staged_payload_with_evidence(archive, archive_identity, stage, cancelled=None, *, source_pinned=False):
+    """Return checkpoint proof and live evidence after comparing every ZIP member."""
     _check_cancelled(cancelled)
-    source = _zip_payload(archive_path(str(archive)), archive_identity, cancelled)
+    source = _zip_payload(archive_path(str(archive)), archive_identity, cancelled, source_pinned=source_pinned)
     staged, evidence = _stage_payload(stage, cancelled)
     if staged[:3] != source:
         evidence.close()
-        source_hashes, staged_hashes = source[1], staged[1]
-        if source_hashes.keys() == staged_hashes.keys() and source_hashes != staged_hashes:
-            raise StagedPayloadMismatch(STAGED_PAYLOAD_MISMATCH)
-        # Native installers can re-root a wrapped ZIP. Different paths alone
-        # leave the layout unproven and cannot establish corrupt file content.
-        raise ValueError(STAGED_PAYLOAD_MISMATCH)
+        # A remapped tree may be intentional, but it does not prove that the
+        # direct ZIP installed correctly. Keep it staged for manual review.
+        raise StagedPayloadMismatch(STAGED_PAYLOAD_MISMATCH)
     return _proof(*staged), evidence
 
 
@@ -404,6 +481,6 @@ def verify_staged_payload(stage, proof, cancelled=None):
     return evidence
 
 
-def confirm_staged_payload_current(stage, evidence, *, before_watch_sample=None):
+def confirm_staged_payload_current(stage, evidence, *, before_watch_sample=None, held=None):
     """Recheck delivered evidence without reopening the ZIP or reading payload bytes."""
-    _confirm_staged_evidence(stage, evidence, before_watch_sample=before_watch_sample)
+    _confirm_staged_evidence(stage, evidence, before_watch_sample=before_watch_sample, held=held)

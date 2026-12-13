@@ -9,7 +9,7 @@ import time
 from unittest import mock
 from zipfile import ZipFile
 
-from mo2_codex_bridge import archive_worker
+from mo2_codex_bridge import archive_worker, managed_operations
 from mo2_codex_bridge.nexus_file_identity import open_windows_file, supports_archive_hash_reuse
 from test_operation_fixes import OperationFixture
 
@@ -52,6 +52,7 @@ class ArchiveWorkerTests(ArchiveWorkerFixture):
 
     def test_install_and_update_honor_approved_archive_checksum(self):
         self.new_specs = {name: dict(spec) for name, spec in self.registry['A'].items()}
+        self.write_fixture_archive()
         digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
         for (action, options), supplied in zip(self.checksum_actions(), (digest.upper(), digest)):
             with self.subTest(action=action):
@@ -227,6 +228,7 @@ class ArchiveWorkerTests(ArchiveWorkerFixture):
 
     def test_early_wait_return_still_uses_completed_post_install_result(self):
         self.new_specs = {name: dict(spec) for name, spec in self.registry['A'].items()}
+        self.write_fixture_archive()
 
         def wait_without_final_notification(done, timeout):
             self.assertTrue(self.wait_for_worker(done, timeout))
@@ -670,8 +672,60 @@ class ArchiveHandoffContinuityTests(ArchiveWorkerFixture):
                                          len(archive_bytes))
                         self.assertTrue(all(thread != get_ident() for _, thread, _ in hash_reads))
                         self.assertEqual(bool(staged_reads), update)
+                        if update:
+                            stage_bytes = sum(size for _, _, size in staged_reads)
+                            # Aside from the optional whole-file hash, exact stage
+                            # comparison still reads the stored ZIP member bytes.
+                            self.assertGreaterEqual(stage_bytes, len(payload))
+                            if reuse:
+                                self.assertLess(stage_bytes, 2 * len(archive_bytes))
+                            else:
+                                self.assertGreaterEqual(stage_bytes, len(archive_bytes) + len(payload))
                         self.assertEqual(received[-1], archive_bytes)
         self.assertEqual(len(received), 4)
+
+    def test_pinned_stage_source_denies_edits_until_proof_and_releases_before_activation(self):
+        self.require_ntfs_fixture()
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('options.ini', b'value=new\n')
+        original = self.archive.read_bytes()
+        twin = self.archive.with_name('replacement.zip')
+        twin.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        info = self.archive.stat()
+        os.utime(twin, ns=(info.st_atime_ns, info.st_mtime_ns))
+        real_run = self.ops.archive_verifier.run
+        real_plan = managed_operations._plan_update_activation
+        checked = []
+
+        def observe_stage(task, *args, **kwargs):
+            result = real_run(task, *args, **kwargs)
+            if getattr(task, 'func', task) is managed_operations.capture_staged_payload_with_evidence:
+                # The worker's own archive reader has finished. The longer
+                # pin still protects the exact source that was fully hashed.
+                with self.assertRaises(PermissionError):
+                    self.archive.write_bytes(twin.read_bytes())
+                with self.assertRaises(PermissionError):
+                    twin.replace(self.archive)
+                checked.append('source_pinned_during_stage_delivery')
+            return result
+
+        def observe_activation(*args, **kwargs):
+            fd = open_windows_file(self.archive, access=0x80000000, sharing=0)
+            os.close(fd)
+            checked.append('source_released_before_activation')
+            return real_plan(*args, **kwargs)
+
+        with (mock.patch.object(self.ops.archive_verifier, 'run', side_effect=observe_stage),
+              mock.patch.object(managed_operations, '_plan_update_activation', side_effect=observe_activation)):
+            result = self.change('update_archive', mod='B', name='Exact replacement',
+                                 archive=str(self.archive), activate_update=True)
+        self.assertEqual(checked, ['source_pinned_during_stage_delivery', 'source_released_before_activation'])
+        self.assertTrue(result['update_activated'])
+        self.assertEqual(result['archive_sha256'], hashlib.sha256(original).hexdigest())
+        self.assertTrue(self.ops.is_active('Exact replacement'))
+        self.assertFalse(self.ops.is_active('B'))
+        self.assertEqual(self.archive.read_bytes(), original)
+        self.assertEqual(self.archive.stat().st_mtime_ns, info.st_mtime_ns)
 
     def test_pin_denies_rewrite_and_swap_between_initial_hash_and_native_handoff(self):
         self.require_ntfs_fixture()

@@ -1,5 +1,6 @@
 """Validated native mod operations with verified saved state and recovery evidence."""
 from contextlib import contextmanager, ExitStack, nullcontext
+from functools import partial
 import json
 import re
 from pathlib import Path
@@ -10,17 +11,20 @@ from .archive_worker import (
 )
 from .common import contained_path, digest, safe_name, write_json
 from .mod_persistence import ModListPersistence
-from .persistence import PluginPersistence
+from .persistence import PluginPersistence, plugin_file_lines
+from .planned_profile_state import check_saved_plugins
 from .order_recovery import recovery_context, validate_plugin_state
 from .plugin_identity import plugin_filename_key, windows_name_key
-from .profile_usage import capture_removal_scope
+from .plugin_order_locks import check_lock_plan, verify_retained_locks
+from .profile_usage import capture_removal_scope, observe_removal_scope, pin_saved_lists
 from .prospective_plugins import (
-    comparison_mods, native_relationship_order, plan_activation, provider_identity, read_headers,
+    ProviderIndex, comparison_mods, native_relationship_order, plan_activation, provider_identity, read_headers,
     verify_activation, verify_activation_providers,
 )
-from .removal_target import observe_removal_target, validate_removal_target
+from .removal_target import observe_empty_separator, observe_removal_target, validate_removal_target
 from .staged_payload import (
-    StagedPayloadEvidenceChanged, StagedPayloadMismatch, capture_staged_payload_with_evidence,
+    StagedPayloadEvidenceChanged, StagedPayloadMismatch, StagedPayloadUnsupportedLayout,
+    capture_staged_payload_with_evidence,
     confirm_staged_payload_current, staged_directory_identity,
 )
 from .staged_recovery import STAGED_STATE_PROOF_VERSION, stage_payload_warnings, stage_state_digest, staged_profile_hashes
@@ -36,6 +40,10 @@ class _Change:
         self.context = recovery_context(self.before)
         self.progress = {'stage':'preflight', 'action':action,
                          'changes_may_have_occurred':False, 'completed_steps':[]}
+        self.plugin_locks = {}
+        self.activation_providers = None
+        self.saved_plugins = self.before['plugins']
+        self.initial_files = None
         self.metadata_aliases = []
         baseline = self.before if comparison_snapshot is None else comparison_snapshot
         self.comparison_before = {**baseline,'mods':comparison_mods(ops,baseline['mods'],self.metadata_aliases)}
@@ -47,6 +55,8 @@ class _Change:
 
     def __exit__(self, kind, error, traceback):
         if error is not None:
+            if self.activation_providers is not None:
+                self._observe_activation()
             nested = getattr(error, 'recovery_details', None)
             if isinstance(nested, dict):
                 self.progress['nested_failure'] = nested
@@ -55,6 +65,24 @@ class _Change:
             error.recovery_details = {**self.progress, 'backup_id':self.backup.name,
                 'automatic_rollback_attempted':False}
         return False
+
+    def _observe_activation(self):
+        # A setter can take effect even if it or a later postcheck fails.
+        # Record live observations only. Never infer them from completed steps.
+        observed = {}
+        for role, name in self.activation_providers.items():
+            active = None
+            try:
+                self.guard_context()
+                if self.ops.mod(name).name() == name:
+                    active = self.ops.is_active(name)
+            except Exception:
+                pass  # Keep the original error and explicitly report unknown.
+            observed[role] = {'name': name, 'active': active}
+        self.progress['observed_activation'] = observed
+        self.progress['rollback_skipped_reason'] = (
+            'Rollback after native activation could overwrite plugin choices or order. '
+            'Inspect both providers and saved lists before retrying.')
 
     def guard_context(self):
         """Read only stable organizer identity during native cache transitions.
@@ -74,6 +102,14 @@ class _Change:
             raise RuntimeError('A game or MO2 tool is running; no further native setters applied')
         return current
 
+    def refresh_archive(self):
+        # A setter has just run. Check the context and policy before refreshing,
+        # then read the complete models once MO2 has rebuilt them.
+        self.guard_context()
+        self.ops.check_write_policy()
+        self.ops.refresh()
+        return self.guard()
+
     def guard(self, *, unchanged=False):
         current = self.ops.snapshot()
         if recovery_context(current) != self.context:
@@ -86,6 +122,49 @@ class _Change:
             self.ops.check_write_policy()
         return current
 
+    def confirm_profile(self, check_saved_profile):
+        self.initial_files = check_saved_profile()
+
+    def require_plugin_save(self, plugins, before_reorder=None):
+        # A refresh or a Qt wait may have let another writer change the
+        # saved choices. Accept a complete native generation only. The disk
+        # can still reflect the last verified list, the refresh order before
+        # a planned insertion, or the intended result.
+        names = ('plugins.txt', 'loadorder.txt')
+        with pin_saved_lists(Path(self.before['profile_path']) / name for name in names):
+            files = self.ops._read_routine_profile_files(self.before, names)
+            # Reuse preflight proof only for the first signal. It may
+            # include inactive, unavailable rows from an earlier native save.
+            if self.initial_files and all(files[name] == self.initial_files[name] for name in names):
+                return
+            expected = [plugins]
+            if before_reorder is not None:
+                expected.append(before_reorder['plugins'])
+            if self.saved_plugins != plugins:
+                expected.append(self.saved_plugins)
+            for rows in expected:
+                try:
+                    check_saved_plugins(self.ops.o, files, rows)
+                except ValueError as error:
+                    reason = str(error)
+                else:
+                    return
+            # MO2 may save an old provider's removed plugins as explicitly
+            # inactive before dropping them. Never use this exception for
+            # an unknown row or an introduced plugin with a newer choice.
+            current = {plugin_filename_key(row['name']) for row in plugins}
+            removed = {plugin_filename_key(row['name']) for row in self.saved_plugins} - current
+            if removed:
+                extra = set(map(plugin_filename_key, plugin_file_lines(files['loadorder.txt']))) - current
+                if extra and extra <= removed:
+                    try:
+                        check_saved_plugins(self.ops.o, files, plugins, allow_inactive_unavailable=True)
+                    except ValueError as error:
+                        reason = str(error)
+                    else:
+                        return
+            raise RuntimeError('Saved plugin choices changed before the save signal: ' + reason)
+
     def step(self, stage, *, mutating=False):
         self.progress['stage'] = stage
         if mutating:
@@ -94,6 +173,13 @@ class _Change:
 
     def completed(self, **value):
         self.progress['completed_steps'].append(value)
+
+    def retain_locks(self, locks):
+        verify_retained_locks(self.ops, self.plugin_locks, now=locks)
+        self.plugin_locks = locks
+
+    def check_activation(self, current, *plans):
+        self.retain_locks(check_activation_locks(self.ops, current, *plans))
 
 
 def _fields(params, allowed):
@@ -139,11 +225,18 @@ def _same_archive(ops, path, expected):
         raise ValueError('Archive changed since preflight; inspect before retrying')
 
 
-def _verify_source_after_install(change, archive, expected, revision):
+def _verify_source_after_install(change, archive, expected, revision, *, stage_source_pin=None):
     """Recheck the original source before moving or enabling the staged mod."""
     ops = change.ops
     change.step('verify-installed-archive')
+    pinned = None
     try:
+        if stage_source_pin is not None:
+            # The installer has returned. Keep the approved source pinned
+            # from before this full hash until staged comparison is complete.
+            pinned = stage_source_pin.enter_context(pin_install_archive(archive))
+            if pinned is not None:
+                require_matching_archive_identity(pinned, expected)
         actual = _archive_hash(ops, archive, retry_interrupted=True)
     except ArchiveVerificationError as error:
         error.bridge_failure = {'reason': error.reason}
@@ -168,6 +261,7 @@ def _verify_source_after_install(change, archive, expected, revision):
     except (OSError, ValueError) as error:
         error.bridge_failure = {'reason': 'source_archive_identity_unverified'}
         raise
+    return pinned is not None
 
 
 def _approved_archive_state(change, params):
@@ -205,6 +299,7 @@ def _install_plan(ops, params):
 
 def _facts(items, *, skip=(), permit_active=(), provider_mods=None, resolver=None):
     skip, permit = set(map(windows_name_key, skip)), set(map(windows_name_key, permit_active))
+    providers = ProviderIndex(provider_mods) if provider_mods is not None else None
     result = []
     for item in sorted(items, key=lambda value:value['priority']):
         key = windows_name_key(item['name'])
@@ -213,8 +308,8 @@ def _facts(items, *, skip=(), permit_active=(), provider_mods=None, resolver=Non
         row = {key:value for key,value in item.items() if key not in {'priority','display_name','version','latest_known_version','nexus_id','load_order'}}
         if key in permit:
             row.pop('active', None)
-        if provider_mods is not None:
-            row.update(provider_identity(item,provider_mods,resolver))
+        if providers is not None:
+            row.update(provider_identity(item, providers, resolver))
         result.append(row)
     return result
 
@@ -238,7 +333,7 @@ def _mod_snapshot(current, name):
     return found[0]
 
 
-def _save_plugins(change):
+def _save_plugins(change, *, before_reorder=None):
     current = change.guard()
     order = [item['name'] for item in sorted(current['plugins'], key=lambda value:value['priority'])]
     states = {item['name']:item['active'] for item in current['plugins']}
@@ -246,13 +341,27 @@ def _save_plugins(change):
     validate_plugin_state(current['plugins'], order, states, primary, order)
     commit = PluginPersistence(change.ops.o, change.ops.m, change.ops.wait_until)
     change.step('verify-plugin-save')
-    result = commit.commit(order, states, before_write=change.guard)
-    change.guard()
+
+    def before_write():
+        if change.guard()['plugins'] != current['plugins']:
+            raise RuntimeError('Live plugins changed before the save signal')
+        if before_reorder is not None:
+            # setLoadOrder changes priorities but the save signal refreshes
+            # active indexes. Late locks still refer to the pre-setter view.
+            change.retain_locks(check_lock_plan(change.ops, before_reorder, order, states))
+        change.require_plugin_save(current['plugins'], before_reorder)
+
+    # Advance only after both files and the live indexes have been verified.
+    result = commit.commit(order, states, before_write=before_write)
+    change.saved_plugins = current['plugins']
+    change.initial_files = None
     return result
 
 
 def _move(change, name, priority):
-    change.guard()
+    current = change.guard()
+    if change.progress['action'] != 'create_separator' and _mod_snapshot(current, name)['active']:
+        raise RuntimeError('Staged mod unexpectedly active before priority change')
     change.step('set-new-mod-priority', mutating=True)
     actual = change.ops.move_mod(name, priority)
     if actual != priority:
@@ -294,19 +403,87 @@ def create_separator(ops, params, backup):
         return {'name':name, 'priority':observed['priority'], 'separator':True, **persistence}
 
 
+def remove_empty_separator(ops, params, backup):
+    with _Change(ops, backup, 'remove_empty_separator') as change:
+        _fields(params, {'mod'})
+        if params.get('expected_revision') != change.before['revision']:
+            raise ValueError('MO2 state changed before separator removal')
+        name = params['mod']
+        mod = ops.mod(name, writable=True)
+        root = Path(mod.absolutePath())
+        if (not mod.isSeparator() or mod.name() != name or root.name != name
+                or root.parent != Path(ops.o.modsPath())):
+            raise ValueError('Only exact empty separators can be removed through this tool')
+        saved = ModListPersistence(ops.o, ops.wait_until)
+        before = change.before
+        files, _ = ops._prepare_routine_profile_files(
+            before, backup, ('modlist.txt',),
+            lambda files: ops._verify_saved_mod_baseline(before, before['mods'], files))
+        mods = ops.o.modList()
+        with observe_empty_separator(root):
+            ops._require_routine_profile_files(before, files)
+            mod = ops.mod(name, writable=True)
+            if not mod.isSeparator() or mod.name() != name or Path(mod.absolutePath()) != root:
+                raise ValueError('Separator identity changed before removal')
+            ops.check_write_policy()
+            change.guard_context()
+        change.step('native-remove')
+        change.progress['changes_may_have_occurred'] = True
+        removed = mods.removeMod(mod)
+        change.completed(native_remove_returned=bool(removed), mod=name)
+        change.guard_context()
+        change.step('refresh-after-native-remove')
+        ops.refresh()
+        if not removed:
+            raise RuntimeError('MO2 did not confirm separator removal; inspect the folder and saved state')
+        change.step('verify-removed-mod-save')
+        planned = _facts(change.comparison_before['mods'], skip=(name,))
+
+        def check():
+            current = change.guard()
+            _require_absent(root)
+            if _facts(comparison_mods(ops, current['mods'])) != planned:
+                raise RuntimeError('Separator removal or surviving mod state was not confirmed')
+            return current
+
+        persistence = saved.verify(check()['mods'], check)
+        return {'removed': True, 'name': name, **persistence}
+
+
 def _unchanged_plugins(change, current):
     if _facts(current['plugins'],provider_mods=comparison_mods(change.ops,current['mods']),resolver=change.ops.o.resolvePath) != _facts(change.comparison_before['plugins'],provider_mods=change.comparison_before['mods'],resolver=change.ops.o.resolvePath):
         raise RuntimeError('Existing plugin identity, state or relative order changed during archive staging')
 
 
-def _commit_activation_order(change, activation, *, permit_active=()):
+def check_activation_locks(ops, current, *plans):
+    """Prove every proposed active order, including both providers together.
+
+    Newly visible plugins have no guaranteed enabled default. Keep None until
+    MO2 has exposed their actual state. Plans use Windows filename keys.
+    """
+    observed = {plugin_filename_key(row['name']): row['active'] for row in current['plugins']}
+    projections = []
+    for plan in plans:
+        if plan is None:
+            continue
+        states = {key: item['active'] if item['active'] is not None else observed.get(key)
+                  for key, item in plan['expected'].items()}
+        projection = plan['order'], states
+        # A provider change often has identical intermediate and final orders.
+        if projection not in projections:
+            projections.append(projection)
+    if not projections:
+        return {}
+    return check_lock_plan(ops, current, *projections[0], *projections[1:])
+
+
+def _commit_activation_order(change, activation, current, *, permit_active=()):
     """Complete a preplanned insertion after MO2's native master repair.
 
     Verify all non-order facts first, then bind the corrective setter to that
     exact observed revision. Later user/callback work is never rolled back.
     """
     ops = change.ops
-    current = change.guard()
     _existing_preserved(change,current,activation['new_mod'],permit_active=permit_active)
     if not activation['introduced']:
         verify_activation(ops,activation,current)
@@ -334,23 +511,35 @@ def _commit_activation_order(change, activation, *, permit_active=()):
     # Header files are outside snapshot revision; verify them independently.
     if read_headers(ops,activation['new_mod']) != activation['headers']:
         raise RuntimeError('New plugin headers changed before planned insertion commit')
-    if change.guard()['revision'] != revision:
+    current = change.guard()
+    if current['revision'] != revision:
         raise RuntimeError('MO2 state changed before planned insertion commit; no order setter applied')
+    change.check_activation(current, activation)
     change.step('commit-planned-plugin-insertion',mutating=True)
     ops.o.pluginList().setLoadOrder(order)
     change.completed(plugin_order=order)
     verify_activation(ops,activation,change.guard())
-    _save_plugins(change)
+    _save_plugins(change, before_reorder=current)
     verify_activation(ops,activation,change.guard())
 
 
-def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoint=None):
+def _after_plugin_save(saved, check):
+    # The plugin commit can pump events after modlist.txt first matched.
+    # Compare against the same snapshot that passed the operation checks.
+    current = check()
+    matches, reason = saved.saved_matches(saved.read_saved_bytes(), current['mods'])
+    if not matches:
+        raise RuntimeError('Saved mod order changed after plugin verification: ' + reason)
+    return current
+
+
+def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoint=None, stage_source_pin=None):
     ops = change.ops
     saved = ModListPersistence(ops.o, ops.wait_until)
     PluginPersistence(ops.o, ops.m, ops.wait_until)
-    change.guard(unchanged=True)
     archive, proof = plan['archive'], plan['archive_identity']
     if release_source_pin is None:
+        change.guard(unchanged=True)
         _same_archive(ops, archive, proof)
     change.guard(unchanged=True)
     _new_name(ops, plan['name'])
@@ -359,7 +548,7 @@ def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoin
     change.guard(unchanged=True)
     installer = getattr(ops, 'archive_installer', nullcontext)
     with installer():
-        check_saved_profile()
+        change.confirm_profile(check_saved_profile)
         verify_archive_identity(archive, proof)
         if release_source_pin is not None:
             # Native MO2 receives the path with its original sharing behavior.
@@ -371,7 +560,7 @@ def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoin
         if current['revision'] != change.before['revision']:
             raise RuntimeError('Installer returned no mod after changing state; inspect before retrying')
         return {'installed':False,'changes_may_have_occurred':True,
-                'reason':'Installer returned no mod; no visible model change, but partial files cannot be ruled out'}
+                'reason':'Installer returned no mod; no visible model change, but partial files cannot be ruled out'}, False
     installed_name = created.name()
     change.progress['staged_mod'] = {'name': installed_name}
     change.completed(installed=installed_name)
@@ -380,9 +569,7 @@ def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoin
     if checkpoint is not None:
         _write_update_checkpoint(change, checkpoint, 'staged', replacement={
             'name': installed_name, 'path': str(created.absolutePath()), 'active': None, 'priority': None})
-    change.guard()
-    ops.refresh()
-    current = change.guard()
+    current = change.refresh_archive()
     _existing_preserved(change,current,installed_name)
     # MO2 core creates regular mods disabled. Third-party installed callbacks may
     # enable one: report that partial outcome, never pretend proof preceded it.
@@ -391,7 +578,8 @@ def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoin
     if staged_active:
         raise RuntimeError('Native installer unexpectedly enabled the new mod before activation preflight')
     _unchanged_plugins(change,current)
-    _verify_source_after_install(change, archive, proof, current['revision'])
+    source_pinned = _verify_source_after_install(change, archive, proof, current['revision'],
+                                                stage_source_pin=stage_source_pin)
     activation = None
     if plan['active'] is True:
         headers = read_headers(ops,installed_name)
@@ -399,6 +587,8 @@ def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoin
         staged = {**staged,'mods':comparison_mods(ops,staged['mods'])}
         activation = plan_activation(ops,change.comparison_before,staged,installed_name,headers,target_priority=plan['priority'])
     if plan['priority'] is not None:
+        if activation is not None:
+            change.check_activation(staged, activation)
         _move(change,installed_name,plan['priority'])
         _unchanged_plugins(change,change.guard())
     if activation is not None:
@@ -407,12 +597,11 @@ def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoin
         if read_headers(ops,installed_name)!=headers:
             raise ValueError('New plugin headers changed before activation')
         verify_activation_providers(ops,current,activation['provider_keys'])
+        change.check_activation(current, activation)
         change.step('set-new-mod-active',mutating=True)
         ops.o.modList().setActive(installed_name,True)
         change.completed(mod=installed_name,active=True)
-        change.guard()
-        ops.refresh()
-        _commit_activation_order(change,activation)
+        _commit_activation_order(change, activation, change.refresh_archive())
     def check():
         current = change.guard()
         _existing_preserved(change,current,installed_name)
@@ -425,23 +614,26 @@ def _install(change, plan, *, check_saved_profile, release_source_pin, checkpoin
             _unchanged_plugins(change,current)
         else:
             verify_activation(ops,activation,current)
-    check()
+        return current
+    current = check()
     change.step('verify-mod-save')
-    persistence = saved.verify(change.guard()['mods'],check)
+    persistence = saved.verify(current['mods'],check)
     plugin_save = _save_plugins(change)
-    check()
-    observed = _mod_snapshot(change.guard(),installed_name)
+    current = _after_plugin_save(saved, check)
+    observed = _mod_snapshot(current,installed_name)
+    verify_retained_locks(ops, change.plugin_locks)
     return {'installed':True,'name':observed['name'],'active':observed['active'],
             'priority':observed['priority'],'archive_sha256':plan['archive_identity']['sha256'],
-            **persistence,**plugin_save,'verified_files':plugin_save['verified_files']+['modlist.txt']}
+            **persistence,**plugin_save,'verified_files':plugin_save['verified_files']+['modlist.txt']}, source_pinned
 
 
 def install_archive(ops, params, backup, *, check_saved_profile):
     with _Change(ops, backup, 'install_archive') as change:
         _approved_archive_state(change, params)
         with _install_plan(ops, params) as (plan, release_source_pin):
-            return _install(change, plan, check_saved_profile=check_saved_profile,
-                            release_source_pin=release_source_pin)
+            result, _ = _install(change, plan, check_saved_profile=check_saved_profile,
+                                 release_source_pin=release_source_pin)
+            return result
 
 
 def _update_mod_record(row):
@@ -454,7 +646,7 @@ def _write_update_checkpoint(change, checkpoint, phase, **fields):
     checkpoint.update(data)
 
 
-def _capture_update_checkpoint(change, checkpoint, plan, current):
+def _capture_update_checkpoint(change, checkpoint, plan, current, *, stage_resources, source_pinned=False):
     replacement = _update_mod_record(_mod_snapshot(current, plan['name']))
     original = _mod_snapshot(current, checkpoint['original']['name'])
     reason = None
@@ -462,35 +654,36 @@ def _capture_update_checkpoint(change, checkpoint, plan, current):
     verification_failure = None
     original_path = Path(checkpoint['original']['path'])
     intended_path = Path(change.before['paths']['mods']) / plan['name']
-    if not original['active'] or Path(original['path']) != original_path:
-        reason = 'The original mod is not active at its recorded path'
+    change.step('verify-staged-payload')
+    if original['active'] != checkpoint['original']['active'] or Path(original['path']) != original_path:
+        verification_failure = ValueError('The original mod no longer matches its recorded path or activation')
     elif replacement['active'] or Path(replacement['path']) != intended_path:
-        reason = 'The staged replacement is not disabled at its expected path'
+        verification_failure = ValueError('The staged replacement is not disabled at its expected path')
     elif plan['archive'].suffix.casefold() != '.zip':
         reason = 'Automatic stage verification requires a simple ZIP'
     else:
-        change.step('verify-staged-payload')
         try:
             if staged_directory_identity(original_path) != checkpoint['original_identity']:
                 raise ValueError('The original mod directory changed since preflight')
             profile_hashes = staged_profile_hashes(current)
+            capture = capture_staged_payload_with_evidence
+            if source_pinned:
+                capture = partial(capture, source_pinned=True)
             proof, evidence = change.ops.archive_verifier.run(
-                capture_staged_payload_with_evidence, plan['archive'], plan['archive_identity'], intended_path)
-        except (StagedPayloadEvidenceChanged, StagedPayloadMismatch) as error:
-            verification_failure = error
+                capture, plan['archive'], plan['archive_identity'], intended_path, retry_interrupted=True)
+            stage_resources.callback(evidence.close)
+        except StagedPayloadUnsupportedLayout as error:
             reason = str(error)
-        except OSError:
-            reason = 'A source, staged file, or saved profile list could not be read'
-        except (ValueError, RuntimeError) as error:
-            reason = str(error)[:240] or 'The archive and staged files could not be matched'
+        except (OSError, ValueError, RuntimeError) as error:
+            verification_failure = error
     if change.guard()['revision'] != current['revision']:
         raise RuntimeError('MO2 state changed during staged payload verification; inspect the original job')
     if proof is not None:
         if staged_profile_hashes(current) != profile_hashes:
             raise RuntimeError('Saved profile files changed during staged payload verification; inspect the original job')
 
-        def recheck_payload():
-            confirm_staged_payload_current(intended_path, evidence)
+        def recheck_payload(*, held=None):
+            confirm_staged_payload_current(intended_path, evidence, held=held)
 
         change.step('recheck-staged-payload-after-verification')
         recheck_payload()
@@ -500,8 +693,25 @@ def _capture_update_checkpoint(change, checkpoint, plan, current):
                                  state_proof_version=STAGED_STATE_PROOF_VERSION,
                                  saved_profile_hashes=profile_hashes)
         return recheck_payload
-    _write_update_checkpoint(change, checkpoint, 'staged', replacement=replacement, proof_reason=reason)
-    if verification_failure is not None and checkpoint['activate_update']:
+    if verification_failure is None:
+        _write_update_checkpoint(change, checkpoint, 'staged', replacement=replacement, proof_reason=reason)
+        return None
+
+    error_code = 'staged_payload_verification_failed'
+    reason = str(verification_failure)[:240] or 'The archive and staged files could not be matched'
+    if isinstance(verification_failure, OSError):
+        error_code = 'staged_payload_read_failed'
+        reason = 'A source, staged file, or saved profile list could not be read'
+    elif isinstance(verification_failure, ArchiveVerificationError):
+        error_code = verification_failure.reason
+    elif isinstance(verification_failure, StagedPayloadMismatch):
+        error_code = 'staged_payload_mismatch'
+    elif isinstance(verification_failure, StagedPayloadEvidenceChanged):
+        error_code = 'staged_payload_evidence_changed'
+    _write_update_checkpoint(change, checkpoint, 'staged', replacement=replacement,
+                             proof_reason=reason, proof_failure=error_code)
+    if checkpoint['activate_update']:
+        verification_failure.bridge_failure = {'reason': error_code, 'message': reason}
         raise verification_failure
     return None
 
@@ -543,20 +753,23 @@ def _apply_update_activation(change, name, original, activation, intermediate, h
     if staged['active'] or staged['priority'] != original['priority']:
         raise RuntimeError('Staged replacement activation or priority changed before enabling it')
     verify_activation_providers(ops, current, activation['provider_keys'])
+    change.activation_providers = {'original': old_name, 'replacement': name}
     # Keep an original provider visible until the replacement is enabled.
     # A no-provider gap makes MO2 forget disabled optional states.
-    if recheck_payload is not None:
-        change.step('recheck-staged-payload-before-enabling-replacement')
-        recheck_payload()
-    change.step('activate-updated-version-beside-previous', mutating=True)
+    # Keep verified leaves protected through the final lock and policy
+    # checks. Release them before handing control to MO2.
+    with ExitStack() as pins:
+        if recheck_payload is not None:
+            change.step('recheck-staged-payload-before-enabling-replacement')
+            recheck_payload(held=pins)
+        change.check_activation(current, intermediate, activation)
+        change.step('activate-updated-version-beside-previous', mutating=True)
     ops.o.modList().setActive(name, True)
     change.completed(mod=name, active=True, previous_still_active=True)
-    change.guard()
-    ops.refresh()
-    current = change.guard()
+    current = change.refresh_archive()
     if not _mod_snapshot(current, name)['active']:
         raise RuntimeError('MO2 did not enable the replacement; previous version remains enabled')
-    _commit_activation_order(change, intermediate)
+    _commit_activation_order(change, intermediate, current)
     _save_plugins(change)
     current = change.guard()
     _existing_preserved(change, current, name)
@@ -571,24 +784,15 @@ def _apply_update_activation(change, name, original, activation, intermediate, h
         raise RuntimeError('Replacement activation or priority changed before previous version deactivation')
     extra_provider_keys = sorted(set(activation['provider_keys']) - set(intermediate['provider_keys']))
     verify_activation_providers(ops, current, extra_provider_keys)
-    if recheck_payload is not None:
-        change.step('recheck-staged-payload-before-disabling-original')
-        try:
-            recheck_payload()
-        except (OSError, ValueError, RuntimeError):
-            change.progress['observed_activation'] = {
-                'original': {'name': old_name, 'active': _mod_snapshot(current, old_name)['active']},
-                'replacement': {'name': name, 'active': staged['active']},
-            }
-            change.progress['rollback_skipped_reason'] = (
-                'Disabling the replacement could rewrite plugin choices or order after native activation')
-            raise
-    change.step('disable-previous-version', mutating=True)
+    with ExitStack() as pins:
+        if recheck_payload is not None:
+            change.step('recheck-staged-payload-before-disabling-original')
+            recheck_payload(held=pins)
+        change.check_activation(current, activation)
+        change.step('disable-previous-version', mutating=True)
     ops.o.modList().setActive(old_name, False)
     change.completed(mod=old_name, active=False)
-    change.guard()
-    ops.refresh()
-    _commit_activation_order(change, activation, permit_active=(old_name,))
+    _commit_activation_order(change, activation, change.refresh_archive(), permit_active=(old_name,))
 
 
 def _verify_update_result(change, name, original, activate, activation, saved):
@@ -611,18 +815,16 @@ def _verify_update_result(change, name, original, activate, activation, saved):
             _unchanged_plugins(change, current)
         else:
             verify_activation(change.ops, activation, current)
+        return current
 
-    check()
+    current = check()
     change.step('verify-update-mod-save')
-    mod_save = saved.verify(change.guard()['mods'], check)
+    mod_save = saved.verify(current['mods'], check)
     plugin_save = _save_plugins(change)
-    check()
-    current = change.guard()
-    matches, reason = saved.saved_matches(saved.read_saved_bytes(), current['mods'])
-    if not matches:
-        raise RuntimeError('Saved mod order changed after plugin verification: ' + reason)
+    current = _after_plugin_save(saved, check)
     previous = _mod_snapshot(current, old_name)
     updated = _mod_snapshot(current, name)
+    verify_retained_locks(change.ops, change.plugin_locks)
     return {'active': updated['active'], 'priority': updated['priority'],
             'previous_mod': old_name, 'previous_mod_preserved': True,
             'previous_mod_active': previous['active'], 'previous_mod_priority': previous['priority'],
@@ -633,7 +835,8 @@ def _verify_update_result(change, name, original, activate, activation, saved):
 
 
 def update_archive(ops, params, backup, *, check_saved_profile, backup_revision):
-    with _Change(ops,backup,'update_archive') as change:
+    with (_Change(ops, backup, 'update_archive') as change,
+          ExitStack() as stage_source_pin, ExitStack() as stage_resources):
         _approved_archive_state(change, params)
         _fields(params, _ARCHIVE_OPTIONS | {'mod', 'activate_update'})
         _boolean(params,'activate_update')
@@ -662,18 +865,23 @@ def update_archive(ops, params, backup, *, check_saved_profile, backup_revision)
             }
             change.guard(unchanged=True)
             _write_update_checkpoint(change, checkpoint, 'intent')
-            result = _install(change, plan, checkpoint=checkpoint, check_saved_profile=check_saved_profile,
-                              release_source_pin=release_source_pin)
+            can_reuse_source_hash = release_source_pin is not None and plan['archive'].suffix.casefold() == '.zip'
+            result, source_pinned = _install(
+                change, plan, checkpoint=checkpoint, check_saved_profile=check_saved_profile,
+                release_source_pin=release_source_pin,
+                stage_source_pin=stage_source_pin if can_reuse_source_hash else None)
         if not result['installed']:
             return result
         saved=ModListPersistence(ops.o,ops.wait_until)
         activation=None
         if activate:
-            recheck_payload = _capture_update_checkpoint(change, checkpoint, plan, change.guard())
+            recheck_payload = _capture_update_checkpoint(change, checkpoint, plan, change.guard(),
+                                                         stage_resources=stage_resources, source_pinned=source_pinned)
+            stage_source_pin.close()
             # Prove the intended headers before even moving the staged entry.
             # Its future priority is modeled while original providers stay active.
             activation, intermediate, headers = _plan_update_activation(change, result['name'], old_record)
-            change.guard()
+            change.check_activation(change.guard(), intermediate, activation)
             _write_update_checkpoint(change, checkpoint, 'activation_started')
             _apply_update_activation(change, result['name'], old_record, activation, intermediate, headers,
                                      recheck_payload=recheck_payload)
@@ -684,16 +892,18 @@ def update_archive(ops, params, backup, *, check_saved_profile, backup_revision)
                 recheck_payload()
             _write_update_checkpoint(change, checkpoint, 'completed')
         else:
-            _capture_update_checkpoint(change, checkpoint, plan, change.guard())
+            _capture_update_checkpoint(change, checkpoint, plan, change.guard(),
+                                       stage_resources=stage_resources, source_pinned=source_pinned)
         return {**result, **verified, **stage_payload_warnings(checkpoint)}
 
 
 def _removal_plan(change, name):
     before = change.comparison_before
+    providers = ProviderIndex(before['mods'])
     primary = set(map(plugin_filename_key, change.ops.o.managedGame().primaryPlugins()))
     removed = set()
     for plugin in before['plugins']:
-        if provider_identity(plugin,before['mods'],change.ops.o.resolvePath)['origin'] != windows_name_key(name):
+        if provider_identity(plugin, providers, change.ops.o.resolvePath)['origin'] != windows_name_key(name):
             continue
         origins = change.ops.o.getFileOrigins(plugin['name'])
         if not isinstance(origins,(list,tuple)) or set(map(windows_name_key, origins)) != {windows_name_key(name)}:
@@ -708,8 +918,52 @@ def _removal_plan(change, name):
     if not any(item['name'].casefold().endswith('.esp') and not item['master']
                and plugin_filename_key(item['name']) not in primary for item in surviving):
         raise ValueError('No surviving ordinary ESP is available to verify native saved plugin lists')
+    if removed:
+        change.plugin_locks = check_lock_plan(change.ops, change.before, order, states)
     return {'mods':_facts(before['mods'],skip=(name,)), 'plugins':_facts(surviving,provider_mods=before['mods'],resolver=change.ops.o.resolvePath),
             'order':order,'states':states,'removed_plugins':sorted(removed)}
+
+
+def _require_absent(root):
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return
+    raise RuntimeError('Removed mod folder is still present')
+
+
+def _check_removal_providers(ops, current, plan, root, evidence):
+    # Native plugin origins can lag the directory index. The worker already
+    # inventoried the target. Query the VFS only for affected visible plugins.
+    keys = getattr(evidence, 'root_plugins', None)
+    if keys is None:
+        raise ValueError('Removal target verification did not return matching evidence')
+    dropping = set(plan['removed_plugins'])
+    if not dropping <= keys:
+        raise ValueError('A planned plugin is missing from the removal target')
+    if not keys:
+        return
+    target = windows_name_key(root.name)
+    unmatched = set(keys)
+    for plugin in current['plugins']:
+        name = plugin['name']
+        key = plugin_filename_key(name)
+        if key not in keys:
+            continue
+        unmatched.discard(key)
+        origins = ops.o.getFileOrigins(name)
+        path = ops.o.resolvePath(name)
+        if (not isinstance(origins, (list, tuple)) or not origins
+                or not all(isinstance(value, str) and value for value in origins)
+                or not isinstance(path, str) or not Path(path).is_absolute()):
+            raise ValueError('Unverified removal provider: ' + name)
+        indexed = windows_name_key(origins[0]) == target
+        if indexed != (Path(path) == root / name) or indexed != (key in dropping):
+            raise ValueError('Removal winner changed before native removal: ' + name)
+        if indexed and set(map(windows_name_key, origins)) != {target}:
+            raise ValueError('Alternate plugin providers prevent safe removal: ' + name)
+    if unmatched and ops.is_active(root.name):
+        raise ValueError('An enabled removal target contains plugins missing from the current model')
 
 
 def remove_mod(ops, params, backup, *, check_saved_profile):
@@ -740,19 +994,19 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
         report('validating-removal-target')
         with observe_removal_target(root, identity) as verify_current:
             evidence = ops.archive_verifier.run(validate_removal_target, root, identity)
-            change.guard(unchanged=True)
-            check_saved_profile()
-            change.guard_context()
-            current_scope = capture_removal_scope(ops, name)
-            if current_scope != scope:
-                raise ValueError('Removal scope changed before native removal; review mod_profile_usage again')
-            mod = ops.mod(name, writable=True)
-            if mod.name() != name or Path(mod.absolutePath()) != root or mod.isSeparator():
-                raise ValueError('Removal target changed before native removal')
-            mods = ops.o.modList()
-            report('removing-mod')
-            change.step('native-remove')
-            ops.check_removal_policy()
+            current = change.guard(unchanged=True)
+            with observe_removal_scope(ops, scope, partial(change.confirm_profile, check_saved_profile)):
+                mod = ops.mod(name, writable=True)
+                if mod.name() != name or Path(mod.absolutePath()) != root or mod.isSeparator():
+                    raise ValueError('Removal target changed before native removal')
+                mods = ops.o.modList()
+                report('removing-mod')
+                change.step('native-remove')
+                ops.check_removal_policy()
+                if plan['removed_plugins']:
+                    change.retain_locks(check_lock_plan(ops, current, plan['order'], plan['states']))
+                _check_removal_providers(ops, current, plan, root, evidence)
+                change.guard_context()
             verify_current(evidence)
             # Only native removal can change state. Checks above may refuse
             # permission or a scope change without changing any mod files.
@@ -773,21 +1027,22 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
             key = windows_name_key(name)
             if any(windows_name_key(item['name']) == key for item in current['mods']):
                 raise RuntimeError('Removed mod is still present')
-            try:
-                root.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                raise RuntimeError('Removed mod folder is still present')
+            _require_absent(root)
             if _facts(comparison_mods(ops,current['mods'])) != plan['mods']:
                 raise RuntimeError('Other mod identity, order or enabled state changed during removal')
             if _facts(current['plugins'],provider_mods=comparison_mods(ops,current['mods']),resolver=ops.o.resolvePath) != plan['plugins']:
                 raise RuntimeError('Surviving plugin identity, headers, order or enabled state changed during removal')
             return current
-        check()
+        survivors = check()['plugins']
         change.step('persist-removed-plugin-lists')
         plugin_save = PluginPersistence(ops.o, ops.m, ops.wait_until)
-        persistence = plugin_save.commit(plan['order'], plan['states'], before_write=ops.check_write_policy,
+
+        def before_write():
+            ops.check_write_policy()
+            change.guard_context()
+            change.require_plugin_save(survivors)
+
+        persistence = plugin_save.commit(plan['order'], plan['states'], before_write=before_write,
                                          reuse_saved=not plan['removed_plugins'])
         change.step('verify-removed-mod-save')
         mod_save = saved.verify(check()['mods'], check)
@@ -803,6 +1058,7 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
             matches, reason = plugin_save.saved_matches(plan['order'], plan['states'])
         if not matches:
             raise RuntimeError('Saved plugin state changed while verifying removal: ' + reason)
+        verify_retained_locks(ops, change.plugin_locks)
         return {'removed': True, 'name': name, 'removed_plugins': plan['removed_plugins'],
                 **recovery, 'approved_removal_scope': scope['revision'],
                 **persistence,**mod_save,

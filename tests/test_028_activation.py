@@ -1,5 +1,6 @@
 """Preserve the previous version when proven staged contents drift."""
 
+import json
 import os
 from unittest import skipUnless
 from unittest.mock import patch
@@ -45,7 +46,7 @@ class StagedActivationEvidenceTests(fixtures.OperationFixture):
 
         def verify_then_edit(task, *args, **kwargs):
             value = run(task, *args, **kwargs)
-            if task is managed_operations.capture_staged_payload_with_evidence:
+            if getattr(task, "func", task) is managed_operations.capture_staged_payload_with_evidence:
                 proof, _ = value
                 self.assertEqual(proof['file_count'], 1)
                 self.change_staged_bytes()
@@ -117,16 +118,42 @@ class StagedActivationEvidenceTests(fixtures.OperationFixture):
         self.assertIn('FOMOD', self.checkpoint()['proof_reason'])
         self.assertNotIn('proof', self.checkpoint())
 
-    def test_native_data_directory_mapping_reports_unproven_layout(self):
+    def test_native_data_directory_mapping_remains_staged_when_unproven(self):
+        old_payload = self.root / 'mods/B/options.ini'
+        old_payload.write_bytes(b'value=old\n')
+        old_priority = self.organizer.ml.priority('B')
         with ZipFile(self.archive, 'w') as archive:
             archive.writestr('Wrapper/Data/options.ini', b'value=new\n')
-        result = self.start_update(activate=True)
-        self.assertTrue(result['update_activated'])
-        self.assertFalse(self.ops.is_active('B'))
-        self.assertTrue(self.ops.is_active('Replacement'))
+        with (patch.object(self.organizer.ml, 'setPriority', wraps=self.organizer.ml.setPriority) as move,
+              patch.object(self.organizer.ml, 'setActive', wraps=self.organizer.ml.setActive) as activate,
+              self.assertRaisesRegex(staged_payload.StagedPayloadMismatch,
+                                     'do not match the direct ZIP payload') as refusal):
+            self.start_update(activate=True)
+        move.assert_not_called()
+        activate.assert_not_called()
+        self.assertTrue(self.ops.is_active('B'))
+        self.assertFalse(self.ops.is_active('Replacement'))
+        self.assertEqual(self.organizer.ml.priority('B'), old_priority)
+        self.assertEqual(old_payload.read_bytes(), b'value=old\n')
         self.assertEqual(self.stage_payload.read_bytes(), b'value=new\n')
-        self.assertEqual(result['warnings'], ['Staged files do not match the direct ZIP payload'])
-        self.assertNotIn('proof', self.checkpoint())
+        self.assertEqual(len(self.install_calls), 1)
+
+        failure = refusal.exception.bridge_failure
+        self.assertTrue(failure['changes_may_have_occurred'])
+        self.assertEqual(failure['reason'], 'staged_payload_mismatch')
+        self.assertEqual(failure['recovery_details']['stage'], 'verify-staged-payload')
+        journal = self.checkpoint()
+        self.assertEqual(journal['phase'], 'staged')
+        self.assertEqual(journal['backup_id'], failure['backup_id'])
+        self.assertNotIn('proof', journal)
+        backup = self.checkpoint_path().parent
+        self.assertEqual(json.loads((backup / 'job.json').read_bytes())['job_id'], checkpoints.JOB_ID)
+        self.assertEqual(json.loads((backup / 'error.json').read_bytes())['reason'], failure['reason'])
+        reopened = JobStore(self.ops.data)
+        receipt = reopened.lookup(checkpoints.JOB_ID, 'update_archive', self.update_params)
+        self.assertEqual(receipt['status'], 'failed')
+        self.assertEqual(receipt['failure']['backup_id'], failure['backup_id'])
+        self.assertEqual(len(self.install_calls), 1)
 
     @skipUnless(os.name == 'nt', 'requires Windows subtree notifications')
     def test_change_in_already_checked_file_leaves_original_active(self):
@@ -138,8 +165,10 @@ class StagedActivationEvidenceTests(fixtures.OperationFixture):
         read_signature = staged_payload.path_change_signature
         sampled = []
 
-        def verify_then_edit(path, *, deny_writers):
-            signature = read_signature(path, deny_writers=deny_writers)
+        def verify_then_edit(path, *, download, held):
+            # Exercise the watch independently of the new writer pins. Real
+            # handoff pin coverage lives in test_rc8_stage_identity.
+            signature = read_signature(path, download=download)
             if self.ops.is_active('Replacement') and self.ops.is_active('B'):
                 sampled.append(path)
                 if len(sampled) == 2:
@@ -179,7 +208,13 @@ class StagedActivationEvidenceTests(fixtures.OperationFixture):
         payload.write_bytes(b'value=new\n')
         _, evidence = staged_payload.capture_staged_payload_with_evidence(
             self.archive, archive_identity(self.archive), stage)
-        with self.assertRaisesRegex(staged_payload.StagedPayloadEvidenceChanged,
-                                    'changed during final evidence verification'):
+        read_signature = staged_payload.path_change_signature
+
+        def without_pin(path, *, download, held):
+            return read_signature(path, download=download)
+
+        with (patch.object(staged_payload, 'path_change_signature', side_effect=without_pin),
+              self.assertRaisesRegex(staged_payload.StagedPayloadEvidenceChanged,
+                                     'changed during final evidence verification')):
             staged_payload.confirm_staged_payload_current(
                 stage, evidence, before_watch_sample=lambda: self.change_staged_bytes(payload))

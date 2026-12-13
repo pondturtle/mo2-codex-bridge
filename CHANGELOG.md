@@ -2,6 +2,27 @@
 
 Each entry compares a published version with the previous published version.
 
+## 0.4
+
+Changes since 3.6 (`0.3.6`). The bridge and installer report `0.4.0`.
+
+### Added
+
+- Search mods and plugins, inspect load order locks and ask the bridge how to use a specific action.
+- Check up to eight Nexus files already in Downloads together. Request shorter previews or just the relevant lines of a configuration file.
+
+### Improved
+
+- Reduced repeated disk reads, memory use and reply sizes during common checks.
+- Made new installations read-only by default. The panel now shows connection status and greys out permanent removal when general changes are off.
+- Improved checks for locked plugins, shared folders and changes made while MO2 is saving. Partial changes are easier to identify and recover from.
+- Strengthened archive matching, Quick Install destination checks and verification of staged updates and renames.
+- Made upgrades detect mixed versions and keep both rollback locations available after an interruption.
+
+### Removed
+
+- Retired the backup cleanup preview. The storage report, existing backups and receipts remain available.
+
 ## 3.6
 
 Changes since 0.3.0. The bridge and installer report `0.3.6`.

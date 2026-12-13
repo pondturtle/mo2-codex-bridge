@@ -33,7 +33,7 @@ class OptionalPluginTests(unittest.TestCase):
         self.states[self.master] = self.states[self.disabled_child] = PluginState.INACTIVE
         self.masters = {self.plugin: ["base.ESM", "Missing.esl"], self.master: [],
                         self.live_child: ["EXTRA.ESP"], self.disabled_child: [self.plugin]}
-        self.plugins = Mock(spec=["pluginNames", "origin", "state", "masters"])
+        self.plugins = Mock(spec=["pluginNames", "origin", "state", "masters", "priority", "loadOrder"])
         self.plugins.pluginNames.side_effect = lambda: list(self.names)
         self.plugins.origin.return_value = "Main Mod"
         self.plugins.state.side_effect = self.states.__getitem__
@@ -42,8 +42,14 @@ class OptionalPluginTests(unittest.TestCase):
         self.game.enabledPlugins.return_value = []
         self.game.primaryPlugins.return_value = ["Game.esm"]
         self.game.dataDirectory.return_value.absolutePath.return_value = str(self.root / "Game/Data")
-        self.organizer = Mock(spec=["profileName", "profilePath", "pluginList", "managedGame",
+        self.organizer = Mock(spec=["appVersion", "profileName", "profilePath", "pluginList", "managedGame",
                                     "resolvePath", "getFileOrigins", "modList", "modsPath", "overwritePath"])
+        self.organizer.appVersion.return_value.displayString.return_value = "2.5.2"
+        self.live_locks = self.enterContext(patch("mo2_codex_bridge.plugin_order_locks.live_locked_names", return_value=()))
+        (self.root / "profiles/Fixture").mkdir(parents=True)
+        self.plugins.priority.side_effect = lambda name: self.names.index(name)
+        self.plugins.loadOrder.side_effect = lambda name: ([n for n in self.names if self.states[n] == PluginState.ACTIVE].index(name)
+                                                            if self.states[name] == PluginState.ACTIVE else -1)
         self.organizer.profileName.return_value = "Fixture"
         self.organizer.profilePath.return_value = str(self.root / "profiles/Fixture")
         self.organizer.pluginList.return_value = self.plugins
@@ -271,7 +277,7 @@ class OptionalPluginTests(unittest.TestCase):
             self.preview()
 
     def test_profile_switch_discards_evidence(self):
-        self.organizer.profileName.side_effect = ["Fixture", "Changed"]
+        self.organizer.profileName.side_effect = ["Fixture", "Changed", "Changed"]
         with self.assertRaisesRegex(ValueError, "profile changed"):
             self.preview()
 

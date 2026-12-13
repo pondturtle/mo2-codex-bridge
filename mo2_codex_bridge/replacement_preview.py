@@ -7,7 +7,7 @@ from .plugin_identity import plugin_filename_key, windows_name_key
 from .planned_profile_state import check_saved_plugins, expected_modlist, modlist_rows, read_profile_files
 from .profile_usage import MAX_MODS, MAX_PLUGINS, _plain_name
 from .prospective_plugins import (
-    activation_provider_keys, activation_providers, comparison_mods, facts, plan_activation, read_headers,
+    ProviderIndex, activation_provider_keys, activation_providers, comparison_mods, facts, plan_activation, read_headers,
 )
 
 _MAX_AFFECTED = 256
@@ -63,7 +63,9 @@ def preview_mod_replacement(ops, params):
     headers = _read_evidence(ops, replacement)
     original = {plugin_filename_key(row["name"]): row for row in before["plugins"]}
     old_key = windows_name_key(previous)
-    current_facts = {key: facts(row, mods, ops.o.resolvePath) for key, row in original.items()}
+    # Both forecasts share this snapshot's names. Recheck paths and winners in each plan.
+    index = ProviderIndex(mods)
+    current_facts = {key: facts(row, index, ops.o.resolvePath) for key, row in original.items()}
     replacement_key = windows_name_key(replacement)
     if any(row["origin"] == replacement_key for row in current_facts.values()):
         raise ValueError("MO2 reports a disabled replacement as a current plugin provider")
@@ -85,9 +87,22 @@ def preview_mod_replacement(ops, params):
         for stage, disabling in (("final", previous), ("both_enabled", None)):
             try:
                 plans[stage] = plan_activation(ops, snapshot, snapshot, replacement, headers,
-                                               disabling=disabling, target_priority=priority)
+                                               disabling=disabling, target_priority=priority, preview_index=index)
             except ValueError as error:
                 blockers.append({"stage": stage, "reason": str(error)})
+    if (checked_mod_folder(ops, previous) != old_folder or checked_mod_folder(ops, replacement) != new_folder
+            or _read_evidence(ops, replacement) != headers or read_profile_files(folder) != saved
+            or activation_provider_keys(ops, mods, original, current_facts, headers, previous) != provider_keys
+            or activation_providers(ops, original, current_facts, mods, provider_keys) != providers
+            or ops.snapshot()["revision"] != before["revision"]):
+        raise ValueError("MO2 state or replacement evidence changed during the preview")
+
+    if not blockers:
+        from .managed_operations import check_activation_locks
+        try:
+            check_activation_locks(ops, before, *plans.values())
+        except ValueError as error:
+            blockers.append({"stage": "plugin_order_locks", "reason": str(error)})
     forecast = plans["final"]["expected"] if not blockers else {}
 
     plugins = []
@@ -108,13 +123,6 @@ def preview_mod_replacement(ops, params):
             change.update(masters_added=[n for k, n in next_masters.items() if k not in previous_masters],
                           masters_removed=[n for k, n in previous_masters.items() if k not in next_masters])
         plugins.append(change)
-
-    if (checked_mod_folder(ops, previous) != old_folder or checked_mod_folder(ops, replacement) != new_folder
-            or _read_evidence(ops, replacement) != headers or read_profile_files(folder) != saved
-            or activation_provider_keys(ops, mods, original, current_facts, headers, previous) != provider_keys
-            or activation_providers(ops, original, current_facts, mods, provider_keys) != providers
-            or ops.snapshot()["revision"] != before["revision"]):
-        raise ValueError("MO2 state or replacement evidence changed during the preview")
 
     report = {"profile": before["profile"], "revision": before["revision"], "mod": previous,
             "replacement": replacement, "placement": "immediately_before_previous",

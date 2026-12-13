@@ -29,6 +29,8 @@ class FixtureOrganizer:
 
 
 class FixtureOperations:
+    _priority_index_unverified = False
+
     def __init__(self, path):
         self.o = FixtureOrganizer()
         self.state = {
@@ -49,7 +51,7 @@ class FixtureOperations:
             ],
         }
 
-    def snapshot(self):
+    def snapshot(self, *, read_gaps=None):
         return copy.deepcopy(self.state)
 
 
@@ -254,12 +256,12 @@ class ProfileStateDiffTests(unittest.TestCase):
         replacement.write_bytes(path.read_bytes())
         calls = 0
 
-        def mutate():
+        def mutate(*, read_gaps):
             nonlocal calls
             calls += 1
             if calls == 2:
                 replacement.replace(path)
-            return snapshot()
+            return snapshot(read_gaps=read_gaps)
 
         with patch.object(self.ops, 'snapshot', side_effect=mutate):
             result = self.report()

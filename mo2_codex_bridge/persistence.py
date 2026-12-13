@@ -11,6 +11,13 @@ from .plugin_identity import plugin_filename_key
 from .profile_usage import MAX_TOTAL_BYTES, _read_saved
 
 
+def require_known_activations(plugins):
+    """A snapshot's inactive placeholder is not proof of a disabled choice."""
+    for row in plugins:
+        if row.get('activation_unknown') or type(row.get('active')) is not bool:
+            raise ValueError('Plugin activation is unknown for ' + row['name'] + '. Check MO2 and refresh the snapshot.')
+
+
 class PluginPersistence:
     def __init__(self, organizer, mobase, wait_until):
         self.o, self.m, self.wait = organizer, mobase, wait_until
@@ -35,15 +42,30 @@ class PluginPersistence:
         if (self.o.profileName(), self.o.profilePath()) != self.profile:
             raise RuntimeError('Profile changed during plugin commit; inspect both profiles before retrying')
 
+    def check_activations(self, active, *, stage='during commit'):
+        # MISSING and future enum values are neither ACTIVE nor INACTIVE.
+        state = self.m.PluginState
+        for name, enabled in active.items():
+            if type(enabled) is not bool or self.pl.state(name) != (state.ACTIVE if enabled else state.INACTIVE):
+                raise RuntimeError(f'MO2 plugin state is unavailable or changed {stage} for ' + name
+                                   + '. Inspect live and saved state before retrying.')
+
+    def check_live(self, order, active, *, stage='during commit'):
+        self.check_profile()
+        self.check_activations(active, stage=stage)
+        # A check of the old names alone misses new rows. MO2 enumerates
+        # source rows, so compare priority order, not enumeration order.
+        if sorted(self.pl.pluginNames(), key=self.pl.priority) != order:
+            raise RuntimeError(f'MO2 plugin inventory or order changed {stage}. Inspect live state before retrying.')
+
     def commit(self, order, active, *, before_write=None, reuse_saved=False):
         order = list(order)
         active = dict(active)
+        if len(order) != len(active) or set(order) != active.keys():
+            raise RuntimeError('The plugin commit requires an exact activation choice for each plugin')
+
         def check_live():
-            self.check_profile()
-            actual = sorted(self.pl.pluginNames(), key=self.pl.priority)
-            if actual != order or any((self.pl.state(n) == self.m.PluginState.ACTIVE) != active[n]
-                                      for n in actual):
-                raise RuntimeError('MO2 plugin state differs from the request or changed during commit; inspect live state before retrying')
+            self.check_live(order, active)
 
         def indexes_match():
             enabled = [n for n in order if active[n]]
@@ -55,9 +77,9 @@ class PluginPersistence:
         if existing is not None:
             # A removal with unchanged plugin rows can use the native save
             # after refresh. A second setPriority would rebuild the same state.
-            check_live()
             if self.matching_native_saved_bytes(order, active) != existing or not indexes_match():
                 raise RuntimeError('Existing saved plugin state changed during verification')
+            check_live()
             return {'persisted': True, 'verified_files': ['loadorder.txt', 'plugins.txt'],
                     'reused_saved_plugin_lists': True,
                     'commit_method': 'MO2 saved plugin lists already matched'}
@@ -66,6 +88,7 @@ class PluginPersistence:
         priority = self.pl.priority(self.anchor)
         if before_write is not None:
             before_write()
+            check_live()
         if self.pl.setPriority(self.anchor, priority) is False:
             raise RuntimeError('MO2 rejected the save signal; plugin persistence is unconfirmed')
         check_live()
@@ -75,19 +98,21 @@ class PluginPersistence:
         reason = ['Profile files have not been saved']
 
         def saved():
-            check_live()
             matches, why = self.saved_matches(order, active)
+            check_live()
             reason[0] = why
             return matches
 
-        if not self.wait(saved, 5000):
-            raise RuntimeError('MO2 plugin changes applied in memory but saving was not confirmed: '
-                               + reason[0] + '. Inspect live state before retrying; no automatic rollback was attempted.')
-        # The waiter may process events after a successful predicate. Recheck
-        # BOTH live and saved state without triggering another native write.
-        check_live()
+        waited = self.wait(saved, 5000)
+        # Native save can finish after the last poll and before the waiter
+        # returns. Always recheck the plan and saved bytes without another write.
         if not saved():
+            if not waited:
+                raise RuntimeError('MO2 plugin changes applied in memory but saving was not confirmed: '
+                                   + reason[0] + '. Inspect live state before retrying; no automatic rollback was attempted.')
             raise RuntimeError('Saved plugin state changed after verification: ' + reason[0])
+        if not indexes_match():
+            raise RuntimeError('MO2 derived plugin indexes changed after verification; inspect live state before retrying')
         return {'persisted': True, 'verified_files': ['loadorder.txt', 'plugins.txt'],
                 'commit_method': 'MO2 setPriority at unchanged ESP priority'}
 

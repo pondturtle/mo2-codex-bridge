@@ -17,6 +17,7 @@ class OrderAndRefusalTests(unittest.TestCase):
 
     def set_plugins(self, names, *, inactive=(), esl=(), light=(), master=(), masters=None):
         self.organizer.appVersion = lambda: SimpleNamespace(displayString=lambda *args: '2.5.2')
+        self.enterContext(patch('mo2_codex_bridge.plugin_order_locks.live_locked_names', return_value=()))
         pl = self.organizer.pl
         pl.order = list(names)
         pl.active = set(names) - set(inactive)

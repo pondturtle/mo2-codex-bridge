@@ -10,13 +10,10 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from mo2_codex_bridge.common import MAX_REQUEST_BYTES, WRITE_ACTION_NAMES, removed_action_message, unique_settings
 
-MUTATING_ACTIONS = {'create_separator', 'set_mod_priority', 'set_mod_active',
-                    'set_plugin_active', 'set_plugin_order', 'install_archive',
-                    'update_archive', 'write_config', 'restore_config', 'hide_file',
-                    'unhide_file', 'restore_order', 'remove_empty_separator',
-                    'installer_choose', 'remove_mod', 'select_profile', 'place_mod', 'rename_mod',
-                    'nexus_download', 'nexus_download_retry', 'resume_staged_update'}
+
+MUTATING_ACTIONS = frozenset(WRITE_ACTION_NAMES)
 _QUICK_INSTALL_PROBE_INTERVAL = 0.75
 
 
@@ -91,27 +88,76 @@ def failure_details(error):
     return result
 
 
+def _check_action(action):
+    if message := removed_action_message(action):
+        raise BridgeOperationError({'message': message, 'error_code': 'action_removed', 'action': action,
+                                    'phase': 'preflight', 'attempt_sent': False, 'attempt_submitted': False,
+                                    'pending': False, 'changes_may_have_occurred': False})
+
+
 def valid_request_id(value):
     return (isinstance(value, str) and 1 <= len(value) <= 80
             and value.isascii() and value.replace('-', '').isalnum())
 
 
+def _matches_installation(selected, declared):
+    # The plugin publishes its resolved installation path. Never resolve an
+    # arbitrary path from the session or treat a matching profile as proof.
+    if declared == str(selected):
+        return True
+    if not isinstance(declared, str) or '\0' in declared:
+        return False
+    folder = Path(declared)
+    if folder != selected:
+        return False
+    # Windows path equality alone can conflate case-sensitive directories.
+    try:
+        return folder.samefile(selected)
+    except (OSError, ValueError):
+        return False
+
+
 class BridgeClient:
     def __init__(self, mo2_path=None):
-        if not mo2_path:
-            mo2_path = os.environ.get('MO2_PATH')
-        if not mo2_path:
-            config = Path.home() / '.mo2-codex-bridge' / 'config.json'
-            if config.exists():
-                mo2_path = json.loads(config.read_text(encoding='utf-8')).get('mo2_path')
-        self.mo2 = Path(mo2_path).expanduser().resolve() if mo2_path else None
+        self.mo2 = None
+        use_config = mo2_path is None
+        try:
+            if use_config:
+                mo2_path = os.environ.get('MO2_PATH') or None
+            if mo2_path is None:
+                config = Path.home() / '.mo2-codex-bridge' / 'config.json'
+                try:
+                    raw = config.read_text(encoding='utf-8-sig')
+                except FileNotFoundError:
+                    self._config_error = ('Bridge config.json is missing. Verify the absolute MO2 folder. '
+                                          'Use setup.py --mo2 <MO2-folder> or supply --mo2 / MO2_PATH.')
+                    return
+                settings = json.loads(raw, object_pairs_hook=unique_settings)
+                mo2_path = settings.get('mo2_path') if isinstance(settings, dict) else None
+            # Never resolve an inherited installation against a chat's directory.
+            if use_config and (not isinstance(mo2_path, str) or '\0' in mo2_path
+                               or not Path(mo2_path).expanduser().is_absolute()):
+                raise ValueError('Invalid mo2_path')
+            # A blank explicit override must not fall through to another installation.
+            if isinstance(mo2_path, str) and (not mo2_path.strip() or '\0' in mo2_path):
+                raise ValueError('Invalid MO2 folder')
+            selected = Path(mo2_path).expanduser()
+            if selected.is_symlink() or (hasattr(selected, 'is_junction') and selected.is_junction()):
+                self._config_error = 'Linked MO2 installations are unsupported. Verify the actual MO2 folder.'
+                return
+            self.mo2 = selected.resolve()
+        except (OSError, ValueError, RuntimeError):
+            # MCP initialization and tool discovery work even with broken local settings.
+            self._config_error = ('Invalid or unreadable bridge configuration. Check --mo2, MO2_PATH or mo2_path '
+                                  'in config.json. Verify the absolute MO2 folder. Preserve the file and '
+                                  'registration and repair damaged settings before setup.')
 
     def request(self, endpoint, body=None):
         if self.mo2 is None:
-            raise BridgePreSendError('Configure the bridge with setup.py --mo2 <MO2-folder>, or supply --mo2 / MO2_PATH')
+            raise BridgePreSendError(self._config_error)
         session_path = self.mo2 / 'plugins/data/mo2_codex_bridge/session.json'
         try:
-            session = json.loads(session_path.read_text(encoding='utf-8'))
+            session = json.loads(session_path.read_text(encoding='utf-8'), object_pairs_hook=unique_settings)
         except FileNotFoundError:
             raise BridgePreSendError('MO2 bridge is offline. Open MO2 with the bridge plugin installed.') from None
         except OSError:
@@ -125,12 +171,27 @@ class BridgeClient:
                 or not isinstance(token, str) or not token or not token.isascii()
                 or not token.isprintable() or ' ' in token):
             raise BridgePreSendError('Invalid local bridge session')
+        if not _matches_installation(self.mo2, session.get('mo2_path')):
+            error = BridgePreSendError(
+                'Cannot verify this session belongs to the selected MO2 installation. '
+                'Check the MO2 folder and restart the intended instance with a compatible bridge.')
+            error.bridge_failure = {'error_code': 'session_installation_unverified'}
+            raise error
         try:
             payload = json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None
+            if payload is not None and len(payload) > MAX_REQUEST_BYTES:
+                error = BridgePreSendError(
+                    f'The encoded JSON request is {len(payload)} bytes. The local bridge limit is '
+                    f'{MAX_REQUEST_BYTES} bytes including JSON escaping and request fields.')
+                error.bridge_failure = {'error_code': 'request_too_large', 'request_bytes': len(payload),
+                                        'limit_bytes': MAX_REQUEST_BYTES}
+                raise error
             request = urllib.request.Request(f"http://127.0.0.1:{port}{endpoint}", data=payload,
                                              headers={'Authorization': 'Bearer ' + token,
                                                       'Content-Type': 'application/json'})
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalHTTPHandler(), _NoRedirect())
+        except BridgePreSendError:
+            raise
         except Exception:
             raise BridgePreSendError('Could not prepare the local bridge request.') from None
 
@@ -143,6 +204,8 @@ class BridgeClient:
                 payload = json.load(error)
             except ValueError:
                 payload = None
+            finally:
+                error.close()
             message = payload.get('error', str(error)) if isinstance(payload, dict) else str(error)
             raise BridgeHTTPError(message, error.code, payload=payload) from None
         except urllib.error.URLError:
@@ -186,6 +249,7 @@ class BridgeClient:
         return BridgePendingError(details)
 
     def submit(self, action, params=None, request_id=None):
+        _check_action(action)
         if request_id is not None and not valid_request_id(request_id):
             error = ValueError('Invalid request ID. Use 1 to 80 ASCII letters, digits or hyphens, with at least one letter or digit.')
             raise self._not_submitted_error(error, None, action, sent=False)
@@ -328,9 +392,10 @@ def main():
     parser.add_argument('--timeout', type=float, default=30)
     parser.add_argument('--request-id')
     args = parser.parse_args()
-    params = json.loads(Path(args.params_file).read_text(encoding='utf-8-sig')) if args.params_file else {}
-    client = BridgeClient(args.mo2)
     try:
+        _check_action(args.action)
+        params = json.loads(Path(args.params_file).read_text(encoding='utf-8-sig')) if args.params_file else {}
+        client = BridgeClient(args.mo2)
         result = client.job(params['job_id']) if args.action == 'job' else client.call(args.action, params, args.timeout, args.request_id)
         print(json.dumps(result, indent=2, ensure_ascii=False))
     except Exception as error:

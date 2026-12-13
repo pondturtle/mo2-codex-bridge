@@ -345,6 +345,101 @@ class PlannedModChangeTests(unittest.TestCase):
         move.assert_called_once_with("A", 3)
         self.assert_saved_order(["B", "Group_separator", "C", "A"])
 
+    def test_save_at_deadline_is_verified_without_repeating_the_move(self):
+        plan = self.preview()
+        self.modlist.defer_save = True
+
+        def wait(check, timeout):
+            self.assertEqual(timeout, 5000)
+            self.assertFalse(check())
+            self.modlist.write_files()
+            return False
+
+        self.ops.wait_until = wait
+        with patch.object(self.modlist, "setPriority", wraps=self.modlist.setPriority) as move:
+            result = self.apply(plan)
+        move.assert_called_once_with("A", 3)
+        self.assertTrue(result["modlist_persisted"])
+        self.assert_saved_order(["B", "Group_separator", "C", "A"])
+
+    def test_waits_for_existing_native_refresh_before_publishing_new_winners(self):
+        conflict = 'priority-proof.dds'
+        for name in ('A', 'B'):
+            (self.root / 'mods' / name / conflict).write_bytes(name.encode())
+        indexed_order = self.modlist.order.copy()
+        refreshing = True
+        old_origins = self.organizer.getFileOrigins
+
+        def origins(path):
+            if path == conflict:
+                return [name for name in reversed(indexed_order) if name in {'A', 'B'}]
+            return old_origins(path)
+
+        def finish_previous_refresh():
+            nonlocal refreshing
+            self.assertTrue(self.ops.dispatch('status', {})['priority_index_unverified'])
+            refreshing = False
+
+        def refresh():
+            self.assertTrue(self.ops.dispatch('status', {})['priority_index_unverified'])
+            # MO2 ignores a second rebuild request while the first is running.
+            if not refreshing:
+                indexed_order[:] = self.modlist.order
+
+        self.organizer.getFileOrigins = origins
+        self.organizer.resolvePath = lambda path: str(self.root / 'mods' / origins(path)[0] / path)
+        self.ops.wait_for_native_idle = Mock(side_effect=finish_previous_refresh)
+        self.ops.refresh = Mock(side_effect=refresh)
+        self.assertEqual(self.ops.dispatch('file_conflict', {'path': conflict})['current_winner'], 'B')
+
+        result = self.apply(self.preview())
+        self.ops.wait_for_native_idle.assert_called_once_with()
+        self.ops.refresh.assert_called_once_with()
+        self.assertTrue(result['priority_index_refreshed'])
+        self.assertEqual(self.ops.dispatch('file_conflict', {'path': conflict})['current_winner'], 'A')
+        page = self.ops.dispatch('mod_conflicts', {'mod': 'B'})
+        self.assertIn((conflict, 'A'), [(row['path'], row['current_winner']) for row in page['conflicts']])
+        self.assertNotIn('priority_index_unverified', self.ops.dispatch('status', {}))
+
+    def test_refresh_failure_leaves_named_conflicts_guarded(self):
+        plan = self.preview()
+        self.ops.wait_for_native_idle = Mock()
+        self.ops.refresh = Mock(side_effect=RuntimeError('synthetic refresh failure'))
+        with self.assertRaisesRegex(RuntimeError, 'synthetic refresh failure') as failure:
+            self.apply(plan)
+        self.assert_recoverable_failure(failure.exception)
+        self.assert_saved_order(["B", "Group_separator", "C", "A"])
+        self.ops.wait_for_native_idle.assert_called_once_with()
+        self.ops.refresh.assert_called_once_with()
+        for action, params in [('file_conflict', {'path': 'one.dds'}), ('mod_conflicts', {'mod': 'B'})]:
+            with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, 'conflict index is unverified'):
+                self.ops.dispatch(action, params)
+
+    def test_write_revocation_after_priority_save_prevents_named_refresh(self):
+        plan = self.preview()
+
+        def revoke():
+            self.ops.write_policy_guard = Mock(side_effect=RuntimeError('write permission was revoked'))
+
+        self.ops.wait_for_native_idle = Mock(side_effect=revoke)
+        self.ops.refresh = Mock()
+        with self.assertRaisesRegex(RuntimeError, 'write permission was revoked') as failure:
+            self.apply(plan)
+        self.assert_recoverable_failure(failure.exception)
+        self.ops.refresh.assert_not_called()
+        self.assertTrue(self.ops.dispatch('status', {})['priority_index_unverified'])
+
+    def test_inactive_named_move_skips_native_refresh(self):
+        intent = {'mod': 'C', 'anchor': 'A', 'position': 'before'}
+        self.ops.wait_for_native_idle = Mock()
+        self.ops.refresh = Mock()
+        result = self.apply(self.preview(**intent), **intent)
+        self.ops.wait_for_native_idle.assert_not_called()
+        self.ops.refresh.assert_not_called()
+        self.assertTrue(result['modlist_persisted'])
+        self.assertNotIn('priority_index_unverified', self.ops.dispatch('status', {}))
+        self.assert_saved_order(['C', 'A', 'B', 'Group_separator'])
+
     def test_timeout_reports_recovery_and_preserves_native_observed_state(self):
         plan = self.preview()
         self.modlist.defer_save = True

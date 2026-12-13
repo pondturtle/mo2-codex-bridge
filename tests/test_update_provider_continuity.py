@@ -30,6 +30,7 @@ class ProviderContinuityTests(base.OperationFixture):
         self.organizer.ml.setActive=native_active
 
     def update(self):
+        self.write_fixture_archive()
         return self.change('update_archive',mod='A',archive=str(self.archive),name='Updated',activate_update=True)
 
     def test_replacement_is_verified_enabled_before_old_provider_disappears(self):

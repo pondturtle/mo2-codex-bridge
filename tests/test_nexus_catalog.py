@@ -105,7 +105,7 @@ class PublicTransportTests(unittest.TestCase):
         self.headers = {"Content-Type": "application/json"}
         self.response.getheader.side_effect = lambda header, default=None: self.headers.get(header, default)
         self.response.read.return_value = b'{"data":{"quiet":true}}'
-        timer = patch.object(nexus_catalog, "Timer")
+        timer = patch.object(nexus_catalog.CatalogCancellation, "watch")
         self.timer = timer.start()
         self.addCleanup(timer.stop)
 
@@ -125,8 +125,9 @@ class PublicTransportTests(unittest.TestCase):
         self.assertEqual(json.loads(request_body), {"query": "query T{modId}", "variables": {"foo": 42}})
         self.assertEqual(set(headers), {"Accept", "Accept-Encoding", "Content-Type", "Application-Name", "Application-Version"})
         self.assertEqual(headers["Application-Name"], "MO2 Codex Bridge")
-        self.timer.return_value.start.assert_called_once()
-        self.timer.return_value.cancel.assert_called_once()
+        self.timer.assert_called_once()
+        self.assertIs(self.timer.call_args.args[0], self.connection.sock)
+        self.timer.return_value.assert_called_once_with()
         self.connection.close.assert_called_once()
 
     def test_redirect_and_non_json_rejected_without_following_or_decoding(self):

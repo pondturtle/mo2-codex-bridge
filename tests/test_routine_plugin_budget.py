@@ -141,6 +141,8 @@ class RoutinePluginBudgetTests(unittest.TestCase):
         self.save_fixture_plugins()
         backup = self.checkpoint()
         pl.active.remove('Flagged.esp')
+        # Force a real reordering before the simulated header change.
+        pl.order[1], pl.order[2] = pl.order[2], pl.order[1]
         self.save_fixture_plugins()
         set_order = pl.setLoadOrder
 

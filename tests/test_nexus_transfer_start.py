@@ -20,7 +20,7 @@ class NexusTransferStartTests(unittest.TestCase):
         self.baseline = archive.capture_archive_baseline(self.root, TARGET)
 
     def observe(self, target=TARGET, **kwargs):
-        return archive.observe_nexus_transfer_start(self.root, target, self.baseline, **kwargs)
+        return archive.capture_nexus_transfer_start(self.root, target, self.baseline, **kwargs) is not None
 
     def sidecar(self, name, *, file_id=42, paused="false", removed="false"):
         (self.root / (name + ".meta")).write_text(

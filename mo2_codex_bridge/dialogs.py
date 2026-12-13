@@ -13,9 +13,22 @@ class _InstallerPreflightRefusal(ValueError):
 
     bridge_failure = {"changes_may_have_occurred": False}
 
+    def __init__(self, message, install_job_id=None):
+        super().__init__(message)
+        if install_job_id:
+            # Only the rejected choice is known to have had no effect.
+            self.bridge_failure = {
+                **self.bridge_failure, 'install_job_id': install_job_id,
+                'next_read_only_check': {'tool': 'mo2_job', 'params': {'job_id': install_job_id}},
+            }
+
 
 class _InstallerStateChanged(_InstallerPreflightRefusal):
     bridge_failure = {**_InstallerPreflightRefusal.bridge_failure, "error_code": "installer_changed"}
+
+
+class _InstallerDestinationUnverified(_InstallerPreflightRefusal):
+    bridge_failure = {**_InstallerPreflightRefusal.bridge_failure, "error_code": "installer_destination_unverified"}
 
 
 def _native_archive_job(owner):
@@ -89,8 +102,7 @@ def state(owner):
 def _installer_policy_error(owner):
     if owner.organizer.pluginSetting(owner.name(), 'allow_changes') is not True:
         return 'Changes are disabled in bridge settings'
-    enabled = owner.organizer.pluginSetting(owner.name(), 'enabled')
-    if getattr(owner, 'stopping', False) or (enabled is not None and not enabled):
+    if not owner.connection_allows_write():
         return 'The bridge connection is disabled'
     active = getattr(owner, 'active_job', None)
     if not active or owner.organizer.profileName() != active['params'].get('expected_profile'):
@@ -107,7 +119,7 @@ def _authorize(owner, params):
         raise _InstallerStateChanged('Installer changed. Read installer_state again before selecting an option.')
     error = _installer_policy_error(owner)
     if error is not None:
-        raise _InstallerPreflightRefusal(error)
+        raise _InstallerPreflightRefusal(error, current.get('install_job_id'))
     return current
 
 
@@ -116,40 +128,68 @@ def _exclusive(widget):
     return group.exclusive() if group is not None else widget.autoExclusive()
 
 
+def _check_quick_destination(owner, job_id):
+    # A fresh revision may already show a different name. Re-read the live
+    # selection after the final permission check, including for automatic OK.
+    dialog = owner.installer_dialog
+    active = _native_archive_job(owner)
+    expected = active['params'].get('name') if active and active.get('job_id') == job_id else None
+    try:
+        names = [w for w in dialog.findChildren(QComboBox) if w.objectName() == 'nameCombo']
+        if (isinstance(expected, str) and expected and dialog is QApplication.activeModalWidget()
+                and len(names) == 1 and not sip.isdeleted(names[0]) and names[0].isVisible()
+                and names[0].currentText() == expected):
+            return
+    except RuntimeError:
+        pass  # The Qt control disappeared before confirmation.
+    raise _InstallerDestinationUnverified(
+        'Cannot confirm the approved Quick Install destination. Check the original job and installer name.', job_id)
+
+
 def choose(owner, params):
     current = _authorize(owner, params)
-    widget = owner.installer_controls.get(params.get('control_id'))
+    job_id = current.get('install_job_id')
+    control_id = params.get('control_id')
+    widget = owner.installer_controls.get(control_id) if isinstance(control_id, str) else None
     if widget is None or sip.isdeleted(widget) or not widget.isEnabled() or not widget.isVisible():
-        raise _InstallerPreflightRefusal('Installer control is unavailable')
+        raise _InstallerPreflightRefusal('Installer control is unavailable', job_id)
     if isinstance(widget, QAbstractButton):
         desired = params.get('checked')
         if widget.isCheckable():
             if 'index' in params:
-                raise ValueError('Checkable buttons do not accept a choice index')
+                raise _InstallerPreflightRefusal('Checkable buttons do not accept a choice index', job_id)
             if type(desired) is not bool:
-                raise ValueError('A boolean checked value is required')
+                raise _InstallerPreflightRefusal('A boolean checked value is required', job_id)
             if not desired and widget.isChecked() and _exclusive(widget):
-                raise ValueError('An exclusive choice cannot be unchecked directly; select another option in its group')
+                raise _InstallerPreflightRefusal(
+                    'An exclusive choice cannot be unchecked directly; select another option in its group', job_id)
         elif 'checked' in params or 'index' in params:
-            raise ValueError('Push buttons do not accept checked or index parameters')
+            raise _InstallerPreflightRefusal('Push buttons do not accept checked or index parameters', job_id)
     elif isinstance(widget, QComboBox):
         if 'checked' in params:
-            raise ValueError('Combo choices do not accept a checked value')
+            raise _InstallerPreflightRefusal('Combo choices do not accept a checked value', job_id)
         dialog = installer_widget(owner)
         if dialog.objectName() == 'SimpleInstallDialog':
-            raise ValueError('The archive target name is fixed by the install request')
+            raise _InstallerPreflightRefusal('The archive target name is fixed by the install request', job_id)
         index = params.get('index')
         if type(index) is not int or not 0 <= index < widget.count():
-            raise ValueError('Invalid choice index')
+            raise _InstallerPreflightRefusal('Invalid choice index', job_id)
     elif isinstance(widget, QLineEdit):
-        raise ValueError('Text fields are inspect-only; change archive names in the install request')
+        raise _InstallerPreflightRefusal('Text fields are inspect-only; change archive names in the install request', job_id)
     else:
-        raise ValueError('Unsupported installer control')
+        raise _InstallerPreflightRefusal('Unsupported installer control', job_id)
     # Re-read the full dialog immediately before the user action. In particular,
     # never queue a later click against a dialog/revision that may have changed.
     _authorize(owner, params)
     if owner.installer_controls.get(params.get('control_id')) is not widget or sip.isdeleted(widget):
         raise _InstallerStateChanged('Installer control changed before selection')
+    if (isinstance(widget, QAbstractButton) and widget.objectName() in {'okBtn', 'nextBtn'}
+            and owner.installer_dialog.objectName() == 'SimpleInstallDialog'):
+        _check_quick_destination(owner, job_id)
+    # The policy callback may disable a control after the revision was read.
+    # Qt silently ignores click() on disabled buttons.
+    if sip.isdeleted(widget) or not widget.isEnabled() or not widget.isVisible():
+        raise _InstallerPreflightRefusal('Installer control is unavailable', job_id)
     if isinstance(widget, QAbstractButton):
         if widget.isCheckable():
             changed = widget.isChecked() != desired

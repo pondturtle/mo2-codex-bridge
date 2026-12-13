@@ -78,7 +78,7 @@ class CancellationBlockerTests(TestCase):
         self.assertEqual([item[2] for item in self.native.queued], [42, 43])
 
     def test_expected_numbered_alias_stays_blocked_even_with_other_file_identity(self):
-        info = {"size_bytes": 7, "expected_name": "expected.zip"}
+        info = {"size_bytes": 7, "expected_name": "expected.zip", "expires": self.now + 300}
         with patch.object(self.bridge, "_premium_info", return_value=info):
             receipt = self.cancel_first_download()
         unknown = self.make_download("2_expected.zip", file_id=41, incomplete=True)

@@ -69,6 +69,7 @@ class PluginSlotLimitTests(OperationFixture):
         self.assertIn('255 full plugins', result['blockers'][0]['reason'])
 
     def assert_staging_did_not_activate(self, action, staged_name, **params):
+        self.write_fixture_archive()
         before = self.profile_files()
         other = self.root / 'other-profile'
         other.mkdir()
@@ -118,6 +119,7 @@ class PluginSlotLimitTests(OperationFixture):
     def test_update_can_activate_exactly_254_full_plugins(self):
         self.fill_slots(253, child_light=True)
         self.new_specs = {'Child.esp': {'masters': ['Master.esm'], 'master': False, 'light': False}}
+        self.write_fixture_archive()
         result = self.change('update_archive', mod='A', archive=str(self.archive), name='Staged', activate_update=True)
         self.assertTrue(result['active'])
         self.assertFalse(self.ops.is_active('A'))

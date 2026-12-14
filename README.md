@@ -17,7 +17,7 @@ Use Codex to inspect and manage a running Mod Organizer 2. This independent fork
 
 Use MO2 with Python plugin support and an external Python installation. The connector was tested with Python 3.13 and 3.15.
 
-1. On the [latest branch](https://github.com/pondturtle/mo2-codex-bridge/tree/latest), choose **Code → Download ZIP**. Extract into an empty folder. Open PowerShell in the folder containing `setup.py`.
+1. Download [MO2-Codex-Bridge-0.4.0.zip](https://github.com/pondturtle/mo2-codex-bridge/releases/download/v0.4.0/MO2-Codex-Bridge-0.4.0.zip) and extract it into an empty folder. Open `START HERE.txt` or follow the steps below in PowerShell from the folder containing `setup.py`. Do not install the ZIP as a game mod.
 2. Finish pending jobs. Close MO2 and its connector clients. Keep other installers and sync tools out of the installation folders until setup finishes.
 3. Substitute your MO2 folder below. The first command checks the paths. The second verifies the source files, installs both components and registers the connector with the Codex CLI.
 
@@ -47,6 +47,8 @@ Open MO2 and ask Codex to confirm the bridge version and active profile. Try “
 
 ## Known issues
 
+- **Game support.** Verified plugin changes, mod placement and renaming, and saved-profile comparisons require Skyrim Special Edition (SSE). Some read-only tools may work with other games.
+- **Duplicated MO2 rules.** The bridge keeps its own list of Skyrim INI files and repeats MO2’s rule for guessing the original mod name from a backup. These rules can fall out of sync with MO2.
 - A busy job can temporarily block **Run**. Check the bridge panel for the reason. Large conflict, archive or recovery checks can delay MO2.
 - An uncertain game or tool exit can require a restart after closing the tools. Automatic SKSE exit recovery requires Windows 11 build 26100.4770 or later.
 - If plugin state is unknown, refresh MO2 before editing. Renames require reliable folder monitoring. Some installers need manual input. Quick Install stops if the destination changes.

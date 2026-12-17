@@ -54,4 +54,8 @@ Open **Tools → MO2 Codex Bridge**. You can allow changes while leaving permane
 
 [More limitations and workarounds](GUIDE.md#troubleshooting) · [Agent reference](AGENT-REFERENCE.md)
 
+## Acknowledgements
+
+Thanks to [wolfik1438](https://www.nexusmods.com/profile/wolfik1438) for sharing their PowerShell scripts and advice on checking mod versions and DLL dependencies before installation.
+
 An independent fork of [shadowpendant69/mo2-codex-bridge](https://github.com/shadowpendant69/mo2-codex-bridge). [MIT license](LICENSE)

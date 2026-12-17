@@ -21,6 +21,8 @@ class ConfigurationRecoveryTests(unittest.TestCase):
         self.ops = test_bridge.Operations(self.organizer, types.SimpleNamespace(
             ModState=test_bridge.ModState, PluginState=test_bridge.PluginState, GuessedString=str),
             self.root / 'data', lambda: None, wait_until=lambda check, timeout: check())
+        # No Qt view in this fixture. Model an unlocked source for refreshes.
+        self.enterContext(mock.patch('mo2_codex_bridge.plugin_order_locks.live_locked_names', return_value=()))
         self.path = self.root / 'mods/A/options.ini'
         self.path.write_bytes(b'[Settings]\r\nValue=old\r\n')
 
@@ -103,12 +105,14 @@ class ConfigurationRecoveryTests(unittest.TestCase):
         self.assertIn(b'Value=new', self.path.read_bytes())
 
     def test_profile_backup_refuses_other_profile_with_identical_contents(self):
+        self.organizer.add_profile_inis()
         profile_ini = self.root / 'profile/skyrim.ini'
         profile_ini.write_bytes(b'old profile A')
         written = self.change('write_config', scope='profile', path='skyrim.ini',
                               expected_sha256=digest(profile_ini.read_bytes()), text='same current contents')
         other = self.root / 'profile-B'
         other.mkdir()
+        self.organizer.add_profile_inis(other)
         (other / 'skyrim.ini').write_bytes(profile_ini.read_bytes())
         self.organizer.profileName = lambda: 'Profile B'
         self.organizer.profilePath = lambda: str(other)

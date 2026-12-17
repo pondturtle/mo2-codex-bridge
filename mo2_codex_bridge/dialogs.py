@@ -1,9 +1,11 @@
 """Controls scoped exclusively to the native installer opened by a bridge job."""
 import json
-from PyQt6 import sip
+from uuid import uuid4
 
+from PyQt6 import sip
 from PyQt6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog,
-                             QLabel, QLineEdit, QMessageBox)
+                             QCheckBox, QGroupBox, QLabel, QMessageBox,
+                             QPushButton, QRadioButton, QStackedWidget)
 
 from .common import digest
 
@@ -38,25 +40,147 @@ def _native_archive_job(owner):
         return active
 
 
-def _supported_installer(dialog):
-    # A tool may not interact with unrelated MO2 settings, authentication or file pickers.
-    if not isinstance(dialog, QDialog) or isinstance(dialog, QMessageBox) or sip.isdeleted(dialog):
-        return False
-    identity = (dialog.objectName() + ' ' + dialog.windowTitle()).lower()
-    return any(term in identity for term in ('simpleinstalldialog', 'fomodinstallerdialog', 'fomoddialog', 'manualinstalldialog', 'mod installation'))
+_QUICK = 'SimpleInstallDialog'
+_FOMOD = 'FomodInstallerDialog'
+_BUTTONS = {
+    _QUICK: ('okBtn', 'manualBtn', 'cancelBtn'),
+    _FOMOD: ('prevBtn', 'nextBtn', 'manualBtn', 'cancelBtn'),
+}
 
 
-def installer_widget(owner):
-    if _native_archive_job(owner) is not None:
-        dialog = QApplication.activeModalWidget()
-        if _supported_installer(dialog):
-            return dialog
+class _Controls(dict):
+    """Hold Qt wrappers until the next observation or archive context exit."""
+
+
+def _kind(dialog):
+    if (isinstance(dialog, QDialog) and not isinstance(dialog, QMessageBox)
+            and not sip.isdeleted(dialog) and dialog.isVisible()):
+        name = dialog.objectName()
+        if name in _BUTTONS and dialog.metaObject().className() == name:
+            return name
+
+
+def _identity(widget):
+    return str(sip.unwrapinstance(widget))
+
+
+def _option_group(widget, page):
+    # FOMOD readInstallStep nests the group in a scroll area's frame.
+    group = widget.parentWidget()
+    if not isinstance(group, QGroupBox) or group is page:
+        return None
+    ancestor = group
+    for _ in range(8):
+        ancestor = ancestor.parentWidget()
+        if ancestor is page:
+            return group
+        if ancestor is None or isinstance(ancestor, QGroupBox):
+            break
+
+
+def _inspect(dialog, kind, active):
+    # Do not infer roles from localized text. Only these native dialogs and
+    # their direct navigation buttons have a known destination contract.
+    combos = dialog.findChildren(QComboBox)
+    if len(combos) != 1:
+        return
+    target = combos[0]
+    if (sip.isdeleted(target) or target.objectName() != 'nameCombo'
+            or target.parentWidget() is not dialog or not target.isVisible()):
+        return
+    controls = _Controls()
+    controls[_identity(target)] = target
+    items = [dict(id=_identity(target), name='nameCombo', kind='choice',
+                  enabled=target.isEnabled(), value=target.currentText(), editable=False)]
+    result = dict(installer_open=True, dialog_id=_identity(dialog), title=dialog.windowTitle(),
+                  installer_kind=kind, install_job_id=active['job_id'], controls=items)
+    refs = [active, dialog, target]
+    titles = []
+    page = None
+    if kind == _FOMOD:
+        stacks = dialog.findChildren(QStackedWidget)
+        if len(stacks) != 1 or stacks[0].objectName() != 'stepsStack' or stacks[0].window() is not dialog:
+            return
+        stack = stacks[0]
+        refs.append(stack)
+        # transformToSmallInstall hides the stack for required-only installs.
+        if stack.isVisible():
+            page = stack.currentWidget()
+            if not isinstance(page, QGroupBox) or not page.isVisible() or page.parentWidget() is not stack:
+                return
+            refs.append(page)
+            titles.append(page.title())
+            result['page'] = dict(index=stack.currentIndex(), title=page.title()[:256], id=_identity(page))
+    roles = set()
+    for widget in dialog.findChildren(QAbstractButton):
+        if sip.isdeleted(widget):
+            return
+        name = widget.objectName()
+        if name in _BUTTONS[kind]:
+            if (name in roles or not isinstance(widget, QPushButton) or widget.isCheckable()
+                    or widget.parentWidget() is not dialog):
+                return
+            roles.add(name)
+        elif kind != _FOMOD or name not in {'choice', 'none'}:
+            # E.g. screenshotExpand, combobox internals, and other tool buttons.
+            continue
+        if not widget.isVisible():
+            continue
+        item = dict(id=_identity(widget), name=name, enabled=widget.isEnabled(), kind='button',
+                    text=widget.text(), checkable=widget.isCheckable(), checked=widget.isChecked())
+        if name in {'choice', 'none'}:
+            if (page is None or not isinstance(widget, (QRadioButton, QCheckBox))
+                    or (name == 'none' and not isinstance(widget, QRadioButton)) or not widget.isCheckable()):
+                return
+            group = _option_group(widget, page)
+            if group is None:
+                return
+            explicit = widget.group()
+            refs.extend((group, explicit))
+            titles.append(group.title())
+            item.update(group=group.title()[:256], group_id=_identity(explicit if explicit is not None else group),
+                        exclusive=_exclusive(widget))
+        if item['id'] in controls:
+            return
+        items.append(item)
+        refs.append(widget)
+        controls[item['id']] = widget
+    if roles != set(_BUTTONS[kind]):
+        return
+    result['labels'] = [w.text() for w in dialog.findChildren(QLabel)
+                        if w.isVisible() and w.parentWidget() is dialog and w.objectName() in {
+                            'label', 'label_2', 'label_3', 'label_4', 'versionLabel', 'authorLabel', 'websiteLabel'}]
+    controls.refs = refs
+    controls.signature = digest(json.dumps([result, titles, active['action'], active['params'].get('name')],
+                                           sort_keys=True).encode())
+    return result, controls
+
+
+def _active_dialog(owner, active):
+    dialog = None if active is None else QApplication.activeModalWidget()
+    evidence = getattr(owner, '_archive_install_evidence', None)
+    if dialog is not None and evidence is not None:
+        # MO2 pumps events in a modal QProgressDialog while extracting.
+        # It cannot choose a destination. Other modals may be a handoff.
+        try:
+            if (isinstance(dialog, QDialog) and not sip.isdeleted(dialog)
+                    and dialog.metaObject().className() == 'QProgressDialog'):
+                return None
+        except RuntimeError:
+            pass  # A disappearing dialog cannot preserve acceptance.
+        evidence.pop('fomod_accepted', None)
+    return dialog
 
 
 def state(owner):
     active = _native_archive_job(owner)
-    dialog = None if active is None else QApplication.activeModalWidget()
-    if not _supported_installer(dialog):
+    dialog = _active_dialog(owner, active)
+    try:
+        kind = _kind(dialog)
+        inspected = _inspect(dialog, kind, active) if kind else None
+    except RuntimeError:
+        inspected = None  # A Qt object disappeared during inspection.
+    if not inspected:
         owner.installer_dialog = None
         owner.installer_controls = {}
         if dialog is None or sip.isdeleted(dialog):
@@ -69,33 +193,18 @@ def state(owner):
             result.update(modal_kind='message_box',
                           standard_buttons=[button.name for button in QMessageBox.StandardButton if button and buttons & button])
         return result
-    controls = []
+    result, controls = inspected
+    old = getattr(owner, 'installer_controls', None)
+    # A SIP address can be reused after deletion. Bind the challenge to
+    # the actual wrappers and parent job, including the visible group path.
+    if (isinstance(old, _Controls) and old.signature == controls.signature
+            and len(old.refs) == len(controls.refs) and all(a is b for a, b in zip(old.refs, controls.refs))):
+        controls.revision = old.revision
+    else:
+        controls.revision = uuid4().hex
+    result['dialog_revision'] = controls.revision
     owner.installer_dialog = dialog
-    owner.installer_controls = {}
-    widgets = dialog.findChildren(QAbstractButton) + dialog.findChildren(QComboBox) + dialog.findChildren(QLineEdit)
-    for widget in widgets:
-        if not widget.isVisible():
-            continue
-        item = {'id': str(sip.unwrapinstance(widget)), 'name': widget.objectName(), 'enabled': widget.isEnabled()}
-        if isinstance(widget, QAbstractButton):
-            item.update(kind='button', text=widget.text(), checkable=widget.isCheckable(), checked=widget.isChecked())
-            if widget.isCheckable():
-                group = widget.group()
-                item.update(exclusive=_exclusive(widget), group_id=str(sip.unwrapinstance(group)) if group is not None else None)
-        elif isinstance(widget, QComboBox):
-            item.update(kind='choice', value=widget.currentText(), index=widget.currentIndex(),
-                        choices=[widget.itemText(i) for i in range(widget.count())])
-        elif isinstance(widget, QLineEdit):
-            # Installer names are visible; password or hidden fields never appear here.
-            if widget.echoMode() != QLineEdit.EchoMode.Normal:
-                continue
-            item.update(kind='text', value=widget.text(), editable=not widget.isReadOnly())
-        controls.append(item)
-        owner.installer_controls[item['id']] = widget
-    result = {'installer_open': True, 'dialog_id': str(sip.unwrapinstance(dialog)), 'title': dialog.windowTitle(),
-              'labels': [w.text() for w in dialog.findChildren(QLabel) if w.isVisible()],
-              'controls': controls, 'install_job_id': active.get('job_id')}
-    result['dialog_revision'] = digest(json.dumps(result, sort_keys=True).encode())
+    owner.installer_controls = controls
     return result
 
 
@@ -128,22 +237,21 @@ def _exclusive(widget):
     return group.exclusive() if group is not None else widget.autoExclusive()
 
 
-def _check_quick_destination(owner, job_id):
-    # A fresh revision may already show a different name. Re-read the live
-    # selection after the final permission check, including for automatic OK.
+def _check_destination(owner, job_id):
     dialog = owner.installer_dialog
     active = _native_archive_job(owner)
     expected = active['params'].get('name') if active and active.get('job_id') == job_id else None
     try:
-        names = [w for w in dialog.findChildren(QComboBox) if w.objectName() == 'nameCombo']
+        names = dialog.findChildren(QComboBox)
         if (isinstance(expected, str) and expected and dialog is QApplication.activeModalWidget()
                 and len(names) == 1 and not sip.isdeleted(names[0]) and names[0].isVisible()
+                and names[0].objectName() == 'nameCombo' and names[0].parentWidget() is dialog
                 and names[0].currentText() == expected):
-            return
+            return expected
     except RuntimeError:
-        pass  # The Qt control disappeared before confirmation.
+        pass
     raise _InstallerDestinationUnverified(
-        'Cannot confirm the approved Quick Install destination. Check the original job and installer name.', job_id)
+        'Cannot confirm the approved installer destination. Check the original job and installer name.', job_id)
 
 
 def choose(owner, params):
@@ -168,62 +276,61 @@ def choose(owner, params):
     elif isinstance(widget, QComboBox):
         if 'checked' in params:
             raise _InstallerPreflightRefusal('Combo choices do not accept a checked value', job_id)
-        dialog = installer_widget(owner)
-        if dialog.objectName() == 'SimpleInstallDialog':
-            raise _InstallerPreflightRefusal('The archive target name is fixed by the install request', job_id)
-        index = params.get('index')
-        if type(index) is not int or not 0 <= index < widget.count():
-            raise _InstallerPreflightRefusal('Invalid choice index', job_id)
-    elif isinstance(widget, QLineEdit):
-        raise _InstallerPreflightRefusal('Text fields are inspect-only; change archive names in the install request', job_id)
+        raise _InstallerPreflightRefusal('The archive target name is fixed by the install request', job_id)
     else:
         raise _InstallerPreflightRefusal('Unsupported installer control', job_id)
-    # Re-read the full dialog immediately before the user action. In particular,
-    # never queue a later click against a dialog/revision that may have changed.
+
     _authorize(owner, params)
-    if owner.installer_controls.get(params.get('control_id')) is not widget or sip.isdeleted(widget):
+    dialog = owner.installer_dialog
+    if owner.installer_controls.get(control_id) is not widget or sip.isdeleted(widget):
         raise _InstallerStateChanged('Installer control changed before selection')
-    if (isinstance(widget, QAbstractButton) and widget.objectName() in {'okBtn', 'nextBtn'}
-            and owner.installer_dialog.objectName() == 'SimpleInstallDialog'):
-        _check_quick_destination(owner, job_id)
-    # The policy callback may disable a control after the revision was read.
-    # Qt silently ignores click() on disabled buttons.
-    if sip.isdeleted(widget) or not widget.isEnabled() or not widget.isVisible():
+    if not widget.isEnabled() or not widget.isVisible():
         raise _InstallerPreflightRefusal('Installer control is unavailable', job_id)
-    if isinstance(widget, QAbstractButton):
-        if widget.isCheckable():
-            changed = widget.isChecked() != desired
-            if changed:
-                widget.click()  # Emits clicked and respects native/exclusive choice handling.
-            if sip.isdeleted(widget) or widget.isChecked() != desired:
-                raise RuntimeError('Native installer did not retain the requested selection; inspect installer_state')
-            after = state(owner)
-            return {'selection_applied': True, 'changed': changed, 'control_id': params['control_id'],
-                    'installer_state': after}
-        widget.click()
-        return {'selection_applied': True, 'control_id': params['control_id'], 'action': 'clicked'}
-    widget.setCurrentIndex(index)
-    if sip.isdeleted(widget) or widget.currentIndex() != index:
-        raise RuntimeError('Native installer did not retain the requested choice; inspect installer_state')
-    return {'selection_applied': True, 'control_id': params['control_id'], 'installer_state': state(owner)}
+    role = widget.objectName()
+    approved = _check_destination(owner, job_id) if role in {'okBtn', 'nextBtn', 'manualBtn'} else None
+    # A permissions callback may have replaced the dialog, control or page.
+    if state(owner).get('dialog_revision') != current['dialog_revision']:
+        raise _InstallerStateChanged('Installer changed before selection')
+    evidence = getattr(owner, '_archive_install_evidence', None)
+    parent = owner.active_job
+    target = owner.installer_controls[current['controls'][0]['id']]
+    owner.installer_controls = {}  # Consume this challenge before any signal can re-enter.
+    if widget.isCheckable():
+        changed = widget.isChecked() != desired
+        if changed:
+            widget.click()  # Respect native dependency and exclusivity handling.
+        if sip.isdeleted(widget) or widget.isChecked() != desired:
+            raise RuntimeError('Native installer did not retain the requested selection; inspect installer_state')
+        return {'selection_applied': True, 'changed': changed, 'control_id': control_id,
+                'installer_state': state(owner)}
+    widget.click()
+    # Next also finishes when no further conditional page is visible.
+    # Button text (including a translated "Install") is never evidence.
+    if (role == 'nextBtn' and evidence is not None and not sip.isdeleted(dialog)
+            and not dialog.isVisible() and dialog.result() == QDialog.DialogCode.Accepted.value
+            and QApplication.activeModalWidget() is None
+            and not sip.isdeleted(target) and target.currentText() == approved
+            and _native_archive_job(owner) is parent
+            and evidence is getattr(owner, '_archive_install_evidence', None)):
+        evidence['fomod_accepted'] = (job_id, approved)
+    return {'selection_applied': True, 'control_id': control_id, 'action': 'clicked'}
 
 
 def accept_quick_install(owner):
     try:
-        dialog = installer_widget(owner)
-        if dialog is None or dialog.objectName() != 'SimpleInstallDialog':
+        if _kind(_active_dialog(owner, _native_archive_job(owner))) != _QUICK:
             return
-        combo = dialog.findChild(QComboBox, 'nameCombo')
-        button = dialog.findChild(QAbstractButton, 'okBtn')
-        expected = owner.active_job['params'].get('name')
-        if (combo is not None and button is not None and not sip.isdeleted(combo) and not sip.isdeleted(button)
-                and combo.currentText() == expected and not button.isCheckable()
-                and button.isVisible() and button.isEnabled()):
-            current = state(owner)
-            if not current['installer_open'] or owner.installer_dialog is not dialog:
+        current = state(owner)
+        if current.get('installer_kind') != _QUICK:
+            return
+        target = current['controls'][0]
+        if target['value'] != owner.active_job['params'].get('name'):
+            return
+        for button in current['controls']:
+            if button['name'] == 'okBtn' and button['enabled']:
+                choose(owner, {'dialog_id': current['dialog_id'], 'dialog_revision': current['dialog_revision'],
+                               'control_id': button['id']})
                 return
-            choose(owner, {'dialog_id': current['dialog_id'], 'dialog_revision': current['dialog_revision'],
-                           'control_id': str(sip.unwrapinstance(button))})
     except (_InstallerPreflightRefusal, RuntimeError):
         # A stale or deleted Qt control must not escape the automatic timer callback.
         return

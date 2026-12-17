@@ -2,6 +2,30 @@
 
 Each entry compares a published version with the previous published version.
 
+## 0.5
+
+### Performance and token use
+
+- **Substantially lower token use.** A full snapshot of 1,000 mods and 200 plugins used about 20,000 fewer tokens than in 0.4, a 21% drop. The new compact report showed the same 128 file conflicts with about 60% fewer tokens.
+- **Lower memory use.** The bridge used roughly half as much temporary memory during that conflict scan.
+- **Less disk activity.** Moving, renaming and updating mods takes fewer repeated reads. Asking for a priority a mod already has no longer creates a redundant backup.
+
+These figures come from controlled tests. Savings vary with your mod list and the question you ask.
+
+### New
+
+- Preview what enabling or disabling a mod would do to your plugins.
+- Check several mods or file conflicts at once, browse Overwrite and search local downloads.
+- Ask MO2 for more detail about mod versions, plugin flags and which profiles use separate saves or settings.
+
+### Fixes
+
+- Updates now catch last-minute changes to files and permissions before moving or enabling the replacement.
+- Interrupted updates are easier to investigate. The bridge checks the latest recovery records before offering to continue.
+- The bridge waits for MO2 to finish refreshing after a tool exits and does a better job of preserving plugin choices and locked positions.
+- Installations stop when Nexus file details conflict. If an installer’s output can’t be verified, activating it requires explicit approval.
+- Interrupted upgrades preserve the information needed to recover both the bridge and its connector.
+
 ## 0.4
 
 Changes since 3.6 (`0.3.6`). The bridge and installer report `0.4.0`.

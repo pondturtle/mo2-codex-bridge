@@ -25,6 +25,15 @@ from .nexus_downloads import NexusDownloads
 from . import dialogs
 
 
+# All new actions wait by default. These controls do not depend on MO2's
+# refreshed mod, profile or provider lists. Installer controls bypass tick.
+_REFRESH_INDEPENDENT = frozenset({
+    'status', 'api_capabilities', 'action_help', 'logs', 'backups',
+    'recovery_storage', 'search_recovery_history', 'downloads',
+    'nexus_files', 'nexus_find_archive', 'nexus_download_status',
+})
+
+
 class BridgePlugin(mobase.IPluginTool):
     def __init__(self):
         super().__init__()
@@ -33,6 +42,7 @@ class BridgePlugin(mobase.IPluginTool):
         self.busy = False
         self.active_staged_inspection = None
         self.archive_native_active = False
+        self._archive_install_evidence = None
         self.stopping = False
         self.server = None
         self.timer = None
@@ -95,6 +105,8 @@ class BridgePlugin(mobase.IPluginTool):
         # MO2 suppresses launch callbacks while disabled. A quick off/on
         # cycle must never revive old requests or certify unseen tools.
         self.ops.restart_after_plugin_disable = True
+        if getattr(self.ops, "conflict_scans", None) is not None:
+            self.ops.conflict_scans.invalidate()
         if not self.ops.running.global_uncertainty:
             self.ops.running.global_uncertainty = (
                 'Bridge tracking was interrupted. Close games and tools and restart MO2 before making changes.')
@@ -147,7 +159,7 @@ class BridgePlugin(mobase.IPluginTool):
         self.ops.archive_installer = self.archive_installer
         self.jobs = JobStore(self.data)
         self.ops.link_job_backup = lambda backup: self.jobs.link_backup(self.active_job, backup)
-        self.ops.recovery_job = lambda job_id: self.jobs.get(job_id)
+        self.ops.recovery_job = self.jobs.cached_for_recovery
         self.ops.report_job_phase = lambda phase: self.jobs.report_phase(getattr(self, 'active_job', None), phase)
         self.ops.staged_inspection_interruption = lambda: self.active_staged_inspection
         try:
@@ -156,9 +168,14 @@ class BridgePlugin(mobase.IPluginTool):
             mo2_version = None
         self.ops.running = RunningApplications(on_skse_event=self.audit_skse_event, mo2_version=mo2_version)
         self.ops.running.managed_game = lambda: organizer.managedGame()
+        if hasattr(organizer, 'gameFeatures') and hasattr(mobase, 'ScriptExtender'):
+            self.ops.running.script_extender = lambda: organizer.gameFeatures().gameFeature(mobase.ScriptExtender)
         self.ops.running.mods_path = lambda: organizer.modsPath()
         self.ops.running.game_data_path = lambda: organizer.managedGame().dataDirectory().absolutePath()
         self.ops.job_retention = self.jobs.describe
+        observe = getattr(getattr(self.ops, 'conflict_scans', None), 'observe', None)
+        if observe is not None:
+            observe(organizer)
         try:
             if organizer.onPluginDisabled(self.name(), self.plugin_disabled) is False:
                 raise RuntimeError('Disable notification unavailable')
@@ -172,7 +189,10 @@ class BridgePlugin(mobase.IPluginTool):
             # Cosmetic only. Reopening the panel also refreshes it.
             pass
         try:
-            about = organizer.onAboutToRun(self.before_run)
+            # Accept both native overloads. Never forward or record arguments.
+            # The older callback supplies no working-directory evidence.
+            about = organizer.onAboutToRun(
+                lambda executable, directory=None, arguments=None: self.before_run(executable, directory))
             finished = organizer.onFinishedRun(self.finished_run)
             if about is False or finished is False:
                 self.ops.running.global_uncertainty = 'Required MO2 launch callback registration failed'
@@ -296,6 +316,8 @@ class BridgePlugin(mobase.IPluginTool):
         self.main_window.statusBar().showMessage(message, 8000)
 
     def before_run(self, executable, *args):
+        if getattr(self.ops.running, 'on_owner_thread', lambda: True)() is False:
+            return False
         # A nested native dialog/event loop must not launch a game in the
         # middle of a bridge mutation. Read-only verification can yield.
         inspection = getattr(self, 'active_staged_inspection', None) if self.busy else None
@@ -312,19 +334,25 @@ class BridgePlugin(mobase.IPluginTool):
                 return False
         if self.ops.nexus is not None:
             self.ops.nexus.cancel_archive_reads()
-        self.ops.running.starting(str(executable))
+        self.ops.running.starting(executable, *args[:1])
         if inspection is not None:
             inspection.set()
         return True
 
     def finished_run(self, executable, *args):
-        self.ops.running.finished(str(executable), args[0] if args else None)
+        # OrganizerCore::afterRun requests a rebuild before notifying us.
+        # Its finish signal proves neither exit nor refreshed profile state.
+        self._tool_refresh = object()
+        self.ops.running.finished(executable, args[0] if len(args) == 1 else None)
 
     def select_profile(self, name):
         combo = self.main_window.findChild(QComboBox, 'profileBox')
-        if combo is None or combo.findText(name) < 0:
+        # MainWindow::on_profileBox_currentIndexChanged ignores disabled
+        # controls and uses row zero to open the profile manager.
+        index = combo.findText(name) if combo is not None and combo.isEnabled() else -1
+        if index <= 0 or combo.itemText(index) != name:
             raise ValueError('MO2 profile selector does not contain this profile')
-        combo.setCurrentIndex(combo.findText(name))
+        combo.setCurrentIndex(index)
 
     def before_native_write(self):
         if not self.connection_allows_write():
@@ -339,10 +367,25 @@ class BridgePlugin(mobase.IPluginTool):
         self.before_native_write()
         if self.archive_native_active:
             raise RuntimeError('The bridge already owns an active installer')
+        # Keep a dialog acknowledgement local to this one native call. A
+        # subsequent job, an exception or even a reused window cannot inherit it.
+        parent = getattr(self, 'active_job', None) or {}
+        name = parent.get('params', {}).get('name')
+        expected = (parent.get('job_id'), name)
+        evidence = self._archive_install_evidence = {}
         self.archive_native_active = True
+        approved = False
         try:
-            yield
+            yield evidence
+            approved = (parent is getattr(self, 'active_job', None) and expected[0] and name
+                        and parent.get('action') in ('install_archive', 'update_archive')
+                        and (parent.get('job_id'), parent['params'].get('name')) == expected
+                        and evidence.get('fomod_accepted') == expected)
         finally:
+            evidence.clear()
+            if approved:
+                evidence['fomod_approved_name'] = name
+            self._archive_install_evidence = None
             self.archive_native_active = False
             self.installer_dialog = None
             self.installer_controls = {}
@@ -387,34 +430,76 @@ class BridgePlugin(mobase.IPluginTool):
 
     def refresh_sync(self):
         """Wait for MO2's documented asynchronous refresh without blocking Qt events."""
-        self.organizer.refresh(True)
-        self.wait_for_native_refresh()
+        # Do not pump an unrelated Qt event loop between a caller's final
+        # authorization and refresh(True), which can itself save profile data.
+        phase = 'before_request'
+        try:
+            self.wait_for_native_idle(wait=False)
+            phase = 'request'
+            self._refresh_pending = True
+            try:
+                self.organizer.refresh(True)
+                phase = 'completion'
+                if not self.wait_for_native_refresh():
+                    raise RuntimeError('Could not observe the requested MO2 rebuild. Inspect the job before retrying.')
+            finally:
+                self._refresh_pending = False
+            phase = 'after_completion'
+            self.wait_for_native_idle(wait=False)
+        except Exception as error:
+            error.bridge_failure = {**getattr(error, 'bridge_failure', {}), 'refresh_phase': phase}
+            raise
 
-    def wait_for_native_idle(self):
-        # MO2 can discard a new directory rebuild while an older one runs.
-        if self.wait_for_native_refresh() and self.organizer.onNextRefresh(lambda: None, True):
+    def wait_for_native_idle(self, *, wait=True):
+        # OrganizerCore::refreshDirectoryStructure discards overlapping work.
+        # A queued callback can itself start another rebuild. Require an
+        # immediate callback, not just a disconnected subscription.
+        # Core clears its busy flag before callbacks and refreshLists.
+        # Keep nested reads and refreshes out until the native stack returns.
+        if getattr(self, '_refresh_pending', False):
+            raise RuntimeError('A bridge refresh is still in progress.')
+        if wait:
+            self._refresh_pending = True
+            try:
+                if not self.wait_for_native_refresh():
+                    return
+            finally:
+                self._refresh_pending = False
+        idle = []
+        if self.organizer.onNextRefresh(lambda: idle.append(True), True) or not idle:
             raise RuntimeError('MO2 started another refresh. Inspect live state before retrying.')
 
     def wait_for_native_refresh(self):
+        loop = None
+        done = False
+
+        def completed():
+            nonlocal done
+            done = True
+            if loop is not None:
+                loop.quit()
+
+        queued = self.organizer.onNextRefresh(completed, True)
+        if done:
+            if queued:
+                raise RuntimeError('MO2 reported an inconsistent refresh callback.')
+            return False
+        if not queued:
+            raise RuntimeError('MO2 refresh callback is unavailable. Inspect live state before retrying.')
         loop = QEventLoop()
-        done = [False]
         timeout = QTimer()
         timeout.setSingleShot(True)
         timeout.timeout.connect(loop.quit)
-
-        def completed():
-            done[0] = True
-            loop.quit()
-
-        self.organizer.onNextRefresh(completed, True)
-        waited = not done[0]
-        if waited:
+        try:
             timeout.start(15000)
             loop.exec()
-        timeout.stop()
-        if not done[0]:
+        finally:
+            timeout.stop()
+            # A late callback must not hold or signal a completed event loop.
+            loop = None
+        if not done:
             raise RuntimeError('MO2 refresh timed out. Inspect live state before retrying.')
-        return waited
+        return True
 
     def start(self, main_window):
         if (self.owner_error is not None or self.stopping or self.server is not None
@@ -507,7 +592,20 @@ class BridgePlugin(mobase.IPluginTool):
         if not isinstance(self.jobs, JobStore):
             self.jobs = JobStore(self.data, self.jobs)
         job = self.jobs.get(job_id)
-        return public_job(job, clock=self.jobs.clock) if job else None
+        if not job:
+            return None
+        result = public_job(job, clock=self.jobs.clock)
+        # This is a live capability, never a persisted claim. If it disappears
+        # the caller can immediately resume its legacy installer helper.
+        if (result.get('status') == 'running' and result.get('action') in ('install_archive', 'update_archive')
+                and job is getattr(self, 'active_job', None) and self.busy and not self.stopping):
+            try:
+                timer = getattr(self, 'observation_timer', None)
+                if timer is not None and timer.isActive() is True:
+                    result['quick_install_observer'] = True
+            except RuntimeError:
+                pass  # The Qt timer has already been destroyed.
+        return result
 
     def fail_job(self, job, error, *, phase, changes_may_have_occurred=False):
         details = getattr(error, 'bridge_failure', None)
@@ -637,6 +735,12 @@ class BridgePlugin(mobase.IPluginTool):
         listings = getattr(self.ops, 'recovery_history_listings', None)
         if listings is not None:
             listings.prune()
+        # A nested Qt loop can deliver this timer during a page. Do not close
+        # its iterator while dispatch still owns it.
+        if not self.busy:
+            scans = getattr(self.ops, 'conflict_scans', None)
+            if scans is not None:
+                scans.prune()
         if self.busy and self.archive_native_active and self.connection_allows_write():
             dialogs.accept_quick_install(self)
 
@@ -658,6 +762,26 @@ class BridgePlugin(mobase.IPluginTool):
         self.active_job = job
         finish_phase = getattr(self.jobs, 'finish_phase', lambda job: None)
         try:
+            refresh = getattr(self, '_tool_refresh', None)
+            if refresh is not None and job['action'] not in _REFRESH_INDEPENDENT:
+                # Core can show a modal error while rebuilding an empty
+                # plugin list, after its directory busy flag has cleared.
+                # Preserve the pending observation through that nested loop.
+                if QApplication.activeModalWidget() is not None:
+                    raise RuntimeError('Close the MO2 dialog before checking refreshed lists after tool exit.')
+                # A nonmodal Qt event loop can also run this timer inside
+                # the core callbacks or the subsequent refreshLists pass.
+                # MO2 normally dispatches from QApplication.exec (level 1).
+                timer = getattr(self, 'timer', None)
+                if timer is not None and timer.thread().loopLevel() > 1:
+                    raise RuntimeError('MO2 is still processing events after tool exit. '
+                                       'Check the refreshed lists when MO2 returns to its main window.')
+                # The first list-dependent read can guide the next change.
+                # Wait once even if the caller never requests a snapshot.
+                self.wait_for_native_idle()
+                if self.stopping or self._tool_refresh is not refresh:
+                    raise RuntimeError('MO2 changed during the post-tool refresh. Inspect state before retrying.')
+                self._tool_refresh = None
             if job['action'] == 'inspect_staged_update':
                 self.active_staged_inspection = Event()
             if not self.isActive():
@@ -671,6 +795,9 @@ class BridgePlugin(mobase.IPluginTool):
                     raise RuntimeError('Changes are disabled in MO2 Codex Bridge settings')
                 if QApplication.activeModalWidget() is not None:
                     raise RuntimeError('Close the current MO2 dialog before modifying mods')
+            elif (job['action'] == 'read_config' and job['params'].get('scope') == 'profile'
+                  and QApplication.activeModalWidget() is not None):
+                raise RuntimeError('Close the current MO2 dialog before inspecting saved profile settings')
             operation_started = True
             result = self.ops.dispatch(job['action'], job['params'])
             if job['action'] == 'update_archive':

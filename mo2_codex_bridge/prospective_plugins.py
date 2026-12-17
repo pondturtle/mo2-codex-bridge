@@ -1,13 +1,15 @@
 """Confined TES4-header proof before activating newly installed mod contents."""
+from contextlib import nullcontext
 import hashlib
 import heapq
 import os
 from pathlib import Path
 
-from .common import contained_path, safe_name
+from .common import contained_path, safe_existing_name, safe_name
 from .optional_plugin_preview import _provider, _verify_provider_location
-from .order_recovery import SKYRIM_SE_FULL_PLUGIN_LIMIT, validate_plugin_state
+from .order_recovery import SKYRIM_SE_FULL_PLUGIN_LIMIT, require_plugin_header, validate_plugin_state
 from .plugin_identity import plugin_filename_key, windows_name_key
+from .persistence import require_safe_plugin_names
 from .nexus_archive import _stable_read
 from .profile_usage import _bounded, _lexical, _plain_name, _safe_stat
 
@@ -29,18 +31,45 @@ def _header_bytes(stream, file_bytes, name, budget):
     return header, body
 
 
-def read_headers(ops, name, *, preview=False):
+def _preview_entries(root):
+    # Windows enumeration already gives us kind and link information.
+    # Avoid a Path and additional queries for each unrelated root entry.
+    _safe_stat(root, directory=True)
+    with os.scandir(root) as entries:
+        for entry in _bounded(entries, 4096, 'Replacement root entries'):
+            if entry.is_symlink() or (hasattr(entry, 'is_junction') and entry.is_junction()):
+                raise ValueError('Linked new mod contents prevent activation proof')
+            if entry.name[-4:].lower() in _SUFFIXES:
+                if len(entry.name) == 4:
+                    raise ValueError('A plugin filename is missing its stem')
+                yield root / safe_existing_name(entry.name)
+
+
+def read_headers(ops, name, *, preview=False, budget=None, activating=False, held=None):
     mod = ops.mod(name, writable=True)
     root = contained_path(ops.o.modsPath(), name)
     if root != Path(mod.absolutePath()).resolve() or not root.is_dir():
         raise ValueError('New mod folder identity cannot be proved')
+    entries = _preview_entries(root) if preview else root.iterdir()
+    if preview and budget is not None:
+        entries = _bounded(entries, 256, 'Affected plugins')
+        if activating:
+            require_safe_plugin_names(ops.o, {path.name: True for path in entries})
+    return _read_plugin_paths(name, entries, preview, budget, held)
+
+
+def read_provider_header(root, name, plugin, budget, held=None):
+    """Use the same bounded TES4 proof for one existing or fallback winner."""
+    if not _plain_name(plugin) or Path(plugin).suffix.lower() not in _SUFFIXES:
+        raise ValueError('Invalid plugin name in provider evidence')
+    _safe_stat(root, directory=True)
+    return _read_plugin_paths(name, [root / safe_existing_name(plugin)], True, budget, held)[plugin_filename_key(plugin)]
+
+
+def _read_plugin_paths(name, entries, preview, budget, held=None):
     result = {}
-    entries = root.iterdir()
-    remaining = None
-    if preview:
-        _safe_stat(root, directory=True)
-        entries = _bounded(entries, 4096, 'Replacement root entries')
-        remaining = 8 * 1024 * 1024
+    if preview and budget is None:
+        budget = [8 * 1024 * 1024]
     for path in sorted(entries, key=lambda item: item.name.casefold()):
         if path.is_symlink() or (hasattr(path,'is_junction') and path.is_junction()):
             raise ValueError('Linked new mod contents prevent activation proof')
@@ -55,10 +84,15 @@ def read_headers(ops, name, *, preview=False):
                 raise ValueError('A hard-linked replacement plugin cannot be previewed: ' + path.name)
             # Reuse the read-only Windows handle proof, including leaf reparse
             # and hard-link rejection, without reading the whole plugin.
-            with _stable_read(path, 4 * 1024 ** 3) as (stream, size):
-                header, body = _header_bytes(stream, size, path.name, remaining)
+            reader = _stable_read(path, 4 * 1024 ** 3)
+            if held is not None:
+                # A later file must not invalidate an earlier header while
+                # verifying the same toggle. Reuse its original read handle.
+                reader = nullcontext(held.enter_context(reader))
+            with reader as (stream, size):
+                header, body = _header_bytes(stream, size, path.name, budget[0])
                 after = os.fstat(stream.fileno())
-            remaining -= len(header) + len(body)
+            budget[0] -= len(header) + len(body)
         else:
             before = path.stat()
             with path.open('rb') as stream:
@@ -121,6 +155,8 @@ def read_headers(ops, name, *, preview=False):
                      'light':bool(flags&0x200) or path.suffix.casefold()=='.esl',
                      'header_sha256':hashlib.sha256(header+body).hexdigest(),
                      'file_bytes':after.st_size,'mtime_ns':after.st_mtime_ns}
+        if preview:
+            result[key]['file_id'] = [after.st_dev, after.st_ino]
     return result
 
 
@@ -221,6 +257,7 @@ def provider_identity(plugin, mods, resolver=None):
 
 
 def facts(plugin, mods, resolver=None):
+    require_plugin_header(plugin)
     return {'name':plugin_filename_key(plugin['name']),**provider_identity(plugin,mods,resolver),
             'masters':sorted(map(plugin_filename_key, plugin['masters'])),
             'master':plugin['master'],'light':plugin['light']}
@@ -313,7 +350,7 @@ def verify_activation_providers(ops, snapshot, keys):
     _require_activation_providers(ops, original, identities, mods, keys)
 
 
-def _activation_order(expected, existing_order, primary):
+def _activation_order(expected, existing_order, primary, *, append_ordinary=False):
     """Merge new names without changing any original pair's relative order.
 
     MO2 refresh repairs the enlarged master section by moving individual old
@@ -342,13 +379,14 @@ def _activation_order(expected, existing_order, primary):
         for new in introduced:
             precedes(name, new)
     old_rank = {name:index for index,name in enumerate(existing_order)}
+    old_ordinary, new_ordinary = (3, 4) if append_ordinary else (4, 3)
     def rank(name):
         if name == boundary:
             return (2, 0, name)
         master_like = expected[name]['master'] or name.endswith('.esl')
         if name in original:
-            return (0 if master_like else 4, old_rank[name], name)
-        return (1 if master_like else 3, 0, name)
+            return (0 if master_like else old_ordinary, old_rank[name], name)
+        return (1 if master_like else new_ordinary, 0, name)
     ready = [rank(name) for name,count in incoming.items() if count == 0]
     heapq.heapify(ready)
     result = []
@@ -375,6 +413,42 @@ def _inventory(plugins):
     if len(rows) != len(plugins):
         raise ValueError('Current plugin identities are ambiguous')
     return rows
+
+
+def _check_master_cycles(expected):
+    """Walk enabled dependencies after missing and disabled masters are ruled out."""
+    complete = set()
+    for root, item in expected.items():
+        if root in complete or item['active'] is False:
+            continue
+        # Resume each parent at its next master, preserving the first cycle
+        # reported even when the dependency chain exceeds Python's stack.
+        visiting = {root}
+        stack = [(root, iter(item['masters']))]
+        while stack:
+            name, masters = stack[-1]
+            for master in masters:
+                if master in visiting:
+                    raise ValueError('Prospective activation contains a master dependency cycle: ' + master)
+                if master not in complete:
+                    visiting.add(master)
+                    stack.append((master, iter(expected[master]['masters'])))
+                    break
+            else:
+                stack.pop()
+                visiting.remove(name)
+                complete.add(name)
+
+
+def incoming_wins(origin, priorities, new_priority, plugin):
+    """Compare a managed loose file to an already verified loose winner."""
+    if origin in priorities:
+        return new_priority > priorities[origin]
+    if origin == 'overwrite':
+        return False
+    if origin == 'data':
+        return True
+    raise ValueError('Existing plugin provider priority cannot be proved: ' + plugin)
 
 
 def plan_activation(ops, before, current, new_name, headers, *, disabling=None, target_priority=None,
@@ -404,18 +478,12 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
         providers = ProviderIndex(current['mods'])
     for key, header in headers.items():
         old = original.get(key)
-        if old is None or expected[key]['origin']==disabled:
-            wins = True
-        elif expected[key]['origin'] in priorities:
-            wins = new_priority>priorities[expected[key]['origin']]
-        elif expected[key]['origin']=='overwrite':
-            wins = False  # MO2 Overwrite always outranks a regular mod.
-        elif expected[key]['origin']=='data':
-            wins = True
-        else:
-            raise ValueError('Existing plugin provider priority cannot be proved: '+old['name'])
-        if not wins:
+        if (old is not None and expected[key]['origin'] != disabled
+                and not incoming_wins(expected[key]['origin'], priorities, new_priority, old['name'])):
             continue
+        # A new winner can be auto-enabled before the final state is set.
+        # Check its physical name, never a folded inventory key.
+        require_safe_plugin_names(ops.o, {header['name']: True})
         if old is not None and key in primary:
             raise ValueError('New contents would replace a visible primary plugin provider')
         expected[key]={**facts(header,providers,ops.o.resolvePath),'active':old['active'] if old is not None else None}
@@ -433,19 +501,7 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
         for master in item['masters']:
             if master not in expected or expected[master]['active'] is False:
                 raise ValueError('Prospective activation has a missing or disabled master: '+item['name']+' -> '+master)
-    visiting, complete = set(), set()
-    def visit(name):
-        if name in visiting:
-            raise ValueError('Prospective activation contains a master dependency cycle: '+name)
-        if name in complete or expected[name]['active'] is False:
-            return
-        visiting.add(name)
-        for master in expected[name]['masters']:
-            visit(master)
-        visiting.remove(name)
-        complete.add(name)
-    for name in expected:
-        visit(name)
+    _check_master_cycles(expected)
     existing_order = [plugin_filename_key(item['name']) for item in sorted(before['plugins'],key=lambda item:item['priority'])]
     order = _activation_order(expected,existing_order,primary)
     return {'expected':expected,'existing_order':existing_order,'order':order,
@@ -454,7 +510,7 @@ def plan_activation(ops, before, current, new_name, headers, *, disabling=None, 
 
 
 def native_relationship_order(plan, iterator_order, primary, raw_plugins):
-    """Pinned MO2 v2.5.2 pluginlist.cpp 301-342,1518-1599 fingerprint.
+    """Predict MO2 2.5.2 fixPluginRelationships and setPluginPriority.
 
     pluginNames exposes m_ESPs iteration order independently of its mutable
     priority fields. Seed priorities come from the activation plan or an
@@ -462,58 +518,74 @@ def native_relationship_order(plan, iterator_order, primary, raw_plugins):
     """
     iterator = list(map(plugin_filename_key, iterator_order))
     expected = plan['expected']
-    raw = {plugin_filename_key(item['name']):item for item in raw_plugins}
-    exact = {item['name']:plugin_filename_key(item['name']) for item in raw_plugins}
-    if len(raw) != len(raw_plugins) or set(raw) != set(expected):
+    raw = {plugin_filename_key(item['name']): item for item in raw_plugins}
+    if len(raw) != len(raw_plugins) or raw.keys() != expected.keys():
         raise RuntimeError('Native raw plugin facts differ from activation inventory')
-    if len(iterator) != len(set(iterator)) or set(iterator) != set(expected):
+    if len(iterator) != len(raw) or set(iterator) != raw.keys():
         raise RuntimeError('Native plugin iteration inventory differs from activation proof')
-    seed = list(plan.get('native_seed',plan['existing_order']))
-    if len(seed) != len(set(seed)) or not set(plan['existing_order']) <= set(seed) <= set(expected):
+    existing = plan['existing_order']
+    seed = plan.get('native_seed', existing)
+    seeded = set(seed)
+    prior = seeded if existing is seed else set(existing)
+    if len(seed) != len(seeded) or len(existing) != len(prior) or not prior <= seeded <= raw.keys():
         raise RuntimeError('Native relationship seed differs from the preflight inventory')
-    order = seed + [name for name in iterator if name not in seed]
+    order = list(seed) + [name for name in iterator if name not in seeded]
+    positions = {name: index for index, name in enumerate(order)}
     primary = set(map(plugin_filename_key, primary))
-    def master_like(name):
-        # A visible plugin provides the native extension fact. An archive
-        # activation plan only knows the prospective filename and header.
-        return expected[name]['master'] or expected[name].get('light_extension', name.endswith('.esl'))
+    # Core 9c130cbf2f pluginlist.h uses MOBase::FileNameComparator for
+    # m_ESPsByName and masters. UIBase 44201d70f7 ifiletree.h and the explicit
+    # downward move check use Qt::CaseInsensitive. Keep the bridge's Windows
+    # identities in all three lookups, without expanding sharp s to two letters.
+    masters = {}
+    for name, row in raw.items():
+        keys = frozenset(map(plugin_filename_key, row['masters']))
+        planned = expected[name]['masters']
+        if len(keys) != len(row['masters']) or len(keys) != len(planned) or keys != set(planned):
+            raise RuntimeError('Native master identities differ from the preflight inventory')
+        masters[name] = keys
+    # Only the extension or master flag affects this section. Light-flagged
+    # ESPs are still ordinary ESPs. Archive plans may only know the filename.
+    master_like = {name for name, item in expected.items()
+                   if item['master'] or item.get('light_extension', name.endswith('.esl'))}
+
     def move(name, requested):
-        target = max(0,min(len(order)-1,requested))
-        if not master_like(name):
-            while target < len(order)-1 and master_like(order[target]):
+        target = max(0, min(len(order) - 1, requested))
+        if name not in master_like:
+            while target < len(order) - 1 and order[target] in master_like:
                 target += 1
         else:
-            while target > 0 and not master_like(order[target]):
+            while target > 0 and order[target] not in master_like:
                 target -= 1
-            while target < len(order)-1 and order[target] in primary:
+            while target < len(order) - 1 and order[target] in primary:
                 target += 1
-        old = order.index(name)
+        old = positions[name]
         if target < old:
-            for master in raw[name]['masters']:
-                if master in exact:
-                    target = max(target,order.index(exact[master])+1)
+            for master in masters[name]:
+                target = max(target, positions.get(master, -1) + 1)
         elif target > old:
-            index = old+1
-            while index <= target:
-                other = order[index]
-                if name in expected[other]['masters']:
-                    target = index-1
-                index += 1
+            for index in range(old + 1, target + 1):
+                if name in masters[order[index]]:
+                    target = index - 1
+                    break
         if not 0 <= target < len(order):
             raise RuntimeError('Unrecognized native relationship boundary; no order setter applied')
         if target != old:
             order.pop(old)
-            order.insert(target,name)
-    master_count = sum(master_like(name) for name in iterator)
+            order.insert(target, name)
+            for index in range(min(old, target), max(old, target) + 1):
+                positions[order[index]] = index
+
+    master_count = len(master_like)
     for name in iterator:
-        position = order.index(name)
-        if (master_like(name) and position > master_count) or (not master_like(name) and position < master_count):
-            move(name,master_count+1)
+        position = positions[name]
+        if (name in master_like and position > master_count) or (name not in master_like and position < master_count):
+            move(name, master_count + 1)
     for name in iterator:
-        position = order.index(name)
-        requested = max([position]+[order.index(exact[master]) for master in raw[name]['masters'] if master in exact])
+        position = requested = positions[name]
+        for master in masters[name]:
+            requested = max(requested, positions.get(master, -1))
         if requested != position:
-            move(name,requested)
+            move(name, requested)
     return order
 
 

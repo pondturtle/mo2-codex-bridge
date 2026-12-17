@@ -212,8 +212,10 @@ class RemovalScopeTests(unittest.TestCase):
         with active.open('r+b') as out:
             view = mmap.mmap(out.fileno(), 0, access=mmap.ACCESS_WRITE)
         with view, patch.object(self.organizer.ml, 'removeMod') as remove:
-            with self.assertRaises(PermissionError) as caught:
+            with self.assertRaisesRegex(RuntimeError, 'cannot be read') as caught:
                 self.remove()
+            self.assertNotIn('backup_id', caught.exception.bridge_failure)
+            self.assertFalse((self.ops.data / 'backups').exists())
             self.assertFalse(caught.exception.bridge_failure['changes_may_have_occurred'])
             remove.assert_not_called()
             self.other.open('r+b').close()

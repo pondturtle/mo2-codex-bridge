@@ -1,5 +1,7 @@
 """Durable update checkpoints written by the normal bridge update path."""
 
+from contextlib import nullcontext
+from hashlib import sha256
 import json
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -31,11 +33,13 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
             if fomod:
                 archive.writestr('fomod/ModuleConfig.xml', '<config/>')
 
-    def start_update(self, *, activate):
+    def start_update(self, *, activate, approve_unverified=False):
         before = self.ops.snapshot()
         params = {'mod': 'B', 'name': 'Replacement', 'archive': str(self.archive),
                   'activate_update': activate, 'expected_profile': before['profile'],
                   'expected_revision': before['revision']}
+        if approve_unverified:
+            params.update(acknowledge_unverified_payload=True, expected_sha256=sha256(self.archive.read_bytes()).hexdigest())
         job = {'job_id': JOB_ID, 'action': 'update_archive', 'status': 'running', 'params': params}
         self.store.reserve(job, mutation=True)
         self.ops.link_job_backup = lambda path: self.store.link_backup(job, path)
@@ -130,7 +134,8 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         self.assertEqual(len(self.install_calls), 1)
 
     def test_activation_marker_precedes_the_first_priority_mutation(self):
-        def interrupt(change, name, priority):
+        def interrupt(change, name, priority, *, recheck_payload):
+            self.assertTrue(callable(recheck_payload))
             self.assertEqual(self.checkpoint()['phase'], 'activation_started')
             raise AbruptExit()
 
@@ -291,7 +296,8 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         target = self.archive.with_suffix('.7z')
         self.archive.rename(target)
         self.archive = target
-        result = self.start_update(activate=True)
+        result = self.start_update(activate=True, approve_unverified=True)
+        self.assertTrue(result['unverified_payload_acknowledged'])
         self.assertTrue(result['update_activated'])
         self.assertFalse(self.ops.is_active('B'))
         self.assertTrue(self.ops.is_active('Replacement'))
@@ -299,9 +305,18 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         self.assertEqual(self.checkpoint()['proof_reason'], 'Automatic stage verification requires a simple ZIP')
         self.assertNotIn('proof', self.checkpoint())
 
+    def test_unacknowledged_fomod_refusal_retains_original_job_and_cannot_resume(self):
+        self.make_plain_archive(fomod=True)
+        self.ops.archive_installer = lambda: nullcontext({'fomod_approved_name': 'Replacement'})
+        with self.assertRaises(ValueError) as refusal:
+            self.start_update(activate=True)
+        self.assert_staged_refusal(refusal.exception, 'unverified_payload_approval_required')
+
     def test_recognized_fomod_keeps_native_activation_without_claiming_payload_proof(self):
         self.make_plain_archive(fomod=True)
-        result = self.start_update(activate=True)
+        self.ops.archive_installer = lambda: nullcontext({'fomod_approved_name': 'Replacement'})
+        result = self.start_update(activate=True, approve_unverified=True)
+        self.assertTrue(result['unverified_payload_acknowledged'])
         self.assertTrue(result['update_activated'])
         self.assertFalse(self.ops.is_active('B'))
         self.assertTrue(self.ops.is_active('Replacement'))
@@ -365,14 +380,185 @@ class StagedUpdateCheckpointTests(fixtures.OperationFixture):
         self.assertFalse(self.preview()['verified'])
         self.assertNotIn('warnings', result)
 
-    def test_recognized_wrapped_script_fomod_preserves_native_activation(self):
+    def test_wrapped_script_fomod_requires_review_before_activation(self):
         with ZipFile(self.archive, 'w') as archive:
             archive.writestr('Content/options.ini', b'value=new\n')
             archive.writestr('Content/FOMOD/Installer.CS', '// Native installer fixture')
-        result = self.start_update(activate=True)
+        self.assert_unconfirmed_mapping()
+
+    def assert_unconfirmed_mapping(self):
+        with (patch.object(self.organizer.ml, 'setPriority', wraps=self.organizer.ml.setPriority) as move,
+              patch.object(self.organizer.ml, 'setActive', wraps=self.organizer.ml.setActive) as activate,
+              self.assertRaisesRegex(ValueError, 'FOMOD') as refusal):
+            self.start_update(activate=True)
+        move.assert_not_called()
+        activate.assert_not_called()
+        self.assert_staged_refusal(refusal.exception, 'staged_payload_verification_failed')
+
+    def test_nested_config_beside_direct_file_cannot_bypass_mismatch(self):
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('options.ini', b'value=bad\n')
+            archive.writestr('reference/fomod/ModuleConfig.xml', '<config/>')
+        self.assert_unconfirmed_mapping()
+
+    def test_empty_sibling_also_blocks_sole_wrapper_even_with_dialog_evidence(self):
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('other/', b'')
+            archive.writestr('Content/options.ini', b'value=bad\n')
+            archive.writestr('Content/fomod/ModuleConfig.xml', '<config/>')
+        self.ops.archive_installer = lambda: nullcontext({'fomod_approved_name': 'Replacement'})
+        self.assert_unconfirmed_mapping()
+
+    def test_root_config_without_observed_fomod_acceptance_cannot_activate(self):
+        self.make_plain_archive(fomod=True)
+        self.assert_unconfirmed_mapping()
+
+    def test_root_config_with_another_destination_cannot_activate(self):
+        self.make_plain_archive(fomod=True)
+        self.ops.archive_installer = lambda: nullcontext({'fomod_approved_name': 'Other'})
+        self.assert_unconfirmed_mapping()
+
+    def test_wrapped_xml_with_parent_acceptance_preserves_native_activation(self):
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('Package/', b'')
+            archive.writestr('Package/Content/options.ini', b'value=new\n')
+            archive.writestr('Package/Content/FOMOD/ModuleConfig.xml', '<config/>')
+        self.ops.archive_installer = lambda: nullcontext({'fomod_approved_name': 'Replacement'})
+        result = self.start_update(activate=True, approve_unverified=True)
         self.assertTrue(result['update_activated'])
         self.assertEqual(self.checkpoint()['proof_reason'], 'A FOMOD layout needs manual review')
         self.assertNotIn('proof', self.checkpoint())
+
+    def exchange_folder(self, name):
+        path = self.root / 'mods' / name
+        previous = path.with_name(name + '.aside')
+        path.rename(previous)
+        path.mkdir()
+        self.assertNotEqual(path.stat().st_ino, previous.stat().st_ino)
+
+    def assert_original_swapped_during_hashing(self, *, activate):
+        run = self.ops.archive_verifier.run
+
+        def exchange_on_delivery(task, *args, **kwargs):
+            result = run(task, *args, **kwargs)
+            if getattr(task, 'func', task) is managed_operations.capture_staged_payload_with_evidence:
+                self.exchange_folder('B')
+            return result
+
+        active = self.ops.is_active('B')
+        with (patch.object(self.ops.archive_verifier, 'run', side_effect=exchange_on_delivery),
+              patch.object(self.organizer.ml, 'setPriority', wraps=self.organizer.ml.setPriority) as move,
+              patch.object(self.organizer.ml, 'setActive', wraps=self.organizer.ml.setActive) as enable,
+              self.assertRaisesRegex(ValueError, 'original mod folder identity')):
+            self.start_update(activate=activate)
+        move.assert_not_called()
+        enable.assert_not_called()
+        self.assertEqual(self.ops.is_active('B'), active)
+        self.assertFalse(self.ops.is_active('Replacement'))
+        self.assertIn(('+B' if active else '-B'), (self.root / 'profile/modlist.txt').read_text().splitlines())
+        self.assertEqual(self.reopen_receipts()['status'], 'failed')
+        self.assertFalse(self.preview()['verified'])
+
+    def test_original_exchange_after_worker_blocks_transfer(self):
+        self.assert_original_swapped_during_hashing(activate=True)
+
+    def test_disabled_original_exchange_after_worker_blocks_move(self):
+        self.organizer.ml.setActive('B', False)
+        self.assert_original_swapped_during_hashing(activate=True)
+
+    def test_stage_only_original_exchange_cannot_report_preservation(self):
+        self.assert_original_swapped_during_hashing(activate=False)
+
+    def test_replacement_exchange_before_worker_cannot_adopt_an_identical_tree(self):
+        run = self.ops.archive_verifier.run
+
+        def exchange_then_hash(task, *args, **kwargs):
+            if getattr(task, 'func', task) is managed_operations.capture_staged_payload_with_evidence:
+                self.exchange_folder('Replacement')
+                (self.root / 'mods/Replacement/options.ini').write_bytes(b'value=new\n')
+            return run(task, *args, **kwargs)
+
+        with (patch.object(self.ops.archive_verifier, 'run', side_effect=exchange_then_hash),
+              patch.object(self.organizer.ml, 'setPriority', wraps=self.organizer.ml.setPriority) as move,
+              self.assertRaisesRegex(ValueError, 'staged mod folder identity')):
+            self.start_update(activate=True)
+        move.assert_not_called()
+        self.assertTrue(self.ops.is_active('B'))
+        self.assertFalse(self.ops.is_active('Replacement'))
+        self.assertEqual(self.reopen_receipts()['status'], 'failed')
+
+    def test_non_zip_stage_exchange_during_priority_stops_activation(self):
+        self.archive = self.archive.rename(self.archive.with_suffix('.7z'))
+        move = self.organizer.ml.setPriority
+
+        def move_then_exchange(name, priority):
+            moved = move(name, priority)
+            self.exchange_folder('Replacement')
+            return moved
+
+        with (patch.object(self.organizer.ml, 'setPriority', side_effect=move_then_exchange),
+              patch.object(self.organizer.ml, 'setActive', wraps=self.organizer.ml.setActive) as enable,
+              self.assertRaisesRegex(ValueError, 'staged mod folder identity')):
+            self.start_update(activate=True, approve_unverified=True)
+        enable.assert_not_called()
+        self.assertEqual(self.reopen_receipts()['status'], 'failed')
+
+    def test_original_exchange_in_last_activation_policy_check_keeps_both_enabled(self):
+        step = managed_operations._Change.step
+        active = self.organizer.ml.setActive
+
+        def intercept(change, stage, **kwargs):
+            if stage == 'disable-previous-version':
+                with patch.object(self.ops, 'check_write_policy', side_effect=lambda: self.exchange_folder('B')):
+                    return step(change, stage, **kwargs)
+            return step(change, stage, **kwargs)
+
+        with (patch.object(managed_operations._Change, 'step', intercept),
+              patch.object(self.organizer.ml, 'setActive', wraps=active) as activate,
+              self.assertRaisesRegex(ValueError, 'original mod folder identity')):
+            self.start_update(activate=True)
+        activate.assert_called_once_with('Replacement', True)
+        self.assertTrue(self.ops.is_active('B'))
+        self.assertTrue(self.ops.is_active('Replacement'))
+        self.assertEqual(self.reopen_receipts()['status'], 'failed')
+
+    def test_original_exchange_at_final_payload_recheck_cannot_report_preservation(self):
+        step = managed_operations._Change.step
+
+        def intercept(change, stage, **kwargs):
+            if stage == 'recheck-activated-stage-payload':
+                self.exchange_folder('B')
+            return step(change, stage, **kwargs)
+
+        with (patch.object(managed_operations._Change, 'step', intercept),
+              self.assertRaisesRegex(ValueError, 'original mod folder identity')):
+            self.start_update(activate=True)
+        failure = self.reopen_receipts()['failure']
+        self.assertEqual(self.checkpoint()['phase'], 'activation_started')
+        self.assertFalse(failure['recovery_details']['observed_activation']['original']['active'])
+        self.assertTrue(failure['recovery_details']['observed_activation']['replacement']['active'])
+
+    def test_transformed_and_special_names_refused_before_hashing_on_both_routes(self):
+        for action in ('install_archive', 'update_archive'):
+            extra = {'mod': 'B'} if action == 'update_archive' else {}
+            for name in ('Two  Spaces', 'Non\xa0Breaking', 'New_separator', 'ModBackup23', 'Newbackup',
+                         'New_SEPARATOR', 'CONIN$', 'LPT².log', 'CON .txt', 'OtherBackup0', 'b'):
+                with self.subTest(action=action, name=name):
+                    with (patch.object(managed_operations, '_archive_hash', side_effect=AssertionError('hashed')),
+                          self.assertRaises(ValueError)):
+                        self.change(action, archive=str(self.archive), name=name, **extra)
+        self.assertEqual(self.install_calls, [])
+
+    def test_native_special_mod_is_refused_before_activation(self):
+        def mark_backup(name):
+            self.organizer.ml.getMod(name).isBackup = lambda: True
+
+        self.install_hook = mark_backup
+        with (patch.object(self.organizer.ml, 'setActive', wraps=self.organizer.ml.setActive) as activate,
+              self.assertRaisesRegex(RuntimeError, 'regular mod')):
+            self.install_change(active=False)
+        activate.assert_not_called()
+        self.assertFalse(self.ops.is_active('New version'))
 
     def test_fomod_directory_without_config_does_not_authorize_native_fallback(self):
         with ZipFile(self.archive, 'w') as archive:

@@ -145,12 +145,14 @@ class PostInstallWaitTests(OperationFixture):
 
     def test_install_recovers_early_wait_under_original_job(self):
         def confirm_pending():
-            self.assertEqual(self.owner.get_job('post-install-fixture')['status'], 'running')
+            pending = self.owner.get_job('post-install-fixture')
+            self.assertEqual(pending['status'], 'running')
+            self.assertNotIn('quick_install_observer', pending)
             self.assertFalse(self.ops.is_active('New version'))
 
         self.first_interruption = confirm_pending
         receipt = self.submit()
-        self.assertEqual(receipt['status'], 'done')
+        self.assertEqual(receipt['status'], 'done', receipt.get('failure'))
         self.assertTrue(receipt['result']['active'])
         self.assertEqual(len(self.post_waits), 2)
         self.assertLessEqual(self.post_waits[1], self.post_waits[0])

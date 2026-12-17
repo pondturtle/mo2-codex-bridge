@@ -57,10 +57,17 @@ class CommandWrapperTests(unittest.TestCase):
             data = Path(folder) / "bridge"
             ops = Operations(None, None, data, None)
             ops.running = self.guard
-            ops.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": []})
+            ops.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": [], "mo2_version": "2.5.2",
+                                        "paths": {"downloads": folder}})
             ops._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             ops.install_archive = Mock(return_value={"simulated": True})
-            params = {"expected_profile": "Fixture", "expected_revision": "exact"}
+            ops.o = Mock()
+            ops.o.modsPath.return_value = folder
+            ops.o.modList.return_value.allMods.return_value = []
+            archive = Path(folder) / "fixture.zip"
+            archive.write_bytes(b"PK")
+            params = {"expected_profile": "Fixture", "expected_revision": "exact",
+                      "archive": str(archive), "name": "Fixture target"}
             with self.assertRaisesRegex(ValueError, "Close the game") as refusal:
                 ops.dispatch("install_archive", params)
             self.assertEqual(refusal.exception.bridge_failure["phase"], "preflight")
@@ -68,6 +75,7 @@ class CommandWrapperTests(unittest.TestCase):
             self.assertFalse(data.exists())
             ops._prepare_managed_profile_write.assert_not_called()
             ops.install_archive.assert_not_called()
+            ops.o.modsPath.assert_not_called()
 
             self.observer.exit(child)
             self.observer.exit(root)

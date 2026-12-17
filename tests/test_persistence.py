@@ -180,13 +180,17 @@ class PersistenceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'cannot be read'):
             self.change('set_plugin_order', plugins=list(self.organizer.pl.order))
 
-    def test_inactive_entries_may_be_omitted(self):
+    def test_inactive_nonprimary_entries_must_be_present(self):
         pl = self.organizer.pl
         pl.active.discard('Child.esp')
         pl.refresh_indexes()
         pl.write_files()
         pl.defer_save = True
         (self.root / 'profile/plugins.txt').write_text('# inactive omitted\n')
+        with self.assertRaisesRegex(RuntimeError, 'missing'):
+            self.change('set_plugin_order', plugins=list(pl.order))
+        self.assertEqual(pl.commit_calls, [])
+        pl.write_files()
         self.assertTrue(self.change('set_plugin_order', plugins=list(pl.order))['persisted'])
 
     def test_case_insensitive_master_dependency_is_enforced(self):
@@ -211,6 +215,9 @@ class PersistenceTests(unittest.TestCase):
         self.add_plugin('Example Map Menu.esp')
         self.organizer.pl.isLightFlagged = lambda n: n == 'Child.esp'
         order = list(self.organizer.pl.order)
+        self.organizer.pl.order[-2:] = reversed(order[-2:])
+        self.organizer.pl.refresh_indexes()
+        self.organizer.pl.write_files()
         self.assertTrue(self.change('set_plugin_order', plugins=order)['persisted'])
         self.assertEqual(self.organizer.pl.order, order)
         self.assertEqual(self.organizer.pl.commit_calls, [('Child.esp', 1)])

@@ -6,7 +6,8 @@ import re
 import tempfile
 from pathlib import Path
 
-VERSION = '0.4.0'
+VERSION = '0.5.0'
+MAX_BACKUP_SNAPSHOT_BYTES = 16 * 1024 * 1024
 
 # The connector and plugin both load this dependency-free module. Preserve
 # the public enum order, including the two immediately dispatched controls.
@@ -85,7 +86,7 @@ def snapshot_for_backup(snapshot):
     return {**snapshot, 'revision': legacy_snapshot_revision(snapshot)}
 
 
-def atomic_write(path, data, *, before_replace=None):
+def atomic_write(path, data, *, before_replace=None, create_only=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.bridge-', dir=str(path.parent))
@@ -96,7 +97,12 @@ def atomic_write(path, data, *, before_replace=None):
             os.fsync(stream.fileno())
         if before_replace is not None:
             before_replace()
-        os.replace(temporary, path)
+        if not create_only:
+            os.replace(temporary, path)
+        elif os.name == 'nt':
+            os.rename(temporary, path)  # Windows refuses an existing destination.
+        else:
+            os.link(temporary, path)  # Same-directory, no replacement. Finally drops the staging link.
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -106,9 +112,31 @@ def write_json(path, value):
     atomic_write(path, json.dumps(value, indent=2, ensure_ascii=False).encode('utf-8'))
 
 
-def write_backup_snapshot(path, value):
-    # before.json readers validate the decoded snapshot's legacy revision.
-    atomic_write(path, json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+def encode_backup_snapshot(value):
+    # Measure exactly what will be written, before creating any recovery folder.
+    data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if len(data) > MAX_BACKUP_SNAPSHOT_BYTES:
+        raise ValueError(f'Recovery snapshot exceeds its size limit ({len(data)} bytes, '
+                         f'maximum {MAX_BACKUP_SNAPSHOT_BYTES}). No change was made.')
+    return data
+
+
+def validate_backup_snapshot(snapshot):
+    if not isinstance(snapshot, dict):
+        raise ValueError('Recovery snapshot must be an object')
+    revision = snapshot.get('revision')
+    if (not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{64}', revision)
+            or legacy_snapshot_revision(snapshot) != revision):
+        raise ValueError('Recovery snapshot integrity check failed')
+
+
+def recovery_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError('Recovery metadata contains duplicate keys')
+        result[key] = value
+    return result
 
 
 def safe_name(value):

@@ -39,7 +39,7 @@ def preview_mod_replacement(ops, params):
     previous, replacement = params["mod"], params["replacement"]
     if windows_name_key(previous) == windows_name_key(replacement):
         raise ValueError("The active mod and staged replacement must be different")
-    before = ops.snapshot()
+    before = ops.snapshot(include_version_notices=False)
     if len(before["mods"]) > MAX_MODS or len(before["plugins"]) > MAX_PLUGINS:
         raise ValueError("MO2's current inventory exceeds the preview limits")
     old_folder = checked_mod_folder(ops, previous)
@@ -54,7 +54,7 @@ def preview_mod_replacement(ops, params):
         raise ValueError("The previous mod must be active and the staged replacement disabled")
 
     folder = Path(before["profile_path"])
-    saved = read_profile_files(folder)
+    saved = read_profile_files(folder, organizer=ops.o)
     mods = comparison_mods(ops, native_mods, saved_modlist=saved["modlist.txt"])
     if modlist_rows(saved["modlist.txt"]) != expected_modlist(mods):
         raise ValueError("The saved modlist differs from the current profile")
@@ -91,10 +91,10 @@ def preview_mod_replacement(ops, params):
             except ValueError as error:
                 blockers.append({"stage": stage, "reason": str(error)})
     if (checked_mod_folder(ops, previous) != old_folder or checked_mod_folder(ops, replacement) != new_folder
-            or _read_evidence(ops, replacement) != headers or read_profile_files(folder) != saved
+            or _read_evidence(ops, replacement) != headers or read_profile_files(folder, organizer=ops.o) != saved
             or activation_provider_keys(ops, mods, original, current_facts, headers, previous) != provider_keys
             or activation_providers(ops, original, current_facts, mods, provider_keys) != providers
-            or ops.snapshot()["revision"] != before["revision"]):
+            or ops.snapshot(include_version_notices=False)["revision"] != before["revision"]):
         raise ValueError("MO2 state or replacement evidence changed during the preview")
 
     if not blockers:

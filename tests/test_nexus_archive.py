@@ -70,7 +70,9 @@ class NexusArchiveTests(unittest.TestCase):
 
     def test_file_ids_use_canonical_numbers(self):
         self.download("Bad.7z", modID="+734", fileID="0319")
-        self.assert_status("waiting")
+        # Native integer conversion may resolve the same IDs. Neither
+        # positive attribution nor a claim of absence is warranted.
+        self.assertEqual(self.assert_status("unverified")["reason"], "download_identity_unverified")
         with self.assertRaises(ValueError):
             self.inspect(dict(TARGET, mod_id=True))
 

@@ -2,13 +2,13 @@
 import hashlib
 import json
 import os
-import re
 import stat
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 
-from .common import mod_rows_without_version_notices, safe_name, write_json
+from .common import mod_rows_without_version_notices, write_json
 from .conflict_scan import _TreeWatch, _open_watch as _open_namespace_watch
 from .nexus_archive import _ARCHIVE_CHUNK, _read_handle
 from .nexus_file_identity import (
@@ -16,15 +16,15 @@ from .nexus_file_identity import (
 )
 from .mod_change_previews import ModChangePlan
 from .mod_placement import checked_mod_folder, ordered_mods, require_same_context
-from .native_rename_model import rename_in_mod_model
+from .native_rename_model import regular_mod_name, rename_in_mod_model
 from .planned_profile_state import (
     PROFILE_FILES, check_saved_plugins, expected_modlist, keep_profile_files,
     modlist_rows, profile_file_hashes, read_profile_files,
 )
 from .plugin_identity import plugin_filename_key, windows_name_key
 from .profile_usage import (
-    MAX_PROFILES, MAX_PROFILE_ENTRIES, MAX_TOTAL_BYTES, _aliases, _bounded, _lexical,
-    _plain_name, _read_saved, _safe_stat, _signature,
+    MAX_TOTAL_BYTES, _aliases, _bounded, _lexical, _profile_directories,
+    _read_saved, _safe_stat, _signature, checked_profile_folder, pin_profile_inventory,
 )
 
 MAX_RENAME_ENTRIES = 12000
@@ -34,16 +34,10 @@ PGLITE_RULES = 'SKSE/Plugins/PGLite/modrules.json'
 
 
 def checked_destination(ops, folder, name, new_name):
-    new_name = safe_name(new_name)
+    new_name = regular_mod_name(new_name)
     key = windows_name_key(new_name)
     if windows_name_key(name) == key:
         raise ValueError('Use a distinct mod name; case-only renames are unavailable')
-    first_component = new_name.split('.')[0].rstrip().upper()
-    if (' '.join(new_name.split()) != new_name or key == 'overwrite'
-            or key.endswith('_separator') or re.search(r'backup[0-9]*\Z', key)
-            or first_component in {'CONIN$', 'CONOUT$'}
-            or re.fullmatch(r'(COM|LPT)[¹²³]', first_component)):
-        raise ValueError('The new name is reserved or would be normalized by MO2')
     destination = folder.with_name(new_name)
     if len(str(destination).encode('utf-16-le')) // 2 >= 248:
         raise ValueError('The destination exceeds the supported Windows shell path length')
@@ -52,6 +46,10 @@ def checked_destination(ops, folder, name, new_name):
         raise ValueError('Unknown mod inventory identity')
     if any(windows_name_key(entry) == key for entry in names):
         raise ValueError('The new mod name is already in use')
+    return _vacant(destination)
+
+
+def _vacant(destination):
     try:
         destination.lstat()
     except FileNotFoundError:
@@ -98,54 +96,83 @@ def _hash_mod_file(child, before, cancelled, capture_identity):
     return digest.hexdigest(), identity
 
 
-def mod_tree(root, destination, *, include_hash=True, file_identities=None, cancelled=None):
+def mod_tree(root, destination, *, include_hash=True, file_identities=None, cancelled=None,
+             expected=None, reuse=None):
     """Do not follow reparse points, and bind both file names and file contents."""
     manifest, remaining = {}, MAX_RENAME_BYTES
-    pending = [root]
+    # Compare metadata in place on the GUI thread. Do not duplicate the
+    # manifest or materialize new per-file rows during each handoff.
+    missing = set(expected) if expected is not None else None
+    prefix_units = len(str(destination).encode('utf-16-le')) // 2 + 1
+    pending = [(root, '')]
+    remaining_entries = MAX_RENAME_ENTRIES
     while pending:
         _check_cancelled(cancelled)
-        path = pending.pop()
+        path, prefix = pending.pop()
         before = _safe_stat(path, directory=True)
         with os.scandir(path) as stream:
-            entries = _bounded(stream, MAX_RENAME_ENTRIES - len(manifest), 'Mod contents')
+            entries = _bounded(stream, remaining_entries, 'Mod contents')
+            remaining_entries -= len(entries)
         for entry in entries:
             _check_cancelled(cancelled)
             child = Path(entry.path)
-            relative = child.relative_to(root).as_posix()
+            relative = prefix + entry.name
             # Windows DirEntry.stat omits inode/device/link count. lstat
             # supplies the filesystem identity used to guard the open.
             info = child.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
                 raise ValueError('Linked files and directories are not supported for native rename')
-            if len(str(destination / relative).encode('utf-16-le')) // 2 >= 260:
+            if prefix_units + len(relative.encode('utf-16-le')) // 2 >= 260:
                 raise ValueError('A renamed mod file would exceed the supported Windows path length')
             signature = _signature(info)
-            entry_data = {'signature': signature}
             if stat.S_ISDIR(info.st_mode):
-                entry_data['type'] = 'directory'
-                pending.append(child)
+                kind = 'directory'
+                pending.append((child, relative + '/'))
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                entry_data['type'] = 'file'
+                kind = 'file'
                 remaining -= info.st_size
                 if remaining < 0:
                     raise ValueError('Mod contents exceed the bounded rename verification size')
-                if include_hash:
+            else:
+                raise ValueError('Nonregular or hard-linked mod files cannot be verified for rename')
+            if missing is not None:
+                if relative not in missing:
+                    return False
+                missing.remove(relative)
+                planned = expected[relative]
+                if planned['type'] != kind or planned['signature'] != signature:
+                    return False
+                continue
+            entry_data = {'signature': signature, 'type': kind}
+            if kind == 'file' and include_hash:
+                if reuse is not None and relative in reuse:
+                    entry_data['sha256'] = reuse[relative]
+                else:
                     digest, identity = _hash_mod_file(child, info, cancelled, file_identities is not None)
                     entry_data['sha256'] = digest
                     if file_identities is not None:
                         file_identities[relative] = identity
-            else:
-                raise ValueError('Nonregular or hard-linked mod files cannot be verified for rename')
             manifest[relative] = entry_data
         if _signature(path.lstat()) != _signature(before):
             raise ValueError('A mod folder changed during verification')
-    return manifest
+    return manifest if missing is None else not missing
 
 
-def _scan_contents(root, destination, watched, cancelled):
+def _scan_contents(root, destination, watched, cancelled, *, reuse=None):
     identities = {} if watched else None
-    contents = mod_tree(root, destination, file_identities=identities, cancelled=cancelled)
+    contents = mod_tree(root, destination, file_identities=identities, cancelled=cancelled, reuse=reuse)
     return contents, identities
+
+
+@contextmanager
+def _pin_rename_root(root, folder_identity, *, verify_filesystem=False):
+    # A watch belongs to the old object, even if an empty replacement
+    # now occupies the same path and has an identical empty manifest.
+    with pin_directory(root, verify_filesystem=verify_filesystem) as supported:
+        info = _safe_stat(root, directory=True)
+        if (info.st_dev, info.st_ino) != folder_identity:
+            raise ValueError('The mod folder changed before content verification')
+        yield supported
 
 
 def _watch_rename_tree(root, folder_identity, resources):
@@ -156,10 +183,7 @@ def _watch_rename_tree(root, folder_identity, resources):
     try:
         # Only the change-notification handle crosses the rename. The pinned
         # directory handle verifies its identity and is closed before MO2 acts.
-        with pin_directory(root, verify_filesystem=True) as supported:
-            info = _safe_stat(root, directory=True)
-            if (info.st_dev, info.st_ino) != folder_identity:
-                raise ValueError('The mod folder changed before content verification')
+        with _pin_rename_root(root, folder_identity, verify_filesystem=True) as supported:
             if supported:
                 watcher = _TreeWatch(root, changes=_RENAME_TREE_CHANGES)
                 resources.callback(watcher.close)
@@ -173,10 +197,7 @@ def _require_namespace_watch(root, folder_identity, resources):
     # File pins protect existing leaves only. An ancestor can gain a new
     # child during descent, even with its timestamp restored. Try the
     # lighter recursive name/attribute watch without enabling hash reuse.
-    with pin_directory(root):
-        info = _safe_stat(root, directory=True)
-        if (info.st_dev, info.st_ino) != folder_identity:
-            raise ValueError('The mod folder changed before content verification')
+    with _pin_rename_root(root, folder_identity):
         watcher = _open_namespace_watch(root)
         if watcher is None:
             raise RuntimeError('Rename requires continuous monitoring of mod file and folder names')
@@ -217,30 +238,19 @@ def _watched_files_match(root, watcher, identities):
         return False
 
 
-def read_profiles(before):
+def read_profiles(before, *, pins=None):
     current = Path(before['profile_path'])
     root = current.parent
-    _safe_stat(root, directory=True)
     # Never enumerate a profile root that could include the instance's Mods,
     # Overwrite or downloads directory among its supposed profile directories.
     for path in before['paths'].values():
         if Path(_lexical(path)).is_relative_to(Path(_lexical(root))):
             raise ValueError('The native profiles root overlaps another MO2 storage root')
-    with os.scandir(root) as stream:
-        entries = _bounded(stream, MAX_PROFILE_ENTRIES, 'Saved profile root')
-    profiles, seen = {}, set()
+    profiles = {}
     budget = [MAX_TOTAL_BYTES]
-    for entry in sorted(entries, key=lambda item: windows_name_key(item.name)):
-        info = entry.stat(follow_symlinks=False)
-        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
-            raise ValueError('A linked profile entry prevents safe all-profile verification')
-        if not stat.S_ISDIR(info.st_mode):
-            continue
-        key = windows_name_key(entry.name)
-        if len(profiles) >= MAX_PROFILES or key in seen or not _plain_name(entry.name):
-            raise ValueError('Saved profile names are ambiguous or exceed the verification limit')
-        seen.add(key)
-        folder = Path(entry.path)
+    for profile, unsafe in _profile_directories(root):
+        # A report can show gaps. A native rename needs every profile.
+        folder = checked_profile_folder(root, profile, unsafe)
         is_current = _lexical(folder) == _lexical(current)
         files = list(PROFILE_FILES) if is_current else ['modlist.txt']
         if not is_current:
@@ -250,7 +260,7 @@ def read_profiles(before):
                 except FileNotFoundError:
                     continue
                 files.append(file)
-        profiles[entry.name] = read_profile_files(folder, files, budget)
+        profiles[profile] = read_profile_files(folder, files, budget, pins=pins)
     if current.name not in profiles:
         raise ValueError('The active profile was not found at its exact saved path')
     return profiles
@@ -323,7 +333,7 @@ def known_references(ops, name, new_name):
     }, evidence
 
 
-def build_rename(ops, params, before, resources=None):
+def build_rename(ops, params, before, issued, resources=None):
     if set(params) != {'mod', 'new_name'}:
         raise ValueError('Rename requires mod and new_name')
     if ops.o.appVersion().displayString(3) != '2.5.2':
@@ -356,8 +366,8 @@ def build_rename(ops, params, before, resources=None):
             raise RuntimeError('Saved modlist did not match the rename plan: ' + profile)
         return True
 
-    def pending_profile_saves():
-        observed = read_profiles(before)
+    def pending_profile_saves(*, pins=None):
+        observed = read_profiles(before, pins=pins)
         if observed.keys() != profiles.keys():
             raise RuntimeError('Saved profiles changed during the rename')
         pending = deque()
@@ -383,6 +393,9 @@ def build_rename(ops, params, before, resources=None):
              for plugin in before['plugins'] if plugin['origin'] == name}
     if any(relative is None for relative in owned.values()):
         raise ValueError('Some plugin files attributed to the mod are unavailable for verification')
+    if owned:
+        from .persistence import require_safe_reload
+        require_safe_reload(ops.o, before['plugins'], current_files['plugins.txt'])
     verify_owned_plugins(ops, folder, name, owned)
     references, reference_hash = known_references(ops, name, new_name)
     recovery = {'method': 'Inspect the folder and every profile list before recovery. '
@@ -405,6 +418,17 @@ def build_rename(ops, params, before, resources=None):
     expected_plugins = [{**row, 'origin': new_name} if row['origin'] == name else row
                         for row in before['plugins']]
 
+    def recheck(root, observed, pins):
+        _pin_fallback(root, contents, observed, pins)
+        # One missing sequence number must not force a second full payload
+        # read of journaled siblings. The caller still checks every identity
+        # and the continuous tree watch at handoff. No watch means no reuse.
+        reuse = {rel: contents[rel]['sha256'] for rel, identity in (observed or {}).items()
+                 if identity[-1] is not None}
+        scan = partial(_scan_contents, reuse=reuse) if reuse else _scan_contents
+        verified, _ = ops.archive_verifier.run(scan, root, destination, False)
+        return verified == contents
+
     def apply(backup):
         entered_native = False
         try:
@@ -417,34 +441,43 @@ def build_rename(ops, params, before, resources=None):
             if _requires_rehash(watch, identities):
                 # Repeat the worker hash after backup, under writer protection.
                 before_pins = resources.enter_context(ExitStack())
-                _pin_fallback(folder, contents, identities, before_pins)
-                verified, _ = ops.archive_verifier.run(_scan_contents, folder, destination, False)
-                if verified != contents:
+                if not recheck(folder, identities, before_pins):
                     raise ValueError('Mod contents changed before the native rename')
             current = require_same_context(ops, before)
-            content_signatures = {rel: {key: value for key, value in item.items() if key != 'sha256'}
-                                  for rel, item in contents.items()}
-            if (current['revision'] != before['revision'] or read_profiles(before) != profiles
+            if (current['revision'] != before['revision']
                     or checked_mod_folder(ops, name) != (folder, folder_identity)
                     or checked_destination(ops, folder, name, new_name) != destination
-                    or (watch is not None and mod_tree(folder, destination, include_hash=False) != content_signatures)
+                    or (watch is not None and not mod_tree(folder, destination, include_hash=False, expected=contents))
                     or known_references(ops, name, new_name) != (references, reference_hash)):
                 raise ValueError('The rename preview became stale before the change')
-            if require_same_context(ops, before)['revision'] != before['revision']:
-                raise ValueError('MO2 state changed before the native rename')
-            verify_owned_plugins(ops, folder, name, owned)
-            ops.check_write_policy()
-            if watch is None:
-                if mod_tree(folder, destination, include_hash=False) != content_signatures:
+
+            def before_edit():
+                nonlocal entered_native
+                if require_same_context(ops, before)['revision'] != before['revision']:
+                    raise ValueError('MO2 state changed before the native rename')
+                verify_owned_plugins(ops, folder, name, owned)
+                ops.check_write_policy()
+                ops._require_routine_profile(before)
+                # Qt model lookups can run callbacks. Reuse the pre-edit
+                # all-profile read here, under protection until the handoff.
+                with (_pin_rename_root(folder, folder_identity),
+                      pin_profile_inventory(Path(before['profile_path']).parent) as pins):
+                    if read_profiles(before, pins=pins) != profiles:
+                        raise ValueError('Saved profiles changed before the native rename')
+                    if watch is None:
+                        if not mod_tree(folder, destination, include_hash=False, expected=contents):
+                            raise ValueError('Mod contents changed before the native rename')
+                    elif not _watched_files_match(folder, watch, identities):
+                        raise ValueError('Mod contents changed before the native rename')
+                    if before_pins is not None:
+                        before_pins.close()  # A directory rename needs delete sharing.
+                    _vacant(destination)
+                if not names.current():
                     raise ValueError('Mod contents changed before the native rename')
-            elif not _watched_files_match(folder, watch, identities):
-                raise ValueError('Mod contents changed before the native rename')
-            if before_pins is not None:
-                before_pins.close()  # A directory rename needs delete sharing.
-            if not names.current():
-                raise ValueError('Mod contents changed before the native rename')
-            entered_native = True
-            if rename_in_mod_model(ops.o, name, new_name) is not True:
+                ops.mod_previews.require_current(issued)
+                entered_native = True
+
+            if rename_in_mod_model(ops.o, name, new_name, before_edit=before_edit) is not True:
                 raise RuntimeError('MO2 did not confirm its native mod-name edit')
             try:
                 folder.lstat()
@@ -460,7 +493,7 @@ def build_rename(ops, params, before, resources=None):
             # identities still attest to the previously hashed contents.
             final_watch, final_identities, final_names = watch, identities, names
             if (_requires_rehash(watch, identities)
-                    or mod_tree(destination, destination, include_hash=False) != content_signatures
+                    or not mod_tree(destination, destination, include_hash=False, expected=contents)
                     or not _watched_files_match(destination, watch, identities)):
                 final_watch = _watch_rename_tree(destination, folder_identity, resources)
                 final_names = final_watch or _require_namespace_watch(destination, folder_identity, resources)
@@ -524,20 +557,24 @@ def build_rename(ops, params, before, resources=None):
             if _requires_rehash(final_watch, final_identities):
                 # Without continuous change evidence, compare bytes after all
                 # native save and refresh waits, including on unsupported disks.
-                _pin_fallback(destination, contents, final_identities, resources)
-                verified, _ = ops.archive_verifier.run(_scan_contents, destination, destination, False)
-                if verified != contents:
+                if not recheck(destination, final_identities, resources):
                     raise RuntimeError('Mod contents changed while waiting for saved profile verification')
             verify_live(allow_cached_origin=False)
-            if pending_profile_saves():
-                raise RuntimeError('Saved modlist no longer matches the rename plan after verification')
+            # The final destination checks can outlive a profile observation.
+            # Keep those same list readers and the membership watch through
+            # completion, after all native edits, waits and refreshes.
             actual_path, actual_identity = checked_mod_folder(ops, new_name)
-            if (_lexical(actual_path) != _lexical(destination) or actual_identity != folder_identity
-                    or mod_tree(destination, destination, include_hash=False) != content_signatures
-                    or (final_watch is not None
-                        and not _watched_files_match(destination, final_watch, final_identities))
-                    or not final_names.current()):
-                raise RuntimeError('Mod contents changed while waiting for saved profile verification')
+            if _lexical(actual_path) != _lexical(destination) or actual_identity != folder_identity:
+                raise RuntimeError('The renamed mod no longer matches its original identity')
+            with (_pin_rename_root(destination, folder_identity),
+                  pin_profile_inventory(Path(before['profile_path']).parent) as pins):
+                if pending_profile_saves(pins=pins):
+                    raise RuntimeError('Saved modlist no longer matches the rename plan after verification')
+                if (not mod_tree(destination, destination, include_hash=False, expected=contents)
+                        or (final_watch is not None
+                            and not _watched_files_match(destination, final_watch, final_identities))
+                        or not final_names.current()):
+                    raise RuntimeError('Mod contents changed while waiting for saved profile verification')
         except Exception as error:
             error.recovery_details = {**recovery, 'changes_may_have_occurred': entered_native,
                                       'automatic_rollback_attempted': False}

@@ -6,7 +6,7 @@ import test_bridge
 
 
 class RoutineSavedProfileTests(unittest.TestCase):
-    setUp = test_bridge.BridgeTests.setUp
+    setUp = test_bridge.setup_asset_mods
     tearDown = test_bridge.BridgeTests.tearDown
     change = test_bridge.BridgeTests.change
 

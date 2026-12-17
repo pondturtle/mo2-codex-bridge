@@ -6,7 +6,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from mo2_codex_bridge import staged_resume
-from mo2_codex_bridge.common import legacy_snapshot_revision, write_json
+from mo2_codex_bridge.common import digest, legacy_snapshot_revision, write_json
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.staged_recovery import (
     RESUME_CLAIM, RESUME_EXPIRED_PHASE, RESUME_EXPIRED_REASON, RESUME_JOURNAL, _resume_claim_state,
@@ -121,10 +121,11 @@ class StagedResumeExpiryTests(fixtures.OperationFixture):
         apply = staged_resume._apply_update_activation
 
         def simulate_payload_recheck(*args, recheck_payload):
-            def recheck_after_delay():
+            def recheck_after_delay(*, held):
                 nonlocal expires
                 expires = True
-                recheck_payload()
+                self.assertIsNotNone(held)
+                recheck_payload(held=held)
 
             return apply(*args, recheck_payload=recheck_after_delay)
 
@@ -265,7 +266,10 @@ class StagedResumeExpiryTests(fixtures.OperationFixture):
         record['state_sha256'] = stage_state_digest(current)
         record['verified_revision'] = legacy_snapshot_revision(current)
         write_json(checkpoint, record)
+        # Keep the stage confirmation intact while exercising the old claim format.
+        (checkpoint.parent / 'staged-update.sha256').write_bytes(digest(checkpoint.read_bytes()).encode('ascii'))
         preview = self.preview()
+        self.assertIn('resume_token', preview)
         expired_backup = self.expire_claim(preview)
         path = self.original_backup / RESUME_CLAIM
         legacy = json.loads(path.read_bytes())

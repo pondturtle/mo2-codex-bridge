@@ -92,6 +92,11 @@ class OperationFixture(unittest.TestCase):
     def install(self,archive,name):
         self.install_calls.append((archive,name))
         mod=self.organizer.createMod(name)
+        # Match MO2 2.5.2 InstallationManager for external and Downloads inputs.
+        source = Path(archive)
+        mod.installationFile = lambda: source.name if source.parent == Path(self.organizer.downloadsPath()) else str(source)
+        (Path(mod.absolutePath()) / 'meta.ini').write_text(
+            '[General]\ninstallationFile=' + mod.installationFile() + '\n', encoding='utf-8')
         self.registry[name]={key:dict(value) for key,value in self.new_specs.items()}
         for plugin,spec in self.new_specs.items():
             (Path(mod.absolutePath())/plugin).write_bytes(plugin_bytes(**spec))
@@ -352,6 +357,7 @@ class ProspectiveUpdateTests(OperationFixture):
                       {'One.esp':{'masters':['Two.esp'],'master':False,'light':False},
                        'Two.esp':{'masters':['One.esp'],'master':False,'light':False}}]:
             self.new_specs=specs
+            self.write_fixture_archive()
             name='Cycle'+str(len(self.install_calls))
             with mock.patch.object(self.organizer.ml,'setActive',wraps=self.organizer.ml.setActive) as active:
                 with self.assertRaisesRegex(ValueError,'dependency cycle'):
@@ -360,6 +366,9 @@ class ProspectiveUpdateTests(OperationFixture):
 
     def test_invalid_new_header_refuses_before_activation(self):
         self.new_specs={'Bad.esp':{'masters':['Master.esm'],'master':False,'light':False}}
+        with ZipFile(self.archive, 'w') as archive:
+            archive.writestr('options.ini', b'value=new\n')
+            archive.writestr('Bad.esp', b'not a plugin')
         def corrupt(name): (self.root/'mods'/name/'Bad.esp').write_bytes(b'not a plugin')
         self.install_hook=corrupt
         with mock.patch.object(self.organizer.ml,'setActive',wraps=self.organizer.ml.setActive) as active:

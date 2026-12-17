@@ -211,7 +211,7 @@ class InstallerRefusals(TestCase):
     request = qt.InstallerChoiceTests.request
 
     def refuse(self, control, message, **extra):
-        self.dialog.children = [control]
+        self.dialog.populate([control])
         request = self.request(control, **extra)
         with self.assertRaisesRegex(ValueError, message) as caught:
             qt.dialogs.choose(self.owner, request)
@@ -221,14 +221,14 @@ class InstallerRefusals(TestCase):
         self.assertEqual(details['next_read_only_check']['params']['job_id'], 'fixtureinstall')
 
     def test_checkbox_requires_real_boolean(self):
-        choice = qt.Button('choice', checkable=True)
+        choice = qt.Choice()
         self.refuse(choice, 'boolean', checked=1)
         self.assertFalse(choice.checked)
         self.assertEqual(choice.clicks, 0)
 
     def test_no_text_edits(self):
         control = qt.Line('name', 'original')
-        self.refuse(control, 'inspect-only')
+        self.refuse(control, 'unavailable')
         self.assertEqual(control.text(), 'original')
 
     def test_unrecognized_control_refused_after_matching_owner(self):

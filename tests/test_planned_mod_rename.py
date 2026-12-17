@@ -10,13 +10,25 @@ import test_bridge
 from mo2_codex_bridge import mod_rename
 
 
+def _set_data(organizer, old_name, new_name):
+    raise AssertionError('The disposable MO2 model needs an explicit native edit')
+
+
+def _edit(organizer, old_name, new_name, *, before_edit=None):
+    # Older builds used for regression controls have no final callback.
+    if before_edit is not None:
+        before_edit()
+    return _set_data(organizer, old_name, new_name)
+
+
 class PlannedModRenameTests(unittest.TestCase):
     setUp_base = test_bridge.BridgeTests.setUp
     tearDown = test_bridge.BridgeTests.tearDown
-    native_target = "mo2_codex_bridge.mod_rename.rename_in_mod_model"
+    native_target = "test_planned_mod_rename._set_data"
 
     def setUp(self):
         self.setUp_base()
+        self.enterContext(patch.object(mod_rename, "rename_in_mod_model", _edit))
         self.ml = self.organizer.ml
         self.pl = self.organizer.pl
         self.organizer.appVersion = lambda: SimpleNamespace(displayString=lambda *_: "2.5.2")

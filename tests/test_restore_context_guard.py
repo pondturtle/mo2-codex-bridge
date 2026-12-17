@@ -48,7 +48,7 @@ class RestoreContextGuardTests(OperationFixture):
         self.assertEqual(set(result['verified_files']), set(expected))
         for name, contents in expected.items():
             self.assertEqual((self.root / 'profile' / name).read_bytes(), contents)
-        self.assertEqual(snapshot.call_count, 10)
+        self.assertEqual(snapshot.call_count, 9)  # Saved verification reuses the preflight goal.
 
     def test_drift_between_mod_setters_blocks_later_setters_and_records_first(self):
         organizer = self.organizer

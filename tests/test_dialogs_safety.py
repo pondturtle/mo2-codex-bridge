@@ -16,6 +16,9 @@ class Widget:
     def __init__(self, name='', text=''):
         self._name, self._text, self.visible, self.enabled = name, text, True, True
         self.deleted = False
+        self.parent = None
+    def parentWidget(self): return self.parent
+    def window(self): return self.parent.window() if self.parent else self
     def objectName(self): return self._name
     def text(self): return self._text
     def isVisible(self): return self.visible
@@ -51,6 +54,16 @@ class Button(Widget):
         self.on_click()
 
 
+class Choice(Button):
+    def __init__(self, name='choice', text='', **kwargs):
+        super().__init__(name, text, checkable=True, **kwargs)
+
+
+class Radio(Choice):
+    def __init__(self, name='choice', text='', **kwargs):
+        super().__init__(name, text, exclusive=True, **kwargs)
+
+
 class Combo(Widget):
     def __init__(self, name='choice', values=('A', 'B')):
         super().__init__(name)
@@ -71,10 +84,52 @@ class Line(Widget):
 class Label(Widget): pass
 
 
+class Box(Widget):
+    def title(self): return self._text
+
+
+class Stack(Widget):
+    def __init__(self, parent):
+        super().__init__('stepsStack')
+        self.parent, self.page, self.index = parent, Box(text='Step 1'), 0
+        self.page.parent = self
+    def currentWidget(self): return self.page
+    def currentIndex(self): return self.index
+
+
 class Dialog(Widget):
+    class DialogCode(IntFlag):
+        Rejected = 0
+        Accepted = 1
     def __init__(self, name='FomodInstallerDialog', title='Test installer'):
         super().__init__(name)
         self.title, self.children = title, []
+        self.native_class = None
+        self.code = 0
+
+    def metaObject(self): return types.SimpleNamespace(className=lambda: self.native_class or self._name)
+    def result(self): return self.code
+    def finish(self):
+        self.code, self.visible, Application.dialog = 1, False, None
+
+    def populate(self, children):
+        self.children = children
+        names = {w.objectName() for w in children}
+        roles = ['manualBtn', 'cancelBtn']
+        if self._name == 'FomodInstallerDialog':
+            roles += ['prevBtn', 'nextBtn']
+            self.stack = Stack(self)
+            self.group = Box(text='Options')
+            self.group.parent = self.stack.page
+            self.children.append(self.stack)
+        else:
+            roles.append('okBtn')
+        if 'nameCombo' not in names:
+            self.children.append(Combo('nameCombo', ('fixture AI MADE', 'Neighbor')))
+        self.children.extend(Button(name) for name in roles if name not in names)
+        for widget in self.children:
+            widget.parent = self.group if isinstance(widget, Choice) else self
+
     def windowTitle(self): return self.title
     def findChildren(self, kind): return [w for w in self.children if isinstance(w, kind)]
     def findChild(self, kind, name): return next((w for w in self.children if isinstance(w, kind) and w.objectName() == name), None)
@@ -102,7 +157,9 @@ fakeqt = types.ModuleType('PyQt6')
 fakeqt.sip = types.SimpleNamespace(unwrapinstance=lambda w: id(w), isdeleted=lambda w: w.deleted)
 widgets = types.ModuleType('PyQt6.QtWidgets')
 for name, value in {'QAbstractButton': Button, 'QApplication': Application, 'QComboBox': Combo, 'QDialog': Dialog,
-                    'QLabel': Label, 'QLineEdit': Line, 'QMessageBox': MessageBox}.items(): setattr(widgets, name, value)
+                    'QLabel': Label, 'QLineEdit': Line, 'QMessageBox': MessageBox,
+                    'QCheckBox': Choice, 'QRadioButton': Radio, 'QPushButton': Button,
+                    'QGroupBox': Box, 'QStackedWidget': Stack}.items(): setattr(widgets, name, value)
 with patch.dict(sys.modules, {'PyQt6': fakeqt, 'PyQt6.QtWidgets': widgets}):
     spec = importlib.util.spec_from_file_location('mo2_codex_bridge.dialogs_contract_under_test', ROOT / 'mo2_codex_bridge/dialogs.py')
     dialogs = importlib.util.module_from_spec(spec)
@@ -123,52 +180,52 @@ class InstallerChoiceTests(unittest.TestCase):
         current = dialogs.state(self.owner)
         return dict(dialog_id=current['dialog_id'], dialog_revision=current['dialog_revision'], control_id=str(id(control)), **extra)
     def test_checkbox_emits_native_clicked_and_updates_next_button(self):
-        choice, next_button = Button('option', checkable=True), Button('next')
+        choice, next_button = Choice(), Button('nextBtn')
         next_button.enabled = False
         choice.on_click = lambda: setattr(next_button, 'enabled', choice.checked)
-        self.dialog.children = [choice, next_button]
+        self.dialog.populate([choice, next_button])
         result = dialogs.choose(self.owner, self.request(choice, checked=True))
         self.assertTrue(choice.checked)
         self.assertTrue(next_button.enabled)
         self.assertEqual((choice.clicks, choice.sets), (1, 0))
         self.assertTrue(result['installer_state']['installer_open'])
     def test_checkbox_deselect_uses_click_and_updates_native_state(self):
-        choice = Button('option', checked=True, checkable=True)
-        self.dialog.children = [choice]
+        choice = Choice(checked=True)
+        self.dialog.populate([choice])
         dialogs.choose(self.owner, self.request(choice, checked=False))
         self.assertFalse(choice.checked)
         self.assertEqual(choice.clicks, 1)
     def test_same_selection_is_idempotent(self):
-        choice = Button('option', checked=True, checkable=True)
-        self.dialog.children = [choice]
+        choice = Choice(checked=True)
+        self.dialog.populate([choice])
         result = dialogs.choose(self.owner, self.request(choice, checked=True))
         self.assertFalse(result['changed'])
         self.assertEqual(choice.clicks, 0)
     def test_radio_selection_preserves_native_exclusivity(self):
         group = Group()
-        a, b = Button('a', checked=True, checkable=True, group=group), Button('b', checkable=True, group=group)
-        self.dialog.children = [a, b]
+        a, b = Choice(checked=True, group=group), Choice(group=group)
+        self.dialog.populate([a, b])
         dialogs.choose(self.owner, self.request(b, checked=True))
         self.assertEqual((a.checked, b.checked), (False, True))
         self.assertEqual(b.clicks, 1)
     def test_selected_exclusive_radio_cannot_be_unchecked_directly(self):
-        a = Button('a', checked=True, checkable=True, exclusive=True)
-        self.dialog.children = [a]
+        a = Choice(checked=True, exclusive=True)
+        self.dialog.populate([a])
         with self.assertRaisesRegex(ValueError, 'exclusive choice'):
             dialogs.choose(self.owner, self.request(a, checked=False))
         self.assertTrue(a.checked)
         self.assertEqual(a.clicks, 0)
     def test_nonexclusive_button_group_allows_unchecking(self):
         group = Group(False)
-        a = Button('a', checked=True, checkable=True, exclusive=True, group=group)
-        self.dialog.children = [a]
+        a = Choice(checked=True, exclusive=True, group=group)
+        self.dialog.populate([a])
         dialogs.choose(self.owner, self.request(a, checked=False))
         self.assertFalse(a.checked)
     def test_quick_install_leaves_owned_dialog_open_when_writes_revoked(self):
         self.dialog._name = 'SimpleInstallDialog'
         name = Combo('nameCombo', ('fixture AI MADE',))
         ok = Button('okBtn')
-        self.dialog.children = [name, ok]
+        self.dialog.populate([name, ok])
         self.allow = False
         dialogs.accept_quick_install(self.owner)
         self.assertEqual(ok.clicks, 0)
@@ -178,7 +235,7 @@ class InstallerChoiceTests(unittest.TestCase):
         self.dialog._name = 'SimpleInstallDialog'
         name = Combo('nameCombo', ('fixture AI MADE',))
         ok = Button('okBtn')
-        self.dialog.children = [name, ok]
+        self.dialog.populate([name, ok])
         original, reads = dialogs.state, []
 
         def revoke_on_last_check(owner):
@@ -194,8 +251,8 @@ class InstallerChoiceTests(unittest.TestCase):
         self.assertIs(Application.dialog, self.dialog)
 
     def test_closed_connection_prevents_explicit_installer_control(self):
-        ok = Button('option', checkable=True)
-        self.dialog.children = [ok]
+        ok = Choice()
+        self.dialog.populate([ok])
         self.owner.connection_allows_write = lambda: False
         with self.assertRaisesRegex(ValueError, 'connection is disabled') as caught:
             dialogs.choose(self.owner, self.request(ok, checked=True))
@@ -203,16 +260,16 @@ class InstallerChoiceTests(unittest.TestCase):
         self.assertEqual(ok.clicks, 0)
 
     def test_stale_revision_stops_before_click(self):
-        a = Button('a', checkable=True)
-        self.dialog.children = [a]
+        a = Choice()
+        self.dialog.populate([a])
         params = self.request(a, checked=True)
         a._text = 'changed option'
         with self.assertRaisesRegex(ValueError, 'Installer changed'):
             dialogs.choose(self.owner, params)
         self.assertEqual(a.clicks, 0)
     def test_last_moment_revision_change_stops_before_click(self):
-        a = Button('a', checkable=True)
-        self.dialog.children = [a]
+        a = Choice()
+        self.dialog.populate([a])
         params = self.request(a, checked=True)
         real, calls = dialogs.state, []
         def changed(owner):
@@ -223,16 +280,16 @@ class InstallerChoiceTests(unittest.TestCase):
             dialogs.choose(self.owner, params)
         self.assertEqual(a.clicks, 0)
     def test_active_job_replacement_invalidates_revision(self):
-        a = Button('a', checkable=True)
-        self.dialog.children = [a]
+        a = Choice()
+        self.dialog.populate([a])
         params = self.request(a, checked=True)
         self.owner.active_job = dict(self.owner.active_job, job_id='newinstall')
         with self.assertRaisesRegex(ValueError, 'Installer changed'):
             dialogs.choose(self.owner, params)
         self.assertEqual(a.clicks, 0)
     def test_group_membership_revision_change_stops_click(self):
-        a = Button('a', checkable=True, group=Group())
-        self.dialog.children = [a]
+        a = Choice(group=Group())
+        self.dialog.populate([a])
         params = self.request(a, checked=True)
         a._group = Group()
         with self.assertRaisesRegex(ValueError, 'Installer changed'):
@@ -241,8 +298,8 @@ class InstallerChoiceTests(unittest.TestCase):
     def test_profile_permissions_and_running_tools_stop_click(self):
         for field, value in [('profile', 'Original Profile'), ('allow', False), ('running', {'SkyrimSE.exe'})]:
             self.setUp()
-            a = Button('a', checkable=True)
-            self.dialog.children = [a]
+            a = Choice()
+            self.dialog.populate([a])
             params = self.request(a, checked=True)
             if field == 'running': self.owner.ops.running = value
             else: setattr(self, field, value)
@@ -250,21 +307,21 @@ class InstallerChoiceTests(unittest.TestCase):
                 dialogs.choose(self.owner, params)
             self.assertEqual(a.clicks, 0)
     def test_refused_native_selection_is_not_reported_success(self):
-        a = Button('a', checkable=True)
-        self.dialog.children = [a]
+        a = Choice()
+        self.dialog.populate([a])
         a.on_click = lambda: setattr(a, 'checked', False)
         with self.assertRaisesRegex(RuntimeError, 'did not retain'):
             dialogs.choose(self.owner, self.request(a, checked=True))
     def test_push_button_executes_guarded_click_before_success(self):
-        a = Button('next')
-        self.dialog.children = [a]
+        a = Button('nextBtn')
+        self.dialog.populate([a])
         result = dialogs.choose(self.owner, self.request(a))
         self.assertEqual(a.clicks, 1)
         self.assertEqual(result['action'], 'clicked')
     def test_deleted_or_disabled_control_is_refused(self):
         for field in ('deleted', 'enabled'):
-            a = Button('a', checkable=True)
-            self.dialog.children = [a]
+            a = Choice()
+            self.dialog.populate([a])
             params = self.request(a, checked=True)
             setattr(a, field, field == 'deleted')
             with self.subTest(field=field), self.assertRaises(ValueError):
@@ -272,7 +329,7 @@ class InstallerChoiceTests(unittest.TestCase):
             self.assertEqual(a.clicks, 0)
     def test_matching_but_unowned_installer_during_archive_wait_is_inaccessible(self):
         self.dialog._name = 'SimpleInstallDialog'
-        self.dialog.children = [Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')]
+        self.dialog.populate([Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')])
         previous_request = self.request(self.dialog.children[1])
         self.owner.archive_native_active = False
         self.assertFalse(dialogs.state(self.owner)['installer_open'])
@@ -285,7 +342,7 @@ class InstallerChoiceTests(unittest.TestCase):
         self.dialog._name = 'SimpleInstallDialog'
         combo = Combo('nameCombo', ('fixture AI MADE', 'unexpected'))
         button = Button('okBtn')
-        self.dialog.children = [combo, button]
+        self.dialog.populate([combo, button])
         dialogs.accept_quick_install(self.owner)
         self.assertEqual(button.clicks, 1)
         combo.index = 1
@@ -297,7 +354,7 @@ class InstallerChoiceTests(unittest.TestCase):
     def test_unknown_permission_blocks_manual_and_automatic_installer_inputs(self):
         self.dialog._name = 'SimpleInstallDialog'
         name, ok = Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')
-        self.dialog.children = [name, ok]
+        self.dialog.populate([name, ok])
         for setting in (False, None, 0, 1, 'false', 'true', [], {}):
             with self.subTest(setting=setting):
                 self.allow = setting
@@ -314,7 +371,7 @@ class InstallerChoiceTests(unittest.TestCase):
     def test_installer_permission_is_checked_again_immediately_before_click(self):
         self.dialog._name = 'SimpleInstallDialog'
         name, ok = Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')
-        self.dialog.children = [name, ok]
+        self.dialog.populate([name, ok])
         for automatic in (False, True):
             with self.subTest(automatic=automatic):
                 permissions = iter((True, None))
@@ -326,17 +383,19 @@ class InstallerChoiceTests(unittest.TestCase):
                         dialogs.choose(self.owner, self.request(ok))
                 self.assertEqual(ok.clicks, 0)
     def test_regular_combo_validates_and_verifies_index(self):
+        # No editable generic combo exists in either supported installer.
         combo = Combo()
-        self.dialog.children = [combo]
-        for bad in (True, -1, 2, None):
-            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'Invalid choice'):
-                dialogs.choose(self.owner, self.request(combo, index=bad))
-        self.assertTrue(dialogs.choose(self.owner, self.request(combo, index=1))['selection_applied'])
-        self.assertEqual(combo.index, 1)
+        self.dialog.populate([])
+        previous = self.request(combo)
+        self.dialog.children.append(combo)
+        for bad in (True, -1, 2, None, 1):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'Installer changed'):
+                dialogs.choose(self.owner, dict(previous, index=bad))
+        self.assertEqual(combo.index, 0)
     def test_inapplicable_selection_fields_refused_before_action(self):
-        checkbox = Button('a', checkable=True)
-        combo = Combo()
-        self.dialog.children = [checkbox, combo]
+        checkbox = Choice()
+        combo = Combo('nameCombo')
+        self.dialog.populate([checkbox, combo])
         with self.assertRaisesRegex(ValueError, 'do not accept'):
             dialogs.choose(self.owner, self.request(checkbox, checked=True, index=1))
         with self.assertRaisesRegex(ValueError, 'do not accept'):
@@ -347,12 +406,12 @@ class InstallerChoiceTests(unittest.TestCase):
     def test_unrelated_modal_is_not_controllable(self):
         self.dialog._name, self.dialog.title = 'Settings', 'Settings'
         a = Button('delete')
-        self.dialog.children = [a]
+        self.dialog.populate([a])
         self.assertFalse(dialogs.state(self.owner)['installer_open'])
 
     def test_unknown_modal_has_bounded_diagnostic_and_no_control_challenge(self):
-        original_control = Button('next')
-        self.dialog.children = [original_control]
+        original_control = Button('nextBtn')
+        self.dialog.populate([original_control])
         previous = self.request(original_control)
         unknown = MessageBox('SimpleInstallDialog', 'Mod Installation with untrusted title')
         ok = Button('okBtn', text='untrusted button label')
@@ -381,7 +440,7 @@ class InstallerChoiceTests(unittest.TestCase):
     def test_transient_deleted_qt_control_cannot_escape_automatic_timer(self):
         self.dialog._name = 'SimpleInstallDialog'
         name, ok = Combo('nameCombo', ('fixture AI MADE',)), Button('okBtn')
-        self.dialog.children = [name, ok]
+        self.dialog.populate([name, ok])
         with patch.object(ok, 'isVisible', side_effect=RuntimeError('wrapped Qt control was deleted')):
             dialogs.accept_quick_install(self.owner)
         self.assertEqual(ok.clicks, 0)

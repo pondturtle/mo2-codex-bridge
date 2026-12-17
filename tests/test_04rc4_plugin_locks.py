@@ -107,7 +107,7 @@ class DirectActivation(unittest.TestCase):
 
     def test_new_lock_before_save_cannot_report_success_or_safe_retry(self):
         self.plugins()
-        self.live.side_effect = [(),(),('Locked.esp',)]
+        self.live.side_effect = lambda *a: ('Locked.esp',) if 'Before.esp' not in self.pl.active else ()
         with patch.object(self.pl,'setPriority') as save, self.assertRaises(ValueError) as error:
             self.toggle('Before.esp',False)
         save.assert_not_called()
@@ -165,6 +165,7 @@ class DirectActivation(unittest.TestCase):
     def test_unknowns_before_lock_cannot_offset_removed_plugins(self):
         self.plugins()
         self.locks.write_bytes(b'Locked.esp|2\n')
+        self.live.return_value = ('Locked.esp',)
         view=self.ops.snapshot()
         for value in (False,True,None):
             proposed={'Master.esm':True, 'New.esp':value, 'Locked.esp':True}
@@ -230,6 +231,9 @@ class ModActivation(base.OperationFixture):
         ml.active.discard('B')
         ml.write_files()
         (self.root/'mods/B/New.esm').write_bytes(base.plugin_bytes(master=True))
+        origins, resolve = self.organizer.getFileOrigins, self.organizer.resolvePath
+        self.organizer.getFileOrigins = lambda name: [] if name == 'New.esm' else origins(name)
+        self.organizer.resolvePath = lambda name: '' if name == 'New.esm' else resolve(name)
         with patch.object(ml,'setActive') as toggle, self.assertRaises(ValueError) as err:
             self.change('set_mod_active',mod='B',active=True)
         self.assertEqual(err.exception.bridge_failure['reason'],'native_plugin_order_locked')

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from time import monotonic_ns
 
-from .common import contained_path, snapshot_revision, write_json
+from .common import atomic_write, contained_path, snapshot_revision
 from .job_store import _BACKUP_ID
 from .managed_operations import (
     _Change, _apply_update_activation, _plan_update_activation, _verify_update_result,
@@ -20,6 +20,7 @@ from .persistence import PluginPersistence
 from .staged_recovery import (
     RESUME_ACTION, RESUME_CLAIM, RESUME_EXPIRED_PHASE, RESUME_EXPIRED_REASON, RESUME_JOURNAL,
     STAGED_STATE_PROOF_VERSION, _JOB_ID, _inspect_staged_update, _is_hash, _read_bytes, _read_document,
+    _before_check, _record_matches, _recovery_job,
 )
 
 
@@ -82,7 +83,7 @@ def _approval(ops, params):
     return check
 
 
-def _own_backup(ops, backup, current):
+def _own_backup(ops, backup, current, resources):
     if backup is None:
         raise RuntimeError('The staged resume requires its own linked backup')
     folder, identity = _root(Path(backup))
@@ -95,18 +96,20 @@ def _own_backup(ops, backup, current):
             or type(link.get('schema')) is not int or link != {
                 'schema': 1, 'job_id': job_id, 'action': RESUME_ACTION, 'backup_id': folder.name}):
         raise ValueError('The new backup does not identify this staged resume')
-    job = ops.recovery_job(job_id)
+    job = _recovery_job(ops, job_id)
     if (not isinstance(job, dict) or job.get('action') != RESUME_ACTION or job.get('job_id') != job_id
-            or job.get('status') != 'running'):
+            or job.get('status') != 'running' or job.get('backup_id') != folder.name):
         raise ValueError('The staged resume has no linked running job')
     before, before_raw = _read_document(folder, 'before.json')
     validate_backup_snapshot(before)
     if snapshot_revision(before) != current['revision']:
         raise ValueError('The staged resume backup does not represent the approved live state')
 
-    def recheck():
-        if (_root(folder)[1] != identity or _read_document(folder, 'job.json')[1] != link_raw
-                or _read_document(folder, 'before.json')[1] != before_raw):
+    check_before = _before_check(folder, before_raw, resources)
+
+    def recheck(*, final=False):
+        if (_root(folder)[1] != identity or not _record_matches(folder, 'job.json', link_raw)
+                or not (check_before() if not final else _record_matches(folder, 'before.json', before_raw))):
             raise ValueError('The staged resume backup changed before activation')
 
     return job_id, identity, recheck
@@ -136,6 +139,24 @@ def _claim_stage(slot, record):
     return recheck
 
 
+def _journal_bytes(record):
+    return json.dumps(record, indent=2, ensure_ascii=False).encode('utf-8')
+
+
+def write_json(path, record, *, recheck=None):
+    """Create the running record exclusively. Never replace unexpected evidence."""
+    def before_replace():
+        if recheck is not None:
+            recheck(final=True)
+        expected = _journal_bytes({**record, 'phase': 'activation_started'})
+        if not _record_matches(path.parent, RESUME_JOURNAL, expected):
+            raise OSError('The running staged resume journal changed before completion')
+
+    started = record['phase'] == 'activation_started'
+    atomic_write(path, _journal_bytes(record), create_only=started,
+                 before_replace=None if started else before_replace)
+
+
 def _resume(ops, params, backup, resources):
     approve = _approval(ops, params)
     ops.check_write_policy()
@@ -154,10 +175,11 @@ def _resume(ops, params, backup, resources):
         raise error
     journal, auth = stage.journal, stage.authorization
     original, name = journal['original'], journal['replacement']['name']
-    resume_job_id, resume_backup_identity, recheck_backup = _own_backup(ops, backup, stage.current)
+    resume_job_id, resume_backup_identity, recheck_backup = _own_backup(ops, backup, stage.current, resources)
     links = {'original_job_id': auth['job_id'], 'original_backup_id': auth['backup_id'],
              'resume_job_id': resume_job_id, 'resume_backup_id': backup.name}
     with _Change(ops, backup, RESUME_ACTION, comparison_snapshot=stage.before) as change:
+        change.update_checkpoint = journal
         change.progress.update(links)
         change.guard(unchanged=True)
         saved = ModListPersistence(ops.o, ops.wait_until)
@@ -176,31 +198,43 @@ def _resume(ops, params, backup, resources):
             # The claim pins both the original stage and the separately
             # approved current revision. The original checkpoint stays intact.
             claim['approval_revision'] = auth['revision']
-        stage.recheck_claim_slot(None)
         change.check_activation(current, intermediate, activation)
+        stage.recheck_claim_slot(None)
         recheck_claim = _claim_stage(stage.claim_slot, claim)
         own_journal = contained_path(backup, RESUME_JOURNAL)
         record = {**claim, 'phase': 'activation_started'}
         write_json(own_journal, record)
-        if _read_document(backup, RESUME_JOURNAL)[0] != record:
-            raise OSError('The staged resume activation record could not be verified')
+        running_raw = _journal_bytes(record)
+
+        def require_running():
+            if not _record_matches(backup, RESUME_JOURNAL, running_raw):
+                raise OSError('The staged resume activation record could not be verified')
+
+        require_running()
         # Keep the claim pessimistic until an exact, pre-native expiry is proven.
         recheck_backup()
         stage.recheck()
         change.guard(unchanged=True)
         recheck_claim()
 
+        def recheck_links(*, final=False):
+            stage.recheck_claim_slot(claim, final=final)
+            recheck_backup(final=final)
+
         def recheck_approval():
-            stage.recheck_claim_slot(claim)
+            recheck_links()
+            require_running()
             if not change.progress['changes_may_have_occurred']:
                 approve(auth)
 
         def recheck_approved_payload(*, held=None):
-            stage.recheck_payload(recheck_approval, held=held)
+            # Keep the watch sample after the last callback. The handoff
+            # below still checks both backups after policy and lock checks.
+            stage.recheck_payload(recheck_claim, held=held)
 
         try:
-            stage.recheck_claim_slot(claim)
-            approve(auth)
+            recheck_approval()
+            change.resume_guard = recheck_approval
             _apply_update_activation(change, name, original, activation, intermediate, headers,
                                      recheck_payload=recheck_approved_payload)
         except _ResumeApprovalExpired:
@@ -215,19 +249,14 @@ def _resume(ops, params, backup, resources):
                 if _read_document(backup, RESUME_JOURNAL)[0] != expired:
                     raise OSError('The pre-activation expiry could not be verified')
             raise
-        result = _verify_update_result(change, name, original, True, activation, saved)
-        if (_root(Path(original['path']))[1] != journal['original_identity']
-                or _root(Path(journal['replacement']['path']))[1] != journal['proof']['stage_identity']):
-            raise RuntimeError('A mod folder identity changed during activation; inspect both job backups')
-        change.step('recheck-activated-stage-payload')
-        stage.recheck_payload()
-        recheck_claim()
-        recheck_backup()
-        stage.recheck_claim_slot(claim)
+        result = _verify_update_result(change, name, original, True, activation, saved,
+                                       final_payload=stage.recheck_payload)
+        change.check_update_folders()
         completed = {**record, 'phase': 'completed'}
-        write_json(own_journal, completed)
+        write_json(own_journal, completed, recheck=recheck_links)
         if _read_document(backup, RESUME_JOURNAL)[0] != completed:
             raise OSError('The staged resume completion record could not be verified')
+        change.check_update_folders()
         return {**result, **links, 'name': name, 'resumed': True,
                 'payload_sha256': auth['payload_sha256'], 'archive_sha256': auth['archive_sha256']}
 

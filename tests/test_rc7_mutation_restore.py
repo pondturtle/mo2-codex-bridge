@@ -212,6 +212,7 @@ class RestoreSavedStateTests(OperationFixture):
         backup = self.priority_checkpoint()
         owner = priority.NativeRefreshWaitTests().owner(repeat=False)
         history = owner.organizer.history
+        self.assertEqual(self.winner(), 'A')
         self.ops.wait_for_native_idle = owner.wait_for_native_idle
 
         def refresh():
@@ -220,8 +221,18 @@ class RestoreSavedStateTests(OperationFixture):
                 self.rebuild()
 
         self.ops.refresh = refresh
-        self.assertEqual(self.winner(), 'A')
-        outcome = self.change('restore_order', backup_id=backup)
+        self.assertIsNone(self.winner())  # The old index is no longer safe to publish.
+        # The older refresh starts as MO2 returns from the first setter.
+        setter = self.ml.setPriority
+        self.ops.wait_for_native_idle = None
+
+        def move(*args):
+            result = setter(*args)
+            self.ops.wait_for_native_idle = owner.wait_for_native_idle
+            return result
+
+        with patch.object(self.ml, 'setPriority', side_effect=move):
+            outcome = self.change('restore_order', backup_id=backup)
         self.assertTrue(outcome['modlist_persisted'])
         self.assertEqual(history, [('finished', 'older'), ('requested', True, None), ('finished', 'requested')])
         self.assertEqual(self.winner(), 'B')
@@ -248,7 +259,7 @@ class RestoreSavedStateTests(OperationFixture):
     def test_saved_plugin_drift_during_idle_wait_blocks_refresh_and_commit(self):
         backup = self.priority_checkpoint()
         external = b'# external\nChild.esp\n'
-        self.ops.wait_for_native_idle = lambda: self.saved.write_bytes(external)
+        self.ops.wait_for_native_idle = lambda *, wait=True: wait and self.saved.write_bytes(external)
         with (patch.object(self.ops, 'refresh') as refresh,
               self.assertRaisesRegex(RuntimeError, 'changed before the native write')):
             self.change('restore_order', backup_id=backup)
@@ -263,7 +274,7 @@ class RestoreSavedStateTests(OperationFixture):
         def revoked():
             raise RuntimeError('Permission was revoked')
 
-        self.ops.wait_for_native_idle = lambda: setattr(self.ops, 'write_policy_guard', revoked)
+        self.ops.wait_for_native_idle = lambda *, wait=True: wait and setattr(self.ops, 'write_policy_guard', revoked)
         with (patch.object(self.ops, 'refresh') as refresh,
               self.assertRaisesRegex(RuntimeError, 'Permission was revoked')):
             self.change('restore_order', backup_id=backup)

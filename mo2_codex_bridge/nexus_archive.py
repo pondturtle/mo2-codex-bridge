@@ -15,10 +15,13 @@ from .nexus_file_identity import (
 )
 
 
-_ARCHIVE_EXTENSIONS = {".zip", ".7z", ".rar", ".omod", ".fomod"}
-_INVENTORY_EXTENSIONS = _ARCHIVE_EXTENSIONS | {".001"}
+INSTALLABLE_ARCHIVE_EXTENSIONS = frozenset({".zip", ".7z", ".rar", ".omod", ".fomod"})
 _UNFINISHED = ".unfinished"
 _META = ".meta"
+_ARCHIVE_SUFFIXES = tuple(INSTALLABLE_ARCHIVE_EXTENSIONS)
+# DownloadManager::refreshList recognizes every .unfinished suffix,
+# even "unknown.unfinished" and a leading-dot stem.
+_INVENTORY_SUFFIXES = (*_ARCHIVE_SUFFIXES, ".001", _UNFINISHED, _META)
 _MAX_DIRECTORY_ENTRIES = 8192
 _MAX_META_BYTES = 1024 * 1024
 _MAX_SCAN_META_BYTES = 64 * 1024 * 1024
@@ -241,28 +244,49 @@ def _selector(target):
     return {game, short.casefold()}, str(mod_id), str(file_id)
 
 
-def _matches(values, selector):
-    games, mod_id, file_id = selector
-    return (values.get("repository") == "Nexus" and values.get("gamename", "").casefold() in games
-            and values.get("modid") == mod_id and values.get("fileid") == file_id)
-
-
-def _has_identity(values):
+def _nexus_identity(values):
+    """Project a potential key once per row. Only canonical fields can prove a match."""
     repository = values.get("repository", "")
-    if repository != "Nexus":
-        return bool(repository) and repository.casefold() != "nexus"
-    return (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", values.get("gamename", "")) is not None
-            and all(re.fullmatch(r"[1-9][0-9]{0,9}", values.get(key, ""))
-                    and int(values[key]) <= 2147483647 for key in ("modid", "fileid")))
+    if repository and repository.casefold() != "nexus":
+        return None
+    game = values.get("gamename", "")
+    mod = values.get("modid", "")
+    file = values.get("fileid", "")
+    # MO2 2.5.2 DownloadInfo::createFromMeta defaults a missing repository
+    # to Nexus and reads IDs as integers. Never promote these looser aliases
+    # into positive attribution. Compare against canonical decimal text to
+    # avoid unbounded integer conversion or a second general INI parser.
+    ids = mod.strip().removeprefix("+").lstrip("0"), file.strip().removeprefix("+").lstrip("0")
+    return game, ids, repository == "Nexus" and ids == (mod, file)
+
+
+def _matches(values, selector):
+    games, mod, file = selector
+    identity = _nexus_identity(values)
+    if identity is None:
+        return False
+    game, ids, canonical = identity
+    return canonical and game.casefold() in games and ids == (mod, file)
+
+
+def _has_identity(identity):
+    """A complete different identity can rule out a rival, never authorize a path."""
+    if identity is None:  # explicit other repository
+        return True
+    game, ids, _ = identity
+    return (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", game) is not None
+            and all(re.fullmatch(r"[1-9][0-9]{0,9}", value) and int(value) <= 2147483647
+                    for value in ids))
 
 
 def _download_name(name):
     return name.casefold().removesuffix(_META).removesuffix(_UNFINISHED)
 
 
-def _download_files(path, cancelled=None):
+def _download_files(path, cancelled=None, *, discovery=None):
     files = {}
     other = []
+    have_meta = False
     with os.scandir(path) as entries:
         for count, entry in enumerate(entries, start=1):
             _check_cancelled(cancelled)
@@ -270,31 +294,85 @@ def _download_files(path, cancelled=None):
                 raise DownloadDirectoryLimit()
             name = entry.name
             folded = name.casefold()
-            suffix = Path(folded.removesuffix(_META).removesuffix(_UNFINISHED)).suffix
-            if suffix not in _INVENTORY_EXTENSIONS and not (suffix and folded.endswith(_META)):
-                if suffix:
-                    other.append((folded, name))
+            # Only discovery (including the empty fragment) may narrow the
+            # index. Transfer identity needs all rivals and their sidecars.
+            if discovery is not None:
+                if discovery not in folded or not folded.endswith(_ARCHIVE_SUFFIXES):
+                    continue
+            elif not folded.endswith(_INVENTORY_SUFFIXES):
+                other.append(name)
                 continue
             if folded in files:
                 raise ValueError("The download directory contains ambiguous case-equivalent names")
             files[folded] = name
+            if not have_meta and folded.endswith(_META):
+                have_meta = True
     # Installer-specific extensions still compete for identity. Pair them in
     # either enumeration order without opening unrelated files or allowing
     # unsupported formats through the installer.
-    for folded, name in other:
-        alias = folded.removesuffix(_UNFINISHED)
-        if alias + _META in files or alias + _UNFINISHED + _META in files:
+    if not have_meta:
+        return files
+    for name in other:
+        folded = name.casefold()
+        if folded + _META in files or folded + _UNFINISHED + _META in files:
             if folded in files:
                 raise ValueError("The download directory contains ambiguous case-equivalent names")
             files[folded] = name
     return files
 
 
+def download_rows(folder, fragment, cancelled):
+    """Bounded filename discovery. No archive reads or Nexus identity claims."""
+    from .nexus_file_identity import pin_directory
+
+    def stop():
+        if cancelled is not None and cancelled.is_set():
+            raise RuntimeError('Downloads listing cancelled')
+
+    stop()
+    root, identity = _root(folder)
+    with pin_directory(root):
+        stamp = _directory_signature(root, identity)
+        try:
+            files = _download_files(root, stop, discovery=fragment)
+        except DownloadDirectoryLimit:
+            return None, [], 0
+        # The cursor covers exactly the sorted names and metadata returned by
+        # this query. Include identity and write time to catch replacements.
+        fingerprint = hashlib.sha256(repr(stamp).encode())
+        rows = []
+        skipped = 0
+        for key in sorted(files):
+            stop()
+            name = files[key]
+            if not _plain_filename(name):
+                skipped += 1
+                continue
+            try:
+                info = (root / name).lstat()
+            except OSError:
+                skipped += 1
+                continue
+            if _linked(info):
+                skipped += 1
+            elif stat.S_ISDIR(info.st_mode):
+                continue
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
+                skipped += 1
+            else:
+                rows.append((name, info.st_size))
+                fingerprint.update(repr((name, _fingerprint(info))).encode())
+        stop()
+        if stamp != _directory_signature(root, identity):
+            raise ValueError('Downloads changed during inspection')
+        return fingerprint.hexdigest(), rows, skipped
+
+
 def _expected_archive_name(name):
     if name is None:
         return None
     if (not isinstance(name, str) or not _plain_filename(name)
-            or Path(name).suffix.casefold() not in _ARCHIVE_EXTENSIONS):
+            or Path(name).suffix.casefold() not in INSTALLABLE_ARCHIVE_EXTENSIONS):
         raise ValueError("The exact Nexus archive filename is unsafe or unsupported")
     return name.casefold()
 
@@ -337,6 +415,8 @@ def _scan_targets(path, selectors, *, cancelled=None, previous_names=None, expec
     groups = [{} for _ in selectors]
     if selectors == [None]:
         return files, groups
+    # A validated batch contains distinct (mod, file) pairs for one game.
+    by_id = {(mod, file): i for i, (_, mod, file) in enumerate(selectors)}
     required = set()
     if previous_names is not None:
         for name in files:
@@ -347,6 +427,7 @@ def _scan_targets(path, selectors, *, cancelled=None, previous_names=None, expec
     unclassified = required.copy()
     unreadable = set()
     uncertain = []
+    rivals = [[] for _ in selectors]
     budget = [_MAX_SCAN_META_BYTES]
     for name_key, name in files.items():
         _check_cancelled(cancelled)
@@ -369,27 +450,44 @@ def _scan_targets(path, selectors, *, cancelled=None, previous_names=None, expec
             if name_key in required:
                 unreadable.add(name_key)
             continue
+        identity = _nexus_identity(values)
         if name_key in required:
-            if not _has_identity(values):
+            if not _has_identity(identity):
                 unreadable.add(name_key)
-                continue
-            unclassified.discard(name_key)
-        for selector, rows in zip(selectors, groups):
-            if not _matches(values, selector):
-                continue
-            ready = (Path(archive_key).suffix in _ARCHIVE_EXTENSIONS
-                     and name_key == archive_key + _META and archive_key in files
-                     and archive_key + _UNFINISHED not in files
-                     and values.get("paused") == "false" and values.get("removed") == "false")
-            if ready or archive_key not in rows:
-                # MO2 can leave the old .unfinished.meta after renaming its
-                # payload. A finished sidecar plus no unfinished payload wins.
-                rows[archive_key] = (files.get(archive_key, name[:-len(_META)]), ready)
+            else:
+                unclassified.discard(name_key)
+        if identity is None:
+            continue
+        game, ids, canonical = identity
+        index = by_id.get(ids)
+        if index is None or (game and game.casefold() not in selectors[index][0]):
+            continue
+        if not canonical or not game:
+            if len(rivals[index]) <= _MAX_BLOCKERS:
+                rivals[index].append((name, "ambiguous_identity"))
+            continue
+        rows = groups[index]
+        ready = (Path(archive_key).suffix in INSTALLABLE_ARCHIVE_EXTENSIONS
+                 and name_key == archive_key + _META and archive_key in files
+                 and archive_key + _UNFINISHED not in files
+                 and values.get("paused") == "false" and values.get("removed") == "false")
+        if ready or archive_key not in rows:
+            # MO2 can leave the old .unfinished.meta after renaming its
+            # payload. A finished sidecar plus no unfinished payload wins.
+            rows[archive_key] = (files.get(archive_key, name[:-len(_META)]), ready)
     if uncertain:
         raise IncompleteDownloadIdentity(
             "Download metadata could not be identified safely. Inspect MO2 Downloads for unreadable, "
             "unusually named or oversized .meta files (1 MiB limit). Resolve them and recheck before "
             "using an archive or starting another download.", uncertain)
+    for index, blocked in enumerate(rivals):
+        if blocked:
+            error = IncompleteDownloadIdentity(
+                "Possible duplicate in MO2 Downloads. Check ambiguous Nexus metadata "
+                "before using the archive or starting another download.", blocked)
+            if len(selectors) == 1:
+                raise error
+            groups[index] = error
     if unclassified:
         error = NexusArchiveBlocker(
             "Relevant MO2 download metadata could not be identified safely" if unreadable else
@@ -695,7 +793,7 @@ def _retry_baseline(root, identity, selector, previous_names, expected, before, 
     if rows:
         key = next(iter(rows))
         orphan_key = key + _UNFINISHED + _META
-        if (Path(key).suffix not in _ARCHIVE_EXTENSIONS or key in previous_names or orphan_key not in files
+        if (Path(key).suffix not in INSTALLABLE_ARCHIVE_EXTENSIONS or key in previous_names or orphan_key not in files
                 or any(candidate in files for candidate in (key, key + _UNFINISHED, key + _META))):
             raise ValueError("The exact Nexus download still has an archive, partial file, or unsafe metadata in MO2")
         orphan_proof = {}
@@ -824,7 +922,7 @@ def revalidate_nexus_submission(downloads_root, target, baseline, *, expected_na
 def _transfer_paths(root, files, key, ready):
     payload_key = key if ready else key + _UNFINISHED
     meta_key = payload_key + _META
-    if (Path(key).suffix not in _ARCHIVE_EXTENSIONS or payload_key not in files or meta_key not in files
+    if (Path(key).suffix not in INSTALLABLE_ARCHIVE_EXTENSIONS or payload_key not in files or meta_key not in files
             or (not ready and (key in files or key + _META in files))
             or (ready and key + _UNFINISHED in files)
             or not _plain_filename(files[payload_key])):
@@ -1018,6 +1116,9 @@ def inspect_existing_nexus_archives(downloads_root, targets, *, cancelled=None, 
 
             for target, selector, rows in zip(targets, selectors, groups):
                 _check_cancelled(cancelled)
+                if isinstance(rows, IncompleteDownloadIdentity):
+                    results.append(rows.report())
+                    continue
                 result = _inspect_rows(root, identity, target, baseline, selector, classification, rows,
                                        cancelled=cancelled, digests=digests, verify_initial_scan=True,
                                        defer_warm_recheck=defer_warm_recheck, observe=observe)
@@ -1129,7 +1230,7 @@ def _inspect_rows(root, identity, target, baseline, selector, classification, ro
     if len(rows) != 1:
         return classified("ambiguous", "Multiple downloads have the requested Nexus file identity.")
     archive_key, (name, ready) = next(iter(rows.items()))
-    if Path(archive_key).suffix not in _ARCHIVE_EXTENSIONS:
+    if Path(archive_key).suffix not in INSTALLABLE_ARCHIVE_EXTENSIONS:
         return _result("unverified", "Matching MO2 metadata identifies a split or unsupported archive. "
                        "Inspect its files in Downloads before proceeding.")
     if archive_key in baseline["names"]:
@@ -1230,7 +1331,7 @@ def revalidate_existing_archives(downloads_root, targets, baseline, results, *, 
 def _pin_verified_archive(held, root, target, selector, baseline, evidence, cancelled):
     candidate, proof = evidence["archive"], evidence["_proof"]
     name = candidate["name"]
-    if (not _plain_filename(name) or Path(name).suffix.casefold() not in _ARCHIVE_EXTENSIONS
+    if (not _plain_filename(name) or Path(name).suffix.casefold() not in INSTALLABLE_ARCHIVE_EXTENSIONS
             or name.casefold() in baseline["names"] or not re.fullmatch(r"[a-f0-9]{64}", candidate["sha256"])
             or _lexical(root / name) != _lexical(candidate["path"])):
         raise ValueError("Invalid archive evidence")

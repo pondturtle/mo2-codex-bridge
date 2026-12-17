@@ -124,20 +124,28 @@ def _require_empty_separator(root):
 
 @contextmanager
 def observe_empty_separator(root):
-    """Release the directory pin only after the final empty check for native removal."""
-    with _hold_ancestors(root), pin_directory(root, verify_filesystem=True) as stable, ExitStack() as stack:
-        if not stable:
+    """Keep ancestors pinned across native removal, releasing only the target."""
+    with _hold_ancestors(root), ExitStack() as handoff:
+        pin = handoff.enter_context(ExitStack())
+        if not pin.enter_context(pin_directory(root, verify_filesystem=True)):
             raise ValueError('Separator removal requires verified directory change tracking')
         watch = None
         if os.name == 'nt':
             watch = _TreeWatch(root, changes=_DOWNLOAD_CHANGES)
-            stack.callback(watch.close)
+            handoff.callback(watch.close)
         stamp = _directory_stamp(root)
         _require_empty_separator(root)
-        yield
-        _require_empty_separator(root)
-        if _directory_stamp(root) != stamp or (watch is not None and not watch.current()):
-            raise ValueError('Separator changed before removal')
+
+        def finish():
+            _require_empty_separator(root)
+            # Check through release of the target handle. MO2 must be able to
+            # delete that directory. Its own deletion is unconditional.
+            pin.close()
+            if _directory_stamp(root) != stamp or (watch is not None and not watch.current()):
+                raise ValueError('Separator changed before removal')
+            handoff.close()
+
+        yield finish
 
 
 @contextmanager

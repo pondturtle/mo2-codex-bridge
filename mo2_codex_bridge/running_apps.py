@@ -11,15 +11,19 @@ import os
 import stat
 import time
 import uuid
+from contextlib import contextmanager
 from copy import deepcopy
 from ctypes import wintypes
 from itertools import islice
+from threading import current_thread
+from types import MappingProxyType
 
 from .launch_command import read_launch_command
 from .steam_bootstrap import SteamBootstrap
 
 
 _PENDING_COMPLETION_STATES = {"waiting_for_process_exits", "checking_survivors"}
+_DEFAULT_DIRECTORY = object()
 
 
 def path_key(value):
@@ -29,16 +33,39 @@ def path_key(value):
     return ntpath.normcase(ntpath.normpath(value))
 
 
+def _launch_path(value, *, directory=False):
+    """Require a complete Windows path without lossy component normalization."""
+    if type(value) is not str:
+        raise ValueError("An absolute Windows launch path is required")
+    path = value.replace("/", "\\")
+    drive, tail = ntpath.splitdrive(path)
+    if directory and len(tail) > 1 and tail.endswith("\\"):
+        path, tail = path[:-1], tail[:-1]
+    local = len(drive) == 2 and drive[0].isascii() and drive[0].isalpha() and drive[1] == ":"
+    unc = drive.startswith("\\\\") and len(drive.split("\\")) == 4 and all(drive[2:].split("\\"))
+    if (not (local or unc) or not tail.startswith("\\") or path.startswith(("\\\\?\\", "\\\\.\\"))
+            or ntpath.normpath(path) != path or any(ord(c) < 32 or c in '"<>|*?' for c in path)
+            or ":" in tail or any(part.endswith((" ", ".")) for part in tail.split("\\"))):
+        raise ValueError("Invalid or ambiguous Windows launch path")
+    return ntpath.normcase(path)
+
+
 def _filetime(value):
     return (value.dwHighDateTime << 32) | value.dwLowDateTime
 
 
 class _ProcessHandle:
-    def __init__(self, kernel, handle, pid, expected=None):
+    def __init__(self, kernel, handle, pid, expected=None, *, lifetime_only=False):
         self.kernel = kernel
         self.handle = handle
         self.pid = pid
         self._created = None
+        if lifetime_only:
+            # Image queries can fail on an otherwise queryable exited object.
+            # A lifetime handle is only for the orphan's possible parent.
+            if expected is not None:
+                raise ValueError("Image identity required")
+            return
         try:
             self.executable = self._image_name(0)
         except OSError:
@@ -109,6 +136,14 @@ class _BasicProcessInformation(ctypes.Structure):
     _fields_ = [("next_offset", wintypes.ULONG), ("pid", wintypes.HANDLE),
                 ("parent_pid", wintypes.HANDLE), ("sequence", ctypes.c_uint64),
                 ("image", _UnicodeString)]
+
+
+class _PinnedProcessInformation(ctypes.Structure):
+    # ProcessBasicInformation on a single retained process handle. Distinct
+    # from the SystemBasicProcessInformation enumeration above.
+    _fields_ = [("status", wintypes.LONG), ("peb", ctypes.c_void_p),
+                ("affinity", ctypes.c_size_t), ("priority", wintypes.LONG),
+                ("pid", ctypes.c_size_t), ("parent_pid", ctypes.c_size_t)]
 
 
 class _ProcessTelemetryHeader(ctypes.Structure):
@@ -267,6 +302,17 @@ class WindowsProcessObserver:
             raise ValueError("The pinned launch process generation could not be verified")
         return entry.sequence
 
+    def pinned_parent(self, process):
+        """Read the recorded parent from the same object as the loader exit."""
+        entry = _PinnedProcessInformation()
+        returned = wintypes.ULONG()
+        size = ctypes.sizeof(entry)
+        if (self._query_process is None or not process.handle
+                or self._query_process(process.handle, 0, ctypes.byref(entry), size, ctypes.byref(returned))
+                or returned.value != size or entry.pid != process.pid or not entry.parent_pid):
+            raise ValueError("The retained SKSE launcher parent could not be verified")
+        return entry.parent_pid
+
     def pinned_birth(self, process):
         """Keep using the pinned loader handle even after it has exited."""
         return self._handle_birth(process.handle, process.pid)
@@ -352,7 +398,7 @@ class WindowsProcessObserver:
             self.kernel.CloseHandle(snapshot)
         return rows
 
-    def _open(self, pid, access, allow_departed=False, *, expected=None):
+    def _open(self, pid, access, allow_departed=False, *, expected=None, lifetime_only=False):
         handle = self.kernel.OpenProcess(access, False, pid)
         if not handle:
             code = ctypes.get_last_error()
@@ -360,7 +406,7 @@ class WindowsProcessObserver:
                 return None
             raise ctypes.WinError(code)
         try:
-            return _ProcessHandle(self.kernel, handle, pid, expected)
+            return _ProcessHandle(self.kernel, handle, pid, expected, lifetime_only=lifetime_only)
         except BaseException:
             self.kernel.CloseHandle(handle)
             raise
@@ -368,6 +414,9 @@ class WindowsProcessObserver:
     def pin(self, pid):
         # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE. No write access.
         return self._open(pid, 0x101000)
+
+    def pin_lifetime(self, pid):
+        return self._open(pid, 0x101000, lifetime_only=True)
 
     def launch_command(self, process):
         return read_launch_command(self._query_process, process.handle)
@@ -418,6 +467,8 @@ class _ProcessLineage:
         self.protected_sequences = set()
         self._owner_sequences = set()
         self._unresolved_roots = set()
+        self._suspected_workers = {}
+        self._pending_workers = {}
         self._track_unresolved_parents = pinned_only
 
         self.observe(baseline)
@@ -427,7 +478,7 @@ class _ProcessLineage:
             # launch roots. A baseline child can predate the current MO2 PID.
             self._owner_sequences.add(self.baseline[owner_pid][1])
 
-    def observe(self, rows, related=None, *, recover=False):
+    def observe(self, rows, related=None, *, recover=False, worker_check=None, worker_names=None):
         if (len(rows) > self._MAX_SEQUENCES or self.owner_pid not in rows
                 or rows[self.owner_pid] != self.baseline.get(self.owner_pid)):
             raise ValueError("Incomplete Windows ancestry snapshot or lost MO2 process identity")
@@ -468,6 +519,16 @@ class _ProcessLineage:
 
             current_parent = rows.get(parent)
             previous_parent = self.previous.get(parent)
+            if (worker_check is not None and parent > 0 and current_parent is None
+                    and previous_parent is None and parent not in related and pid not in related):
+                # This Toolhelp sample can be the only trace of a short-lived
+                # parent. Keep it by worker generation before budgeting handles.
+                if (worker_names is not None and parent in worker_names and worker_names[parent][0] in related
+                        and (pid not in worker_names or worker_names[pid][0] == parent)):
+                    self._suspected_workers[sequence] = (
+                        "A possible SKSE intermediary disappeared between Windows snapshots")
+                else:
+                    self._pending_workers[sequence] = (pid, parent)
             if current_parent is not None:
                 self._first_parents[sequence] = current_parent[1]
             verify_direct_parent = (self._track_unresolved_parents and parent > 0
@@ -491,6 +552,16 @@ class _ProcessLineage:
                     possible.add(related[parent])
                 if possible:
                     self._possible_parents[sequence] = possible
+        # One bounded check per new, otherwise disconnected SKSE orphan.
+        # An unexamined generation (including a vanished one with live
+        # descendants) stays unresolved, never certified by a timeout.
+        if self._pending_workers:
+            for sequence in list(islice(self._pending_workers, self._MAX_BIRTH_QUERIES // 2)):
+                pid, parent = self._pending_workers.pop(sequence)
+                reason = (worker_check(pid, parent, sequence) if rows.get(pid) == (parent, sequence)
+                          else "Worker exited before its parent could be checked")
+                if reason:
+                    self._suspected_workers[sequence] = reason
         self.previous = dict(rows)
         scoped = self._launch_sequences()
         if recover:
@@ -507,6 +578,8 @@ class _ProcessLineage:
             for parent in parents:
                 children.setdefault(parent, []).append(child)
         related = self._owner_sequences | self.protected_sequences | self._unresolved_roots
+        related.update(self._suspected_workers)
+        related.update(self._pending_workers)
         pending = list(related)
         while pending:
             for child in children.get(pending.pop(), ()):
@@ -647,7 +720,11 @@ class _ProcessLineage:
                        and ancestor not in self._unresolved_roots and ancestor not in visited):
                     visited.add(ancestor)
                     ancestor = self.parent_links[ancestor]
-                if ancestor in self._unresolved_roots:
+                if ancestor in self._suspected_workers:
+                    reason = self._suspected_workers[ancestor]
+                elif ancestor in self._pending_workers:
+                    reason = "Waiting to check a worker with no observed parent"
+                elif ancestor in self._unresolved_roots:
                     if ancestor in self._first_parents or self._possible_parents.get(ancestor):
                         reason = "A new process has no verified parent generation"
                     else:
@@ -691,6 +768,37 @@ class _SkseLaunch:
     def reject(self, reason):
         self.problem = reason
         self.close()
+
+    def _worker_evidence(self, pid, parent, sequence):
+        try:
+            worker = self.observer.pin(pid)
+            try:
+                if (worker.pid != pid or self.observer.pinned_sequence(worker) != sequence
+                        or self.observer.pinned_parent(worker) != parent
+                        or worker.created <= self.before_launch):
+                    return None
+                born = worker.created
+                directory = ntpath.dirname(self.game_path)
+                if (ntpath.dirname(directory) != directory
+                        and _launch_path(worker.executable).startswith(directory + "\\")):
+                    return "A new game-folder worker has no observed parent generation"
+            finally:
+                worker.close()
+            # A retained process object may still prove the missing
+            # generation's lifetime even after it left both snapshots.
+            intermediary = getattr(self.observer, "pin_lifetime", self.observer.pin)(parent)
+            try:
+                ended = intermediary.exit_time()
+                if (intermediary.pid == parent and ended is not None
+                        and self.before_launch < intermediary.created <= born <= ended
+                        and self.observer.pinned_parent(intermediary) in self.process_sequences):
+                    return "A retained SKSE intermediary may have started this worker"
+            finally:
+                intermediary.close()
+        except (OSError, ValueError):
+            # No corroborating link. Existing observed edges still apply.
+            pass
+        return None
 
     def observe(self, *, callback_evidence=None):
         checking_completion = callback_evidence is not None
@@ -751,6 +859,11 @@ class _SkseLaunch:
                 if (path_key(root.executable) != self.loader_path or root.pid != parent
                         or type(root.created) is not int or not self.before_launch < root.created < game.created):
                     raise ValueError("Skyrim's recorded parent was not the SKSE launch instance")
+                # Toolhelp missed this loader. A retained, exited process can
+                # belong to a different launcher even with the exact path.
+                owner = self.observer.pinned_parent(root)
+                if type(owner) is not int or owner != self.observer.owner_pid:
+                    raise ValueError("The retained SKSE launcher had an unexpected parent")
             except BaseException:
                 root.close()
                 raise
@@ -758,6 +871,8 @@ class _SkseLaunch:
         exits = {process.pid: process.exit_time() for process in self.processes.values()}
         for process in self.processes.values():
             entry = rows.get(process.pid)
+            if process is root and entry is not None and entry[0] != self.observer.owner_pid:
+                raise ValueError("The SKSE launcher had an unexpected parent")
             if entry is None and exits[process.pid] is None:
                 raise ValueError("A tracked live process was missing from the snapshot")
             if entry is not None and entry[1].casefold() != ntpath.basename(process.executable).casefold():
@@ -784,8 +899,16 @@ class _SkseLaunch:
         for process in self.processes.values():
             if process.pid not in self.process_sequences:
                 self.process_sequences[process.pid] = self.observer.pinned_sequence(process)
-        survivors = self.lineage.observe(self.observer.identities(), self.process_sequences,
-                                         recover=checking_completion)
+        survivors = self.lineage.observe(
+            self.observer.identities(), self.process_sequences, recover=checking_completion,
+            worker_check=self._worker_evidence, worker_names=rows)
+        # The independent generation scan may have seen the loader earlier
+        # or caught it between Toolhelp samples. Check every available edge.
+        for process in self.processes.values():
+            edge = self.lineage.seen.get(self.process_sequences[process.pid])
+            expected_parent = self.observer.owner_pid if process is root else root.pid
+            if edge is not None and edge[1] != expected_parent:
+                raise ValueError("The SKSE launch ancestry conflicts with the pinned processes")
         evidence = [{"pid": process.pid, "created": process.created, "executable": process.executable,
                      "exited": exits[process.pid]} for process in self.processes.values()]
         instances = [{k: v for k, v in item.items() if k != "exited"} for item in evidence
@@ -830,6 +953,33 @@ class _WrappedExitMismatch(ValueError):
                          "helper": helper, "tool": tool}
 
 
+class _PollInventory:
+    """One background sample for actively tracking direct and wrapped tools."""
+
+    def __init__(self, observer):
+        self.observer = observer
+        self._samples = {}
+
+    def _sample(self, name):
+        if name not in self._samples:
+            try:
+                self._samples[name] = MappingProxyType(dict(getattr(self.observer, name)()))
+            except Exception:
+                # Never turn a failed enumeration into an empty or mixed sample.
+                self._samples[name] = None
+                raise
+        sample = self._samples[name]
+        if sample is None:
+            raise OSError("The shared Windows process inventory was unavailable")
+        return sample
+
+    def identities(self):
+        return self._sample("identities")
+
+    def snapshot(self):
+        return self._sample("snapshot")
+
+
 class _DirectLaunch:
     """Track an exact executable spawned directly by MO2 and its observed tree."""
 
@@ -864,17 +1014,25 @@ class _DirectLaunch:
             self.root = None
         self.lineage = None
 
-    def observe(self):
+    @staticmethod
+    def _exit_code(process):
+        code = process.exit_code()
+        if type(code) is not int or not 0 <= code <= 0xffffffff:
+            raise ValueError("Invalid process exit evidence")
+        return code
+
+    def observe(self, inventory=None):
         owner = self.observer.owner_pid
-        rows = self.observer.identities()
+        inventory = self.observer if inventory is None else inventory
+        rows = inventory.identities()
         if rows.get(owner) != self.lineage.baseline[owner]:
             raise ValueError("The MO2 process generation changed")
         candidates = {pid: sequence for pid, (parent, sequence) in rows.items()
                       if parent == owner and self.lineage.baseline.get(pid) != (parent, sequence)
                       and (self.root is None or self.root.pid != pid)}
         if candidates:
-            self._pin_root(candidates, owner)
-        self._observe_child(rows)
+            self._pin_root(candidates, owner, inventory)
+        self._observe_child(rows, inventory)
         root = self.root
         if root is None:
             self.lineage.observe(rows)
@@ -884,7 +1042,8 @@ class _DirectLaunch:
         if exited is None and root.pid not in rows:
             raise ValueError(f"The pinned {self.subject} is missing from the Windows snapshot")
         if self.finished_at is not None and (exited != self.exit_evidence["exited"]
-                                             or exited > self.finished_at):
+                                             or exited > self.finished_at
+                                             or self._exit_code(root) != (self.exit_evidence["exit_code"] & 0xffffffff)):
             raise ValueError(f"The {self.subject} exit evidence changed")
         # A parent can exit before the finish callback. Establish lineage while
         # both exact generations are still observable.
@@ -900,14 +1059,14 @@ class _DirectLaunch:
     def _pinned_processes(self):
         return {self.root.pid: self.sequence}
 
-    def _observe_child(self, rows):
+    def _observe_child(self, rows, inventory):
         pass
 
     def _matches_root(self, process):
         return True
 
-    def _pin_root(self, candidates, owner):
-        snapshot = self.observer.snapshot()
+    def _pin_root(self, candidates, owner, inventory):
+        snapshot = inventory.snapshot()
         checked_at = self.observer.clock()
         if type(checked_at) is not int or checked_at < self.before_launch:
             raise ValueError(f"The Windows clock changed during {self.subject} observation")
@@ -918,7 +1077,7 @@ class _DirectLaunch:
             process = self.observer.pin(pid)
             keep = False
             try:
-                if path_key(process.executable) != self.root_image:
+                if _launch_path(process.executable) != self.root_image:
                     continue
                 if (row[0] != owner or process.pid != pid or type(process.created) is not int
                         or not self.before_launch < process.created <= checked_at
@@ -944,11 +1103,12 @@ class _DirectLaunch:
         # obscure the distinction between a normal finish and early unlock.
         callback_time = self.observer.clock()
         exited = self.root.exit_time()
-        if type(callback_time) is not int or exited is None or exited > callback_time:
+        if (type(callback_time) is not int or type(exited) is not int
+                or not self.root.created <= exited <= callback_time):
             raise ValueError(f"MO2 finished before the pinned {self.subject} exited")
         return callback_time, {"pid": self.root.pid, "created": self.root.created,
                                "executable": self.root.executable, "exited": exited,
-                               "exit_code": self.root.exit_code()}
+                               "exit_code": self._exit_code(self.root)}
 
     def confirm_finish(self, exit_code):
         callback_time, observed = self._observe_finish(exit_code)
@@ -961,10 +1121,11 @@ class _DirectLaunch:
 class _VirtualizedToolLaunch(_DirectLaunch):
     """Track the MO2 2.5.2 internal launcher and its exact tool child."""
 
-    def __init__(self, observer, executable, virtual_image):
+    def __init__(self, observer, executable, virtual_image, virtual_directory):
         super().__init__(observer, executable)
         self.subject = "MO2 launch helper"
         self.virtual_image = virtual_image
+        self.virtual_directory = virtual_directory
         self.child = None
         self.child_sequence = None
         self.child_exit_evidence = None
@@ -973,7 +1134,7 @@ class _VirtualizedToolLaunch(_DirectLaunch):
         super().start()
         owner = self.observer.pin(self.observer.owner_pid)
         try:
-            image = path_key(owner.executable)
+            image = _launch_path(owner.executable)
             if (ntpath.basename(image) != "modorganizer.exe"
                     or owner.pid != self.observer.owner_pid
                     or self.observer.pinned_sequence(owner) != self.lineage.baseline[owner.pid][1]):
@@ -993,15 +1154,19 @@ class _VirtualizedToolLaunch(_DirectLaunch):
         command = self.observer.launch_command(process)
         if command is None:
             return False
-        binary, verb, cwd, target = command
         try:
-            path_key(cwd)
-            return verb == "launch" and path_key(binary) == self.root_image and path_key(target) == self.virtual_image
-        except ValueError:
+            binary, verb, cwd, target = command
+            return (verb == "launch" and _launch_path(binary) == self.root_image
+                    and _launch_path(target) == self.virtual_image
+                    and _launch_path(cwd) == self.virtual_directory)
+        except (TypeError, ValueError):
             return False
 
-    def _observe_child(self, rows):
+    def _observe_child(self, rows, inventory):
         helper = self.root
+        if (self.child is not None and self.child.exit_time() is None
+                and rows.get(self.child.pid) != (helper.pid, self.child_sequence)):
+            raise ValueError("The pinned tool child is missing from the Windows snapshot")
         if (helper is None or helper.exit_time() is not None
                 or rows.get(helper.pid) != (self.observer.owner_pid, self.sequence)):
             return
@@ -1010,7 +1175,7 @@ class _VirtualizedToolLaunch(_DirectLaunch):
                       and (self.child is None or self.child.pid != pid)}
         if not candidates:
             return
-        snapshot = self.observer.snapshot()
+        snapshot = inventory.snapshot()
         checked_at = self.observer.clock()
         for pid, sequence in candidates.items():
             row = snapshot.get(pid)
@@ -1021,7 +1186,7 @@ class _VirtualizedToolLaunch(_DirectLaunch):
             try:
                 # A virtual Data path alone cannot identify the mod that
                 # supplied the binary. Require the actual configured image.
-                if path_key(child.executable) != self.executable:
+                if _launch_path(child.executable) != self.executable:
                     continue
                 if (row[0] != helper.pid or child.pid != pid or type(child.created) is not int
                         or type(checked_at) is not int or not helper.created <= child.created <= checked_at
@@ -1035,11 +1200,15 @@ class _VirtualizedToolLaunch(_DirectLaunch):
                 if not keep:
                     child.close()
 
-    def observe(self):
-        instances, evidence, survivors = super().observe()
+    def observe(self, inventory=None):
+        instances, evidence, survivors = super().observe(inventory)
         if self.child is not None:
             child = self.child
             exited = child.exit_time()
+            if self.finished_at is not None and (
+                    exited != self.child_exit_evidence["exited"]
+                    or self._exit_code(child) != (self.child_exit_evidence["exit_code"] & 0xffffffff)):
+                raise ValueError("The virtualized tool exit evidence changed")
             identity = {"pid": child.pid, "created": child.created, "executable": child.executable}
             evidence.append(dict(identity, exited=exited))
             if exited is None:
@@ -1073,10 +1242,10 @@ class _VirtualizedToolLaunch(_DirectLaunch):
             raise ValueError("The exact virtualized tool child was not pinned before finish")
         callback_time, helper = self._observe_finish(exit_code)
         exited = self.child.exit_time()
-        if exited is None or exited > helper["exited"]:
+        if type(exited) is not int or not self.child.created <= exited <= helper["exited"]:
             raise ValueError("The virtualized tool did not exit before its MO2 launch helper")
         tool = {"pid": self.child.pid, "created": self.child.created, "executable": self.child.executable,
-                "exited": exited, "exit_code": self.child.exit_code()}
+                "exited": exited, "exit_code": self._exit_code(self.child)}
         normalized = exit_code & 0xffffffff
         if helper["exit_code"] != normalized or tool["exit_code"] != normalized:
             reason = (f"MO2 finish did not match the pinned {self.subject} exit code"
@@ -1091,11 +1260,14 @@ class _VirtualizedToolLaunch(_DirectLaunch):
 
 class RunningApplications:
     def __init__(self, observer=None, *, on_skse_event=None, mo2_version=None):
+        self._owner_thread = current_thread()
+        self._observing = False
         self._on_skse_event = on_skse_event
         self._session_id = uuid.uuid4().hex if on_skse_event is not None else None
         self._launch_number = 0
         self.manual = set()
         self.managed_game = None
+        self.script_extender = None
         self.mods_path = None
         self.game_data_path = None
         self._skse_launches = {}
@@ -1124,9 +1296,33 @@ class RunningApplications:
         # tracked launch or its unresolved lifecycle.
         self.manual.discard(str(value))
 
-    def starting(self, executable):
+    def on_owner_thread(self):
+        return current_thread() is self._owner_thread
+
+    @contextmanager
+    def _exclusive(self, *, callback=False):
+        # A GUI callback can enter another event loop. Never run a second
+        # observer over partially updated launch records or closing handles.
+        if not self.on_owner_thread() or self._observing:
+            if callback:
+                self.global_uncertainty = (self.global_uncertainty or
+                    "Overlapping or off-thread launch callback; restart after closing tools")
+            yield False
+            return
+        self._observing = True
         try:
-            key = path_key(executable)
+            yield True
+        finally:
+            self._observing = False
+
+    def starting(self, executable, working_directory=_DEFAULT_DIRECTORY):
+        with self._exclusive(callback=True) as ready:
+            if ready:
+                self._starting(executable, working_directory)
+
+    def _starting(self, executable, working_directory):
+        try:
+            key = _launch_path(executable)
         except Exception as error:
             self.global_uncertainty = f"Unobservable MO2 launch: {error}"
             return
@@ -1148,14 +1344,11 @@ class RunningApplications:
         record["pending_attempts"] += 1
         if fresh and ntpath.basename(key) == "skse64_loader.exe" and self.managed_game is not None:
             try:
-                managed = self.managed_game()
-                if managed.gameShortName().casefold() == "skyrimse":
-                    directory = path_key(managed.gameDirectory().absolutePath())
-                    if key == ntpath.join(directory, "skse64_loader.exe"):
-                        self._skse_launches[key] = _SkseLaunch(
-                            self.observer, key, ntpath.join(directory, "skyrimse.exe"), self._steam_bootstrap)
-            except Exception as error:
-                record["finish_uncertainty"] = f"Managed Skyrim path could not be verified: {error}"
+                paths = self._skse_paths(key)
+                if paths is not None:
+                    self._skse_launches[key] = _SkseLaunch(self.observer, *paths, self._steam_bootstrap)
+            except Exception:
+                record["finish_uncertainty"] = "Managed Skyrim or SKSE declarations could not be verified"
         skse = self._skse_launches.get(key)
         if skse is not None:
             if fresh:
@@ -1178,13 +1371,38 @@ class RunningApplications:
                 self._skse_event("additional_start", record, pending_before=previous_pending)
         elif (self._native_direct_tracking and ntpath.basename(key) != "skse64_loader.exe"
                 and key.endswith(".exe")
-                and self._start_direct(key, record, fresh)):
+                and self._start_direct(key, record, fresh, working_directory)):
             return
         else:
             record["tracking"] = "path_only"
         self._observe(key, record)
 
-    def _start_direct(self, key, record, fresh):
+    def _skse_paths(self, key):
+        managed = self.managed_game()
+        short_name = managed.gameShortName()
+        if type(short_name) is not str or not short_name.isascii() or short_name.lower() != "skyrimse":
+            return None
+        directory = _launch_path(managed.gameDirectory().absolutePath(), directory=True)
+        if ntpath.dirname(key) != directory:
+            return None
+        # Names from the game plugin do not extend the supported launch
+        # contract to other games, variants or arbitrary executables.
+        game = managed.binaryName() if hasattr(managed, "binaryName") else "SkyrimSE.exe"
+        extender = self.script_extender() if self.script_extender is not None else None
+        if (self.script_extender is not None and not hasattr(extender, "loaderName")
+                and not hasattr(extender, "loaderPath")):
+            raise ValueError("Missing script extender feature")
+        loader = extender.loaderName() if hasattr(extender, "loaderName") else "skse64_loader.exe"
+        if (type(game) is not str or not game.isascii() or game.lower() != "skyrimse.exe"
+                or type(loader) is not str or not loader.isascii() or loader.lower() != "skse64_loader.exe"):
+            raise ValueError("Unsupported native game or loader name")
+        declared = (os.fspath(extender.loaderPath()) if hasattr(extender, "loaderPath")
+                    else ntpath.join(directory, loader))
+        if _launch_path(declared) != key:
+            raise ValueError("The declared loader path differs from the launch")
+        return key, _launch_path(ntpath.join(directory, game))
+
+    def _start_direct(self, key, record, fresh, working_directory):
         command_wrapper = ntpath.basename(key) == "cmd.exe"
         if not fresh:
             launch = self._direct_launches.get(key)
@@ -1198,9 +1416,9 @@ class RunningApplications:
         launch = _DirectLaunch(self.observer, key)
         error = None
         try:
-            target = self._virtualized_target(key)
+            target = self._virtualized_target(key, working_directory)
             if target is not None:
-                launch = _VirtualizedToolLaunch(self.observer, key, target)
+                launch = _VirtualizedToolLaunch(self.observer, key, *target)
             launch.start()
         except Exception as failure:
             # Keep reporting path matches on older Windows builds. Only the
@@ -1223,23 +1441,49 @@ class RunningApplications:
             self._reject_direct(launch, record, error, observation=True)
         return True
 
-    def _virtualized_target(self, key):
+    def _virtualized_target(self, key, working_directory):
         if self.mods_path is None:
             return None
-        mods = path_key(self.mods_path()).rstrip("\\")
-        prefix = mods + "\\"
-        if not key.startswith(prefix):
+        prefix = _launch_path(self.mods_path(), directory=True).rstrip("\\") + "\\"
+        # Only the configured executable default means its parent. A legacy
+        # callback passes None and cannot supply proof for a wrapped launch.
+        if working_directory is _DEFAULT_DIRECTORY:
+            cwd = ntpath.dirname(key)
+        elif working_directory is None:
+            cwd = None
+        else:
+            try:
+                cwd = _launch_path(working_directory if type(working_directory) is str
+                                   else working_directory.absolutePath(), directory=True)
+            except Exception:
+                raise ValueError("The launch working directory could not be verified") from None
+        virtual_binary = key.startswith(prefix)
+        virtual_cwd = cwd is not None and cwd.startswith(prefix)
+        if not virtual_binary and not virtual_cwd:
             return None
-        mod_name, separator, relative = key[len(prefix):].partition("\\")
-        if not mod_name or not separator or not relative or ntpath.splitdrive(relative)[0]:
-            raise ValueError("The virtualized tool path must name a file inside one MO2 mod")
+        if cwd is None:
+            raise ValueError("MO2 supplied no working directory for its launch helper")
         if self.game_data_path is None:
             raise ValueError("The virtualized tool Data path is unavailable")
-        return ntpath.join(path_key(self.game_data_path()), relative)
+        data = _launch_path(self.game_data_path(), directory=True)
+
+        def mapped(path, *, binary=False):
+            mod, _, relative = path[len(prefix):].partition("\\")
+            if not mod or (binary and not relative):
+                raise ValueError("The virtualized path must identify a mod and any required file")
+            return ntpath.join(data, relative) if relative else data
+
+        return (mapped(key, binary=True) if virtual_binary else key,
+                mapped(cwd) if virtual_cwd else cwd)
 
     def finished(self, executable, exit_code=None):
+        with self._exclusive(callback=True) as ready:
+            if ready:
+                self._finished(executable, exit_code)
+
+    def _finished(self, executable, exit_code):
         try:
-            key = path_key(executable)
+            key = _launch_path(executable)
         except Exception:
             self.global_uncertainty = "Unmatched finish callback with invalid executable identity"
             return
@@ -1269,20 +1513,23 @@ class RunningApplications:
 
     def _finish_virtualized(self, key, record, exit_code):
         launches = [(path, self.records[path], launch) for path, launch in self._direct_launches.items()
-                    if isinstance(launch, _VirtualizedToolLaunch) and launch.root_image == key
-                    and self.records[path]["pending_attempts"]]
+                    if isinstance(launch, _VirtualizedToolLaunch) and launch.root_image == key]
         if not launches:
             original = self._direct_launches.get(key)
             if isinstance(original, _VirtualizedToolLaunch):
                 self._reject_direct(original, record, "MO2 finish named the tool instead of its expected launch helper")
                 return True
             return False
-        if len(launches) != 1 or record is not None:
-            reason = "The MO2 helper finish could match more than one outstanding launch"
+        if len(launches) != 1 or record is not None or not launches[0][1]["pending_attempts"]:
+            reason = "Ambiguous or duplicate MO2 helper finish callback"
             for _, row, launch in launches:
                 self._reject_direct(launch, row, reason)
             if record is not None:
-                record["finish_uncertainty"] = reason
+                direct = self._direct_launches.get(key)
+                if direct is not None:
+                    self._reject_direct(direct, record, reason)
+                else:
+                    record["finish_uncertainty"] = reason
             return True
         self._finish_direct(*launches[0], exit_code)
         return True
@@ -1324,9 +1571,9 @@ class RunningApplications:
         record["finish_uncertainty"] = reason + "; restart after closing tools"
         record["completion_state"] = "restart_required"
 
-    def _observe_direct(self, launch, record):
+    def _observe_direct(self, launch, record, inventory=None):
         try:
-            instances, evidence, survivors = launch.observe()
+            instances, evidence, survivors = launch.observe(inventory)
             if isinstance(launch, _VirtualizedToolLaunch):
                 record["missing_launch_evidence"] = launch.missing_evidence(survivors)
         except Exception as error:
@@ -1459,6 +1706,13 @@ class RunningApplications:
                 launch.close()
 
     def poll(self):
+        if not self.records:
+            return
+        with self._exclusive() as ready:
+            if ready:
+                self._poll()
+
+    def _poll(self):
         now = time.monotonic()
         rapid_skse = any(now < launch.rapid_until and not launch.paired and not launch.problem
                          for launch in self._skse_launches.values())
@@ -1472,15 +1726,19 @@ class RunningApplications:
         if now - self._last_poll < interval:
             return
         self._last_poll = now
+        # A shared enumeration can help pin candidates during tracking.
+        # Completion, explicit reads, callbacks and SKSE's timed samples
+        # must all collect fresh, independent evidence.
+        inventory = _PollInventory(self.observer) if self._direct_launches else None
         for key, record in list(self.records.items()):
             # Background scans cannot resolve a completed path-only callback.
             # Explicit status requests still refresh visible path matches.
             if record.get("tracking") == "path_only" and not record["pending_attempts"]:
                 continue
-            self._observe(key, record)
+            self._observe(key, record, inventory=inventory)
             self._discard_closed(key, record)
 
-    def _observe(self, key, record):
+    def _observe(self, key, record, *, inventory=None):
         skse = self._skse_launches.get(key)
         if skse is not None:
             if skse.problem is None:
@@ -1489,7 +1747,7 @@ class RunningApplications:
         launch = self._direct_launches.get(key)
         if launch is not None:
             if launch.problem is None:
-                self._observe_direct(launch, record)
+                self._observe_direct(launch, record, inventory if launch.finished_at is None else None)
             return
         try:
             if self.observer is None:
@@ -1549,8 +1807,9 @@ class RunningApplications:
             record["steam_bootstrap_excluded_pids"] = sorted(skse.steam_excluded)[:65]
             if late_completed:
                 self._skse_event("late_exits_verified", record)
+            record["tree_uncertainty"] = bool(survivors)
             if survivors:
-                reason = "Waiting for processes linked to the MO2 or SKSE launch"
+                reason = "Waiting for processes linked or potentially linked to the MO2 or SKSE launch"
                 record["first_uncertainty"] = record["first_uncertainty"] or reason
                 record["finish_uncertainty"] = reason
                 if not was_waiting:
@@ -1562,8 +1821,6 @@ class RunningApplications:
 
     def _names(self):
         names = set(self.manual)
-        if self.global_uncertainty:
-            names.add("[launch tracking unconfirmed] " + self.global_uncertainty)
         for key, record in list(self.records.items()):
             self._observe(key, record)
             if record["instances"]:
@@ -1572,15 +1829,26 @@ class RunningApplications:
                     or record["finish_uncertainty"] or record.get("completion_state") in _PENDING_COMPLETION_STATES):
                 names.add(record["executable"] + " [launch outcome unconfirmed]")
             self._discard_closed(key, record)
+        if self.global_uncertainty:
+            names.add("[launch tracking unconfirmed] " + self.global_uncertainty)
         return names
 
     def __bool__(self):
-        return bool(self._names())
+        with self._exclusive() as ready:
+            return not ready or bool(self._names())
 
     def __iter__(self):
-        return iter(self._names())
+        with self._exclusive() as ready:
+            return iter(self._names() if ready else {"[launch tracking unconfirmed] observation in progress"})
 
     def describe(self, *, include_launch_details=True):
+        with self._exclusive() as ready:
+            if not ready:
+                return {"running_applications": ["[launch tracking unconfirmed] observation in progress"],
+                        "uncertainty": "Launch observation unavailable", "launches": []}
+            return self._describe(include_launch_details)
+
+    def _describe(self, include_launch_details):
         # _names observes the live processes and can retire a verified launch.
         # Both views must describe the same observation, even during exit.
         names = sorted(self._names())
@@ -1608,13 +1876,13 @@ class RunningApplications:
                 "external_launches_certified": False, "pid_identity": "PID plus process creation time and full path",
                 "cancellation_observable": False, "arbitrary_descendant_tree_certified": False,
                 "skse_tracking": "standard managed Skyrim SE loader and directly launched game; "
-                                 "require verified exits and check only launch-linked survivor generations",
+                                 "require verified exits and check launch-linked or corroborated orphan workers",
                 "command_wrapper_tracking": "MO2 2.5.2 direct cmd.exe launch with exact Windows "
                                             "identity, matching exit callback and observed descendants",
                 "direct_tool_tracking": "MO2 2.5.2 direct executable with exact Windows identity, "
                                         "matching exit callback and observed descendants",
-                "virtualized_tool_tracking": "MO2 2.5.2 internal launch helper for executables under mods; "
-                                            "requires the exact helper, its tool child and matching exit evidence",
+                "virtualized_tool_tracking": "MO2 2.5.2 helper for an executable or working directory under Mods; "
+                                            "requires both paths, the physical tool child and matching exits",
                 "unconfirmed_policy": "block changes; no time-based expiry or guessed cancellation",
                 "restart_required_for_unobservable_canceled_launch": True,
                 "uncertainty": self.global_uncertainty,

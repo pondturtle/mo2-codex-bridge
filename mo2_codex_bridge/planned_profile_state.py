@@ -1,25 +1,21 @@
 """Bounded saved-profile observations for planned mod changes."""
-from pathlib import Path
-
 from .common import atomic_write, digest, safe_existing_name
 from .persistence import plugin_file_lines, require_known_activations, saved_plugin_rows_match
 from .plugin_identity import plugin_filename_key, windows_name_key
-from .profile_usage import MAX_TOTAL_BYTES, _read_saved, _safe_stat
+from .profile_usage import MAX_TOTAL_BYTES, _read_saved, decode_profile_text, observe_saved_lists
 
 PROFILE_FILES = ('modlist.txt', 'plugins.txt', 'loadorder.txt')
 
 
-def read_profile_files(folder, names=PROFILE_FILES, budget=None, *, file_limit=None):
-    folder = Path(folder)
-    if not folder.is_absolute():
-        raise ValueError('An absolute profile path is required')
-    _safe_stat(folder, directory=True)
+def read_profile_files(folder, names=PROFILE_FILES, budget=None, *, file_limit=None, organizer=None, pins=None):
     if budget is None:
         budget = [MAX_TOTAL_BYTES]
     try:
-        return {name: _read_saved(folder / name, budget, file_limit=file_limit) for name in names}
+        observed = observe_saved_lists(folder, names, budget, file_limit=file_limit, reader=_read_saved,
+                                       organizer=organizer, pins=pins)
     except OSError as error:
         raise ValueError('Could not read the expected saved profile files: ' + str(error)) from error
+    return {name: data for name, (_, data, _) in observed.items()}
 
 
 def profile_file_hashes(files):
@@ -35,7 +31,7 @@ def keep_profile_files(backup, files, *, file_limit=None):
 
 def modlist_rows(data):
     rows, seen = [], set()
-    for line in data.decode('utf-8-sig').split('\n'):
+    for line in decode_profile_text(data, 'modlist.txt')[0].split('\n'):
         line = line.strip(' \t\r\v\f')
         if not line or line.startswith('#'):
             continue
@@ -59,18 +55,30 @@ def expected_modlist(mods):
 
 
 
-def check_saved_plugins(organizer, files, plugins, *, allow_inactive_unavailable=False):
+def check_saved_plugins(organizer, files, plugins, *, allow_inactive_unavailable=False, allow_single_list=False):
     require_known_activations(plugins)
     game = organizer.managedGame()
     if game.gameShortName().casefold() != 'skyrimse':
         raise ValueError('Planned mod changes support verified Skyrim SE profile lists only')
     primary = set(map(plugin_filename_key, game.primaryPlugins()))
     expected = [plugin_filename_key(row['name']) for row in plugins]
-    states = {plugin_filename_key(row['name']): row['active'] for row in plugins}
+    states = {key: row['active'] for key, row in zip(expected, plugins)}
     if len(states) != len(expected):
         raise ValueError('Live plugin names are ambiguous')
-    loadorder = plugin_file_lines(files['loadorder.txt'])
-    saved = plugin_file_lines(files['plugins.txt'])
+    # A fresh profile may only have one list. A profile switch must
+    # honor every available row. Actual list writes require both lists.
+    if allow_single_list and 'plugins.txt' not in files:
+        order = plugin_file_lines(files['loadorder.txt'], 'loadorder.txt')
+        if list(map(plugin_filename_key, order)) != expected:
+            raise ValueError('Saved loadorder.txt differs from the current MO2 profile')
+        return
+    if allow_single_list and 'loadorder.txt' not in files:
+        loadorder = [row['name'] for row in plugins]
+        allow_inactive_unavailable = False
+    else:
+        loadorder = plugin_file_lines(files['loadorder.txt'], 'loadorder.txt')
+    saved = plugin_file_lines(files['plugins.txt'], 'plugins.txt')
+    unavailable = set()
     if allow_inactive_unavailable:
         # MO2 2.5.2 writes a deactivated mod's plugins as unstarred before
         # removing those rows from its visible list. Both saved lists must
@@ -97,3 +105,4 @@ def check_saved_plugins(organizer, files, plugins, *, allow_inactive_unavailable
     matches, reason = saved_plugin_rows_match(loadorder, saved, expected, states, primary)
     if not matches:
         raise ValueError('Saved plugin state differs from the current MO2 profile: ' + reason)
+    return unavailable

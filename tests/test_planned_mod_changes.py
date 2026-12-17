@@ -375,8 +375,12 @@ class PlannedModChangeTests(unittest.TestCase):
                 return [name for name in reversed(indexed_order) if name in {'A', 'B'}]
             return old_origins(path)
 
-        def finish_previous_refresh():
+        def finish_previous_refresh(*, wait=True):
             nonlocal refreshing
+            if not wait:
+                if refreshing:
+                    raise RuntimeError('Refresh in progress')
+                return
             self.assertTrue(self.ops.dispatch('status', {})['priority_index_unverified'])
             refreshing = False
 
@@ -388,12 +392,27 @@ class PlannedModChangeTests(unittest.TestCase):
 
         self.organizer.getFileOrigins = origins
         self.organizer.resolvePath = lambda path: str(self.root / 'mods' / origins(path)[0] / path)
+        self.assertEqual(self.ops.dispatch('file_conflict', {'path': conflict})['current_winner'], 'B')
         self.ops.wait_for_native_idle = Mock(side_effect=finish_previous_refresh)
         self.ops.refresh = Mock(side_effect=refresh)
-        self.assertEqual(self.ops.dispatch('file_conflict', {'path': conflict})['current_winner'], 'B')
+        self.assertIsNone(self.ops.dispatch('file_conflict', {'path': conflict})['current_winner'])
+        self.ops.wait_for_native_idle.assert_called_once_with(wait=False)
+        self.ops.wait_for_native_idle.reset_mock()
 
-        result = self.apply(self.preview())
-        self.ops.wait_for_native_idle.assert_called_once_with()
+        with self.assertRaisesRegex(RuntimeError, 'Refresh in progress'):
+            self.preview()
+        self.assertEqual(self.modlist.order, self.original_order)
+        refreshing = False
+        setter = self.modlist.setPriority
+
+        def start_refresh(*args):
+            nonlocal refreshing
+            refreshing = True
+            return setter(*args)
+
+        with patch.object(self.modlist, 'setPriority', side_effect=start_refresh):
+            result = self.apply(self.preview())
+        self.assertEqual(1, sum(not c.kwargs for c in self.ops.wait_for_native_idle.call_args_list))
         self.ops.refresh.assert_called_once_with()
         self.assertTrue(result['priority_index_refreshed'])
         self.assertEqual(self.ops.dispatch('file_conflict', {'path': conflict})['current_winner'], 'A')
@@ -409,7 +428,7 @@ class PlannedModChangeTests(unittest.TestCase):
             self.apply(plan)
         self.assert_recoverable_failure(failure.exception)
         self.assert_saved_order(["B", "Group_separator", "C", "A"])
-        self.ops.wait_for_native_idle.assert_called_once_with()
+        self.assertEqual(1, sum(not c.kwargs for c in self.ops.wait_for_native_idle.call_args_list))
         self.ops.refresh.assert_called_once_with()
         for action, params in [('file_conflict', {'path': 'one.dds'}), ('mod_conflicts', {'mod': 'B'})]:
             with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, 'conflict index is unverified'):
@@ -418,8 +437,9 @@ class PlannedModChangeTests(unittest.TestCase):
     def test_write_revocation_after_priority_save_prevents_named_refresh(self):
         plan = self.preview()
 
-        def revoke():
-            self.ops.write_policy_guard = Mock(side_effect=RuntimeError('write permission was revoked'))
+        def revoke(*, wait=True):
+            if wait:
+                self.ops.write_policy_guard = Mock(side_effect=RuntimeError('write permission was revoked'))
 
         self.ops.wait_for_native_idle = Mock(side_effect=revoke)
         self.ops.refresh = Mock()
@@ -434,7 +454,8 @@ class PlannedModChangeTests(unittest.TestCase):
         self.ops.wait_for_native_idle = Mock()
         self.ops.refresh = Mock()
         result = self.apply(self.preview(**intent), **intent)
-        self.ops.wait_for_native_idle.assert_not_called()
+        self.ops.wait_for_native_idle.assert_called_with(wait=False)
+        self.assertTrue(all(c.kwargs == {'wait': False} for c in self.ops.wait_for_native_idle.call_args_list))
         self.ops.refresh.assert_not_called()
         self.assertTrue(result['modlist_persisted'])
         self.assertNotIn('priority_index_unverified', self.ops.dispatch('status', {}))

@@ -168,6 +168,28 @@ class RelocationTests(TestCase):
         self.assertEqual(self.check_move()["reason"], "downloads_relocation_unverified")
         self.assert_preserved()
 
+    def test_move_after_completed_archive_checks_all_unfinished_suffixes(self):
+        self.write_archive(self.downloads)
+        self.change_folder()
+        for stem in ("unknown", "custom.pack", ".zip"):
+            with self.subTest(stem=stem):
+                copy = self.downloads / (stem + ".unfinished")
+                copy.write_bytes(b"partial")
+                self.assertEqual(self.check_move()["reason"], "downloads_relocation_unverified")
+                self.assert_preserved()
+                copy.unlink()
+                self.engine.close()
+                self.engine = self.open()
+
+    def test_legacy_competitor_in_relocated_folder_withholds_successor(self):
+        self.write_archive(self.downloads)
+        self.change_folder()
+        payload = self.write_archive(self.downloads)
+        meta = Path(str(payload) + ".meta")
+        meta.write_bytes(meta.read_bytes().replace(b"repository=Nexus", b""))
+        self.assertEqual(self.check_move()["reason"], "downloads_relocation_unverified")
+        self.assert_preserved()
+
     def test_leftover_temporary_sidecar_does_not_block_verified_copy(self):
         archive = self.write_archive(self.downloads)
         self.change_folder()

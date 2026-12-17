@@ -9,6 +9,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from mo2_codex_bridge import managed_operations, staged_resume
+from mo2_codex_bridge.common import digest
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.nexus_archive import _root
 from mo2_codex_bridge.staged_payload import verify_staged_payload
@@ -146,6 +147,9 @@ class StagedResumeTests(fixtures.OperationFixture):
             self.request(preview, request_id='resume-other-session')
         checkpoint = self.original_backup / 'staged-update.json'
         checkpoint.write_bytes(checkpoint.read_bytes() + b'\n')
+        self.assertEqual(self.preview()['blockers'], ['final_stage_unconfirmed'])
+        # Even with matching confirmation, the original approval binds the old bytes.
+        (self.original_backup / 'staged-update.sha256').write_bytes(digest(checkpoint.read_bytes()).encode('ascii'))
         with self.assertRaisesRegex(ValueError, 'does not match'):
             self.request(preview, request_id='resume-changed-checkpoint')
         self.assertFalse((self.original_backup / RESUME_CLAIM).exists())
@@ -309,6 +313,46 @@ class StagedResumeTests(fixtures.OperationFixture):
         self.assertNotIn('resume_token', stage)
         self.assertTrue(self.ops.is_active('B'))
         self.assertFalse(self.ops.is_active('Replacement'))
+
+    def assert_exchange_stops_resume(self, *, after_enable):
+        preview = self.interrupted_stage()
+        ml = self.organizer.ml
+        move, enable = ml.setPriority, ml.setActive
+
+        def move_and_swap(name, priority):
+            moved = move(name, priority)
+            if not after_enable:
+                checkpoints.StagedUpdateCheckpointTests.exchange_folder(self, 'B')
+            return moved
+
+        def enable_and_swap(name, active):
+            changed = enable(name, active)
+            if after_enable and name == 'Replacement':
+                checkpoints.StagedUpdateCheckpointTests.exchange_folder(self, 'B')
+            return changed
+
+        with (patch.object(ml, 'setPriority', side_effect=move_and_swap),
+              patch.object(ml, 'setActive', side_effect=enable_and_swap) as calls,
+              self.assertRaises((ValueError, RuntimeError))):
+            self.request(preview)
+        if after_enable:
+            calls.assert_called_once_with('Replacement', True)
+        else:
+            calls.assert_not_called()
+        self.assertTrue(self.ops.is_active('B'))
+        self.assertEqual(self.ops.is_active('Replacement'), after_enable)
+        saved = (self.root / 'profile/modlist.txt').read_text().splitlines()
+        self.assertIn('+B', saved)
+        self.assertIn(('+Replacement' if after_enable else '-Replacement'), saved)
+        self.restart_receipts()
+        self.assertEqual(self.store['resume-first']['status'], 'failed')
+        self.assertNotIn('resume_token', self.preview())
+
+    def test_original_exchange_after_resume_priority_blocks_both_setters(self):
+        self.assert_exchange_stops_resume(after_enable=False)
+
+    def test_original_exchange_in_resume_enable_blocks_disable(self):
+        self.assert_exchange_stops_resume(after_enable=True)
 
     def test_loose_file_changed_by_native_activation_callback_never_completes_resume(self):
         preview = self.interrupted_stage()

@@ -1,17 +1,90 @@
-"""Lossless text-format detection and deliberate configuration conversion."""
+"""Profile-local configuration evidence and lossless text conversion."""
 import io
 import json
 import os
 import re
 from itertools import islice
+from pathlib import Path
 
-from .common import digest
+from .common import contained_path, digest, relative_path_parts
 from .nexus_archive import _fingerprint, _read_handle
+from .profile_usage import _read_saved, _safe_stat, saved_profile_flags
 
 _BOMS = {'utf-8': b'\xef\xbb\xbf', 'utf-16-le': b'\xff\xfe', 'utf-16-be': b'\xfe\xff'}
 _ENCODINGS = {'utf-8', 'utf-8-sig', 'utf-16', 'utf-16-le', 'utf-16-be', 'cp1252'}
 _FILE_LIMIT = 1024 * 1024
 _FRAGMENT_LIMIT = 16 * 1024
+_SSE_INIS = {'skyrim.ini', 'skyrimprefs.ini', 'skyrimcustom.ini'}
+
+
+def is_skyrim_se(name):
+    return isinstance(name, str) and name.isascii() and name.lower() == 'skyrimse'
+
+
+_INVALID_INIS = 'Missing, ambiguous or unsupported Skyrim SE game INI declarations'
+
+
+def _declared_inis(organizer):
+    try:
+        return declared_inis(organizer.managedGame())
+    except (AttributeError, RuntimeError, TypeError):
+        raise ValueError(_INVALID_INIS) from None
+
+
+def declared_inis(game):
+    # MO2 2.5.2 Profile::localSettingsEnabled uses QFileInfo::fileName.
+    # Only use a declaration as metadata. Never open its original path.
+    try:
+        if not is_skyrim_se(game.gameShortName()):
+            raise ValueError('Profile game INIs are supported for Skyrim SE only')
+        names = game.iniFiles()
+    except (AttributeError, RuntimeError, TypeError):
+        raise ValueError(_INVALID_INIS) from None
+    if not isinstance(names, (list, tuple)) or len(names) != len(_SSE_INIS):
+        raise ValueError(_INVALID_INIS)
+    declared = {}
+    for name in names:
+        if not isinstance(name, str):
+            raise ValueError(_INVALID_INIS)
+        relative = re.sub(r'^[A-Za-z]:[\\/]', '', name)
+        leaf = relative_path_parts(relative, existing=True)[-1]
+        if not leaf.isascii() or leaf.lower() not in _SSE_INIS or leaf.lower() in declared:
+            raise ValueError(_INVALID_INIS)
+        declared[leaf.lower()] = leaf
+    return declared
+
+
+def _local_settings_enabled(data):
+    return saved_profile_flags(data).get('localsettings') is True
+
+
+def profile_configuration_path(organizer, filename):
+    """Resolve a saved local INI without calling MO2's repair-capable getters."""
+    if not isinstance(filename, str) or not filename.isascii() or filename.lower() not in _SSE_INIS:
+        raise ValueError('Use a profile-local Skyrim SE game INI filename')
+    declared = _declared_inis(organizer)
+    root = Path(organizer.profilePath())
+    if not root.is_absolute() or '..' in root.parts:
+        raise ValueError('An absolute profile path is required for local game INIs')
+    try:
+        data = _read_saved(root / 'settings.ini', [_FILE_LIMIT], file_limit=_FILE_LIMIT)
+        enabled = _local_settings_enabled(data)
+    except (OSError, ValueError):
+        enabled = False
+    if not enabled:
+        raise ValueError('Cannot confirm saved profile-specific game settings. Check LocalSettings in MO2. '
+                         'Global INIs are never used.')
+    for key, leaf in declared.items():
+        try:
+            info = _safe_stat(root / leaf)
+        except FileNotFoundError:
+            if key == filename.lower():
+                # A known absence is a valid read and inverse recovery state.
+                continue
+            raise ValueError('Missing profile game INI ' + leaf + '. Check the profile in MO2.') from None
+        if info.st_nlink != 1:
+            raise ValueError('Linked profile game INIs are not supported')
+    return contained_path(root, declared[filename.lower()], text_only=True)
 
 
 def newline_info(text):
@@ -82,8 +155,8 @@ def _line_view(result, params, start, count):
     return result
 
 
-def read_configuration(path, params):
-    """Always hash and decode the entire file, even for one line."""
+def read_configuration(resolve_path, params):
+    """Validate the window before querying MO2. Hash and decode the entire file."""
     focused = 'start_line' in params or 'line_count' in params
     start, count = params.get('start_line', 1), params.get('line_count', 50)
     if type(start) is not int or not 1 <= start <= _FILE_LIMIT:
@@ -95,6 +168,14 @@ def read_configuration(path, params):
         raise ValueError('Use the full lowercase expected_sha256 from read_config')
     if focused and params.keys() - {'path', 'scope', 'mod', 'start_line', 'line_count', 'expected_sha256'}:
         raise ValueError('Use path, scope, mod, start_line, line_count and optional expected_sha256')
+    path = resolve_path(params)
+    result = _read_file(path, params, focused, start, count, expected)
+    if params.get('scope') == 'profile' and resolve_path(params) != path:
+        raise ValueError('Active profile changed during configuration read')
+    return result
+
+
+def _read_file(path, params, focused, start, count, expected):
     try:
         info = path.stat()
     except FileNotFoundError:
@@ -105,8 +186,8 @@ def read_configuration(path, params):
     if info.st_size > _FILE_LIMIT:
         raise ValueError('Configuration file exceeds the 1 MiB limit')
     # Deny concurrent writers on Windows until the requested view is complete.
-    # Keep the original open mode for unqualified full reads.
-    guarded = focused or expected is not None
+    # Keep the original open mode for unqualified mod/overwrite full reads.
+    guarded = focused or expected is not None or params.get('scope') == 'profile'
     opener = (lambda name, flags: _read_handle(path)) if guarded else None
     with open(path, 'rb', opener=opener) as stream:
         data = stream.read(info.st_size + 1)

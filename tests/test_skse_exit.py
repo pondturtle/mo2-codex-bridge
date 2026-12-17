@@ -112,6 +112,9 @@ class FakeObserver:
     def pinned_sequence(self, process):
         return process.instance.sequence
 
+    def pinned_parent(self, process):
+        return process.instance.ppid
+
     def pin(self, pid):
         self.calls.append(("pin", pid))
         if pid in self.pin_errors:

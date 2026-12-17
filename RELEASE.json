@@ -1,6 +1,6 @@
 {
-  "version": "0.4.0",
-  "display_version": "0.4",
+  "version": "0.5.0",
+  "display_version": "0.5",
   "status": "Public release for MO2 2.5.2 on Windows.",
   "upstream": "https://github.com/shadowpendant69/mo2-codex-bridge",
   "upstream_base": "54f490224a1ceec53fc54e2a640ee8e8ec6cc202",
@@ -11,19 +11,16 @@
     "3.15.2"
   ],
   "live_checks": [
-    "The corresponding release candidate passed disposable MO2 2.5.2 checks with synthetic files.",
-    "Read-only checks covered archive verification and recovery from locked metadata.",
-    "ZIP installation, a shared rename, a staged update and two plugin toggles passed. Saved lists and five job receipts matched after restart.",
-    "No live Nexus transfers or permanent removals were part of the final candidate check."
+    "The corresponding release candidate passed nine disposable MO2 sessions on Windows with synthetic Skyrim Special Edition profiles.",
+    "Checks covered ZIP installation, update priority, two FOMOD choices, expected refusals and recovery information after restart.",
+    "Interrupted activation and timing races were simulated offline. The free Nexus download handoff remains unverified in live use."
   ],
   "changes": [
-    "Added filtered inventories, action help and plugin lock reports.",
-    "Added batch lookup for up to eight local Nexus files and shorter replies for common checks.",
-    "Reduced repeated disk reads and temporary memory use.",
-    "Made fresh installations read-only and clarified connection and removal permissions.",
-    "Strengthened checks for updates, renames, locked plugins, shared folders and partial changes.",
-    "Improved archive matching, installer destination checks and interrupted upgrade recovery.",
-    "Retired the cleanup preview. Storage reporting and existing recovery records remain available."
+    "Preview mod toggles, inspect Overwrite and check multiple mods or file conflicts together.",
+    "Reduce repeated disk reads and shorten common replies.",
+    "Protect saved plugin choices and recheck update files, permissions and recovery records.",
+    "Check Nexus file identity during installation and require approval for unverified activation.",
+    "Improve recovery after an interrupted upgrade."
   ],
-  "offline_regression_tests": 2085
+  "offline_regression_tests": 2897
 }

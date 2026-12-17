@@ -99,21 +99,51 @@ def _directory_info(path):
     return info
 
 
-def _stage_root(stage):
+def _stage_path(stage):
     path = Path(stage)
     if not path.is_absolute() or '..' in path.parts or '\0' in str(path):
         raise ValueError('The staged directory must have an absolute local path')
     if os.name == 'nt' and (not re.fullmatch(r'[A-Za-z]:\\', path.anchor)
                             or any(':' in part for part in path.parts[1:])):
         raise ValueError('The staged directory must be on a local drive')
-    parents = _parents(path)
+    return path
+
+
+def _directory_id(path):
     info = _directory_info(path)
-    return path, [str(info.st_dev), str(info.st_ino)], parents
+    return [str(info.st_dev), str(info.st_ino)]
+
+
+def _stage_root(stage):
+    path = _stage_path(stage)
+    parents = _parents(path)
+    return path, _directory_id(path), parents
 
 
 def staged_directory_identity(path):
     """Identify a directory and reject linked or unverifiable ancestors."""
     return _stage_root(path)[1]
+
+
+def verify_update_folders(checkpoint, *, before_install=False):
+    """Bind both native destinations independently of ZIP payload verification."""
+    original_path, original, _ = _stage_root(checkpoint['original']['path'])
+    if not original or original != checkpoint['original_identity']:
+        raise ValueError('The original mod folder identity changed')
+    if before_install:
+        return
+    # Siblings share one ancestor walk only within this uninterrupted check.
+    # Check each leaf independently and never carry evidence across a callback.
+    path = _stage_path(checkpoint['replacement']['path'])
+    if path.parent.parts != original_path.parent.parts:
+        _parents(path)
+    stage = _directory_id(path)
+    # Older verified journals recorded only the worker's stage identity.
+    proof = checkpoint.get('proof')
+    expected = checkpoint.get('replacement_identity', (proof or {}).get('stage_identity'))
+    if (not stage or stage == original or stage != expected
+            or proof is not None and stage != proof.get('stage_identity')):
+        raise ValueError('The staged mod folder identity changed')
 
 
 def _parts(relative):
@@ -172,13 +202,36 @@ def _safe_extra(data):
         raise ValueError('Truncated ZIP extra metadata')
 
 
+def _reachable_fomod(entries, files):
+    # InstallerFomod::findFomodDirectory stops at the first FOMOD directory
+    # and otherwise descends through a sole child directory. Include explicit
+    # empty siblings as well as implicit parents. A layout alone never proves
+    # which installer handled the request.
+    children = {}
+    for path, (_, directory) in entries.items():
+        parent, _, name = path.rpartition('/')
+        children.setdefault(parent, {})[name] = directory
+    parent = ''
+    while True:
+        siblings = children.get(parent, {})
+        prefix = parent + '/' if parent else ''
+        if siblings.get('fomod'):
+            config = entries.get(prefix + 'fomod/moduleconfig.xml')
+            return bool(config and not config[1] and files[config[0]].file_size)
+        if len(siblings) != 1:
+            return False
+        name, directory = next(iter(siblings.items()))
+        if not directory:
+            return False
+        parent = prefix + name
+
+
 def _zip_entries(stream, archive, count, directory_offset):
     members = archive.infolist()
     if len(members) != count or archive.start_dir != directory_offset:
         raise ValueError('The source ZIP has conflicting directory records')
     entries, files, declared = {}, {}, set()
     total = 0
-    has_installer_config = False
     has_fomod_directory = False
     for info in members:
         raw = info.orig_filename
@@ -217,23 +270,19 @@ def _zip_entries(stream, archive, count, directory_offset):
         if 'fomod' in (folded_parts if directory else folded_parts[:-1]):
             has_fomod_directory = True
         if not directory:
-            # MO2's native FOMOD installers look for ModuleConfig.xml or
-            # an ordinary C# script directly under their fomod directory.
-            if (info.file_size and folded_parts[-2:-1] == ['fomod']
-                    and (folded_parts[-1] == 'moduleconfig.xml' or folded_parts[-1].endswith('.cs'))):
-                has_installer_config = True
             total += info.file_size
             if total > _MAX_BYTES:
                 raise ValueError('ZIP unpacked payload exceeds its verification limit')
             files[name] = info
-    if has_fomod_directory and not has_installer_config:
-        raise ValueError('The ZIP contains FOMOD metadata without a recognized installer configuration')
+    if has_fomod_directory and not _reachable_fomod(entries, files):
+        raise ValueError('The ZIP contains FOMOD metadata without a recognized installer configuration. '
+                         'Review the staged files before activation.')
     if not files:
         raise ValueError('The source archive has no verifiable payload files')
-    return entries, files, total, has_installer_config
+    return entries, files, total, has_fomod_directory
 
 
-def _zip_payload(path, expected_identity, cancelled, *, source_pinned=False):
+def _zip_payload(path, expected_identity, cancelled, *, source_pinned=False, layout_only=False):
     if path.suffix.casefold() != '.zip':
         raise ValueError('Only direct-layout ZIP payloads can be verified')
     with _pinned_archive(path) as (stream, facts):
@@ -243,12 +292,18 @@ def _zip_payload(path, expected_identity, cancelled, *, source_pinned=False):
             raise ValueError('Source ZIP exceeds its verification limit')
         # A caller-held NTFS pin spans the successful full post-install
         # hash and this worker. In all other cases, hash the raw ZIP again.
-        if not source_pinned and _read_digest(stream, facts['bytes'], cancelled) != expected_identity.get('sha256'):
+        if (not layout_only and not source_pinned
+                and _read_digest(stream, facts['bytes'], cancelled) != expected_identity.get('sha256')):
             raise ValueError('Source archive bytes changed before staged verification')
         count, directory_offset = _zip_footer(stream, facts['bytes'])
         try:
             with zipfile.ZipFile(stream) as archive:
                 entries, files, total, has_installer_config = _zip_entries(stream, archive, count, directory_offset)
+                if layout_only:
+                    # This is preflight, never installed-byte proof. Only direct
+                    # disabled stages with no plugin anywhere may skip a save.
+                    return not has_installer_config and not any(
+                        name.casefold().endswith(('.esp', '.esm', '.esl')) for name in files)
                 hashes = {}
                 for name, info in files.items():
                     _check_cancelled(cancelled)
@@ -267,6 +322,12 @@ def _zip_payload(path, expected_identity, cancelled, *, source_pinned=False):
     if has_installer_config:
         raise StagedPayloadUnsupportedLayout('A FOMOD layout needs manual review')
     return entries, hashes, total
+
+
+def plugin_free_zip_layout(path, expected_identity, cancelled=None):
+    # _install also pins or rehashes the complete source before handoff.
+    # Verify identity and directory records here, without hashing it twice.
+    return _zip_payload(path, expected_identity, cancelled, layout_only=True)
 
 
 def _list_staged(root, cancelled):
@@ -400,10 +461,14 @@ def _require_quiet_watch(watch):
         raise StagedPayloadEvidenceChanged('Staged payload changed during final evidence verification')
 
 
-def _stage_payload(stage, cancelled):
+def _stage_payload(stage, cancelled, *, expected_identity=None):
     _check_cancelled(cancelled)
     root_state = _stage_root(stage)
     root, identity, _ = root_state
+    # The source comparison may take a long time. Refuse a different
+    # destination before walking or opening any of its contents.
+    if expected_identity is not None and identity != expected_identity:
+        raise StagedPayloadEvidenceChanged('Staged directory identity changed before verification')
     listed = _list_staged(root, cancelled)
     entries, files, _, total, native_metadata = listed
     watch = None
@@ -449,11 +514,12 @@ def _proof(entries, hashes, total, identity):
     return {'payload_sha256': digest, 'file_count': len(hashes), 'bytes': total, 'stage_identity': identity}
 
 
-def capture_staged_payload_with_evidence(archive, archive_identity, stage, cancelled=None, *, source_pinned=False):
+def capture_staged_payload_with_evidence(archive, archive_identity, stage, cancelled=None, *,
+                                         source_pinned=False, expected_stage_identity=None):
     """Return checkpoint proof and live evidence after comparing every ZIP member."""
     _check_cancelled(cancelled)
     source = _zip_payload(archive_path(str(archive)), archive_identity, cancelled, source_pinned=source_pinned)
-    staged, evidence = _stage_payload(stage, cancelled)
+    staged, evidence = _stage_payload(stage, cancelled, expected_identity=expected_stage_identity)
     if staged[:3] != source:
         evidence.close()
         # A remapped tree may be intentional, but it does not prove that the
@@ -472,9 +538,7 @@ def verify_staged_payload(stage, proof, cancelled=None):
             or not all(isinstance(part, str) and re.fullmatch('[0-9]{1,39}', part)
                        for part in proof['stage_identity'])):
         raise ValueError('Invalid staged payload proof')
-    if staged_directory_identity(stage) != proof['stage_identity']:
-        raise ValueError('Staged directory identity changed after verification')
-    staged, evidence = _stage_payload(stage, cancelled)
+    staged, evidence = _stage_payload(stage, cancelled, expected_identity=proof['stage_identity'])
     if _proof(*staged) != proof:
         evidence.close()
         raise ValueError('Staged payload differs from the verified checkpoint')

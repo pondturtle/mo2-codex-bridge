@@ -186,6 +186,8 @@ class ConflictEfficiencyTests(unittest.TestCase):
     def test_conflict_revisions_omit_only_remote_notices_and_preserve_both_checks(self):
         self.file('a.dds')
         self.file('b.dds')
+        (self.root / 'mods/A/a.dds').touch()
+        (self.root / 'mods/A/b.dds').touch()
         lookups = []
         for mod in self.organizer.ml.mods.values():
             lookup = Mock(wraps=mod.newestVersion)

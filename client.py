@@ -201,7 +201,7 @@ class BridgeClient:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             try:
-                payload = json.load(error)
+                payload = json.load(error, object_pairs_hook=unique_settings)
             except ValueError:
                 payload = None
             finally:
@@ -260,7 +260,7 @@ class BridgeClient:
             raise self._not_submitted_error(error, request_id, action, sent=False) from None
         except BridgeHTTPError as error:
             payload = error.payload
-            refusal = {403: 'write_permission_denied', 503: 'queue_full'}.get(error.status)
+            refusal = {403: 'write_permission_denied', 410: 'action_removed', 503: 'queue_full'}.get(error.status)
             if (refusal and isinstance(payload, dict) and payload.get('error_code') == refusal
                     and payload.get('request_id') == job_id and payload.get('submitted') is False):
                 raise self._not_submitted_error(error, request_id, action, sent=True, refusal=refusal) from None
@@ -313,6 +313,7 @@ class BridgeClient:
         job_id = receipt['job_id']
         started = time.monotonic()
         deadline = started + timeout
+        archive = action in {'install_archive', 'update_archive'}
         next_installer_probe = started
         while time.monotonic() < deadline:
             try:
@@ -339,8 +340,18 @@ class BridgeClient:
                 return result
             if status == 'failed':
                 raise self._failed_job(job, action)
-            if action in {'install_archive', 'update_archive'} and status == 'running':
+            if not archive:
+                # The queued job already has an ID. Reduce long-running polls
+                # without delaying interactive installer handoffs or retrying.
                 now = time.monotonic()
+                delay = 0.15 if now - started < 3 or action.startswith('installer_') else 0.5
+                if now < deadline:
+                    time.sleep(min(delay, deadline - now))
+                continue
+            now = time.monotonic()
+            observed = job.get('action') == action and job.get('quick_install_observer') is True
+            fallback = status == 'running' and not observed
+            if fallback and now < deadline:
                 if now >= next_installer_probe:
                     # The native observer stays independent. The client fallback
                     # need not enumerate and audit the dialog at every status poll.
@@ -349,7 +360,14 @@ class BridgeClient:
                         self.advance_quick_install((params or {}).get('name'), install_job_id=job_id)
                     except Exception as error:
                         raise self._pending_error(error, job_id, action, 'installer_helper') from None
-            time.sleep(0.15)
+            # Keep short handoffs responsive. Long jobs need no more status
+            # polls than the helper cadence. Don't skip a due legacy probe.
+            now = time.monotonic()
+            delay = 0.15 if now - started < 3.0 else _QUICK_INSTALL_PROBE_INTERVAL
+            if fallback:
+                delay = min(delay, max(0.001, next_installer_probe - now))
+            if now < deadline:
+                time.sleep(min(delay, deadline - now))
         return {'pending': True, 'job_id': job_id,
                 'message': 'Operation may still run. Query this job ID; do not submit a duplicate.'}
 

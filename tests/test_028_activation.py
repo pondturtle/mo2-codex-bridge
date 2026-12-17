@@ -1,5 +1,6 @@
 """Preserve the previous version when proven staged contents drift."""
 
+from contextlib import nullcontext
 import json
 import os
 from unittest import skipUnless
@@ -110,7 +111,8 @@ class StagedActivationEvidenceTests(fixtures.OperationFixture):
 
     def test_valid_fomod_update_keeps_native_activation_behavior(self):
         self.make_plain_archive(fomod=True)
-        result = self.start_update(activate=True)
+        self.ops.archive_installer = lambda: nullcontext({'fomod_approved_name': 'Replacement'})
+        result = self.start_update(activate=True, approve_unverified=True)
         self.assertTrue(result['update_activated'])
         self.assertFalse(self.ops.is_active('B'))
         self.assertTrue(self.ops.is_active('Replacement'))
@@ -179,7 +181,7 @@ class StagedActivationEvidenceTests(fixtures.OperationFixture):
               self.assertRaisesRegex(staged_payload.StagedPayloadEvidenceChanged,
                                      'changed during final evidence verification') as refusal):
             self.start_update(activate=True)
-        self.assertEqual(set(sampled), {stage / 'options.ini', stage / 'other.ini'})
+        self.assertEqual(set(sampled), {stage / 'options.ini', stage / 'other.ini', stage / 'meta.ini'})
         self.assertEqual(sampled[0].read_bytes(), b'value=bad\n')
         recovery = refusal.exception.bridge_failure['recovery_details']
         self.assertEqual(recovery['stage'], 'recheck-staged-payload-before-disabling-original')

@@ -8,7 +8,7 @@ from unittest import mock
 import test_operation_fixes as base
 from mo2_codex_bridge import managed_operations as managed
 from mo2_codex_bridge.prospective_plugins import provider_identity, native_relationship_order
-from mo2_codex_bridge.common import digest
+from mo2_codex_bridge.common import snapshot_revision
 
 
 class NativeInsertionTests(base.OperationFixture):
@@ -27,6 +27,7 @@ class NativeInsertionTests(base.OperationFixture):
         self.existing_states=set(self.organizer.pl.active)
         self.new_specs={name:{'masters':['Master.esm'],'master':True,'light':False}
                         for name in ['NewA.esp','NewB.esp','NewC.esp']}
+        self.write_fixture_archive()
         original_refresh=self.refresh
         self.native_refresh_applied=False
         self.after_native_refresh=None
@@ -98,10 +99,12 @@ class NativeInsertionTests(base.OperationFixture):
     def test_unreviewed_native_version_does_not_authorize_order_repair(self):
         self.organizer.appVersion=lambda:types.SimpleNamespace(displayString=lambda:'2.6.0')
         with mock.patch.object(self.organizer.pl,'setLoadOrder',wraps=self.organizer.pl.setLoadOrder) as setter:
-            with self.assertRaisesRegex(RuntimeError,'Unrecognized native plugin ordering version'):
+            with self.assertRaisesRegex(ValueError,'unsupported_mo2_version'):
                 self.install_change(active=True)
             setter.assert_not_called()
-        self.assertEqual(self.organizer.pl.order,self.native_repaired_order)
+        self.assertEqual(self.organizer.pl.order,self.existing_order)
+        self.assertEqual(self.install_calls, [])
+        self.assertFalse((self.ops.data/'backups').exists())
 
     def test_later_order_edit_during_plan_record_is_preserved(self):
         original=managed.write_json
@@ -195,6 +198,7 @@ class NativeInsertionTests(base.OperationFixture):
 
     def test_conflicting_new_master_header_refuses_before_activation(self):
         self.new_specs={'NewA.esp':{'masters':['Child.esp'],'master':True,'light':False}}
+        self.write_fixture_archive()
         with mock.patch.object(self.organizer.ml,'setActive',wraps=self.organizer.ml.setActive) as setter:
             with self.assertRaisesRegex(ValueError,'cannot preserve existing relative order'):
                 self.install_change(active=True)
@@ -238,14 +242,15 @@ class CachedProviderIdentityTests(base.OperationFixture):
 
     def stale_mod_snapshot(self,canonical,alias):
         snapshot=self.ops.snapshot
-        def cached():
-            result=snapshot()
+        def cached(**options):
+            result=snapshot(**options)
             if not self.ops.is_active('New version'):
                 for item in result['mods']:
                     if item['name']==canonical:
                         item['name']=alias
                         item['path']=str(self.root/'mods'/alias)
-            result['revision']=digest(json.dumps({key:value for key,value in result.items() if key!='revision'},sort_keys=True).encode())
+            # Recompute after the synthetic alias using the same v2 rules as compact and full reads.
+            result['revision']=snapshot_revision(result)
             return result
         self.ops.snapshot=cached
 
@@ -338,7 +343,7 @@ class CachedProviderIdentityTests(base.OperationFixture):
 
 
 class NativeFingerprintTests(unittest.TestCase):
-    def test_pinned_master_lookup_is_case_sensitive_but_names_remain_original(self):
+    def test_pinned_master_lookup_is_case_insensitive_but_names_remain_original(self):
         raw=[{'name':'Master.esm','masters':[],'master':True},
              {'name':'Child.esp','masters':['Master.esm'],'master':False},
              {'name':'New1.esp','masters':['new2.esp'],'master':False},
@@ -347,8 +352,11 @@ class NativeFingerprintTests(unittest.TestCase):
         plan={'expected':expected,'existing_order':['master.esm','child.esp'],
               'introduced':['new1.esp','new2.esp']}
         iterator=[item['name'] for item in raw]
+        # pluginlist.h declares m_ESPsByName with MOBase::FileNameComparator.
+        # The same Qt case-insensitive lookup applies to both spellings.
         self.assertEqual(native_relationship_order(plan,iterator,['Master.esm'],raw),
-                         ['master.esm','child.esp','new1.esp','new2.esp'])
+                         ['master.esm','child.esp','new2.esp','new1.esp'])
+        self.assertEqual(raw[2]['masters'], ['new2.esp'])
         raw[2]['masters']=['New2.esp']
         self.assertEqual(native_relationship_order(plan,iterator,['Master.esm'],raw),
                          ['master.esm','child.esp','new2.esp','new1.esp'])

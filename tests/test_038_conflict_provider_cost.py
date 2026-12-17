@@ -17,6 +17,7 @@ class ConflictProviderCostTests(unittest.TestCase):
         names = [f'{i:03}.dds' for i in range(129)]
         for name in names:
             self.file(name)
+            (self.root / 'mods/A' / name).touch()
         fallback = self.organizer.resolvePath
         get_origins = Mock(wraps=self.organizer.getFileOrigins)
         resolve_path = Mock(side_effect=lambda path: fallback('wrong.dds' if path == names[1] else path))
@@ -53,6 +54,10 @@ class ConflictProviderCostTests(unittest.TestCase):
             self.file(name)
         base = self.root / 'Data'
         changed = self.root / 'Other Data'
+        for folder in (base, changed):
+            folder.mkdir(exist_ok=True)
+            for name in ('a.dds', 'b.dds', 'c.dds', 'd.dds'):
+                (folder / name).touch()
         self.organizer.getFileOrigins = lambda relative: ['Data']
         game = self.organizer.managedGame()
         game.dataDirectory = lambda: SimpleNamespace(absolutePath=lambda: str(base))

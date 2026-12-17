@@ -33,6 +33,8 @@ class FixtureOperations:
 
     def __init__(self, path):
         self.o = FixtureOrganizer()
+        self.o.profileName = lambda: self.state['profile']
+        self.o.profilePath = lambda: self.state['profile_path']
         self.state = {
             'profile': 'Disposable Test',
             'profile_path': str(path),
@@ -51,7 +53,7 @@ class FixtureOperations:
             ],
         }
 
-    def snapshot(self, *, read_gaps=None):
+    def snapshot(self, *, read_gaps=None, include_version_notices=True):
         return copy.deepcopy(self.state)
 
 
@@ -183,15 +185,25 @@ class ProfileStateDiffTests(unittest.TestCase):
         original_stat, original_open = profile_usage._safe_stat, Path.open
         path = self.root / 'modlist.txt'
 
-        def stat(first_path):
-            return SimpleNamespace(st_nlink=2) if first_path == path else original_stat(first_path)
+        def stat(first_path, directory=False):
+            return (SimpleNamespace(st_nlink=2) if first_path == path
+                    else original_stat(first_path, directory=directory))
 
         def open_file(first_path, *args, **kwargs):
             if first_path == path:
                 self.fail('A shared file was opened')
             return original_open(first_path, *args, **kwargs)
 
-        with patch.object(profile_usage, '_safe_stat', side_effect=stat), patch.object(Path, 'open', open_file):
+        native_open = profile_usage.open_windows_file
+
+        def open_native(first_path, *args, **kwargs):
+            if first_path == path:
+                self.fail('A shared file was opened through Windows')
+            return native_open(first_path, *args, **kwargs)
+
+        with (patch.object(profile_usage, '_safe_stat', side_effect=stat),
+              patch.object(profile_usage, 'open_windows_file', side_effect=open_native),
+              patch.object(Path, 'open', open_file)):
             result = self.report()
         self.assertEqual(result['status'], 'inconclusive')
         self.assertIn('hard links', result['files']['modlist.txt']['reason'])
@@ -256,12 +268,13 @@ class ProfileStateDiffTests(unittest.TestCase):
         replacement.write_bytes(path.read_bytes())
         calls = 0
 
-        def mutate(*, read_gaps):
+        def mutate(*, read_gaps, include_version_notices):
             nonlocal calls
+            self.assertFalse(include_version_notices)
             calls += 1
             if calls == 2:
                 replacement.replace(path)
-            return snapshot(read_gaps=read_gaps)
+            return snapshot(read_gaps=read_gaps, include_version_notices=include_version_notices)
 
         with patch.object(self.ops, 'snapshot', side_effect=mutate):
             result = self.report()

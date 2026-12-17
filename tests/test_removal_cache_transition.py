@@ -18,11 +18,11 @@ class RemovalCacheTransitionTests(base.OperationFixture):
         self.fail_refresh=False
         self.keep_invalid_after_refresh=False
         snapshot=self.ops.snapshot
-        def native_snapshot():
+        def native_snapshot(**options):
             if self.cache_invalid:
                 self.invalid_snapshot_attempts+=1
                 raise RuntimeError('controlled invalid mod index 284 before native refresh')
-            return snapshot()
+            return snapshot(**options)
         self.ops.snapshot=native_snapshot
         remove=self.organizer.ml.removeMod
         def native_remove(mod):
@@ -132,17 +132,17 @@ class RemovalUnchangedPluginTests(base.OperationFixture):
         self.assertIs(result['payload_backup_created'], False)
         self.assertFalse(self.folder.exists())
 
-    def test_missing_inactive_row_still_uses_native_save_signal(self):
+    def test_missing_inactive_row_blocks_removal_before_any_change(self):
         plugins = self.root / 'profile' / 'plugins.txt'
         self.organizer.pl.active.remove('Child.esp')
         self.organizer.pl.refresh_indexes()
         plugins.write_text('# MO2\n', encoding='utf-8')
         with mock.patch.object(self.organizer.pl, 'setPriority', wraps=self.organizer.pl.setPriority) as setter:
-            result = self.remove()
-        setter.assert_called_once()
-        self.assertNotIn('reused_saved_plugin_lists', result)
-        self.assertIn('Child.esp', plugins.read_text(encoding='utf-8'))
-        self.assertNotIn('*Child.esp', plugins.read_text(encoding='utf-8'))
+            with self.assertRaisesRegex((ValueError, RuntimeError), 'inactive plugin'):
+                self.remove()
+        setter.assert_not_called()
+        self.assertTrue(self.folder.exists())
+        self.assertEqual(plugins.read_text(encoding='utf-8'), '# MO2\n')
 
     def test_non_ascii_saved_bytes_do_not_use_the_no_write_path(self):
         plugins = self.root / 'profile' / 'plugins.txt'

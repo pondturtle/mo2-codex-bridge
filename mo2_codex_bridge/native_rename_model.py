@@ -2,23 +2,30 @@
 
 import re
 
-from .common import safe_name
+from .common import _validate_existing_component, safe_name
 from .plugin_identity import windows_name_key
 
 
-def rename_in_mod_model(organizer, old_name, new_name):
+def regular_mod_name(new_name):
+    """Keep the exact chosen name through MO2 filtering and regular-mod classification."""
+    new_name = safe_name(new_name)
+    _validate_existing_component(new_name)
+    key = windows_name_key(new_name)
+    if (' '.join(new_name.split()) != new_name or key == 'overwrite'
+            or key.endswith('_separator') or re.search(r'backup[0-9]*\Z', key)):
+        raise ValueError('The new name is reserved or would be normalized by MO2')
+    return new_name
+
+
+def rename_in_mod_model(organizer, old_name, new_name, *, before_edit=None):
     """Attempt one native edit. The caller must verify disk and profile state."""
     if organizer.appVersion().displayString(3) != '2.5.2':
         raise ValueError('Native mod renaming is supported on MO2 2.5.2 only')
 
-    old_name, new_name = safe_name(old_name), safe_name(new_name)
+    old_name, new_name = safe_name(old_name), regular_mod_name(new_name)
     old_key, new_key = windows_name_key(old_name), windows_name_key(new_name)
     if new_key == old_key:
         raise ValueError('Use a distinct mod name. Case-only renames are unavailable.')
-    if (' '.join(new_name.split()) != new_name or new_key == 'overwrite'
-            or new_key.endswith('_separator') or re.search(r'backup[0-9]*\Z', new_key)):
-        raise ValueError('The new name would be normalized or reserved by MO2')
-
     from PyQt6.QtCore import QAbstractItemModel, QAbstractProxyModel, QThread, Qt
     from PyQt6.QtWidgets import QApplication, QMainWindow, QTreeView
 
@@ -69,4 +76,8 @@ def rename_in_mod_model(organizer, old_name, new_name):
             or index.column() != 0 or model.data(index, edit) != old_name
             or model.flags(index) & required != required):
         raise RuntimeError('The MO2 mod name cell is not the expected editable item')
+    # No more Qt lookups, organizer callbacks or event waits between the
+    # caller's final disk checks and the only native mutation.
+    if before_edit is not None:
+        before_edit()
     return model.setData(index, new_name, edit)

@@ -1,5 +1,6 @@
 """Exercise bounded recovery history across multiple metadata-only calls."""
 
+import json
 import os
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
@@ -28,7 +29,9 @@ class RecoveryHistoryCursorTests(TestCase):
         return self.history(**check['params'])
 
     def cost(self, backup):
-        return sum((backup.joinpath(name).stat().st_size + 1) * copies for name, copies in (
+        job_id = json.loads((backup / 'job.json').read_bytes())['job_id']
+        receipt = self.jobs._file(job_id).stat().st_size + 1
+        return receipt + sum((backup.joinpath(name).stat().st_size + 1) * copies for name, copies in (
             ('job.json', 2), ('before.json', 1), ('staged-update.json', 2)))
 
     def test_exact_older_update_is_reachable_past_more_than_256_unrelated_backups(self):

@@ -156,8 +156,9 @@ class PreflightTransportTests(unittest.TestCase):
         self.owner.busy = self.owner.archive_native_active = True
         self.owner.organizer = modal.owner.organizer
         self.owner.ops = modal.owner.ops
-        menu, button = qt.Combo(), qt.Button('next')
-        modal.dialog.children = [menu, button]
+        modal.owner = self.owner
+        menu, button = qt.Combo('nameCombo', ('fixture AI MADE', 'Other')), qt.Button('nextBtn')
+        modal.dialog.populate([menu, button])
         with (patch.object(self.fixture.dialogs, 'choose', qt.dialogs.choose), self.connections):
             for label, params in (
                     ('invalid-index', modal.request(menu, index=2)),

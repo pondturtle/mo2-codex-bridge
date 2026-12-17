@@ -31,7 +31,7 @@ _RESULT_FLAGS = ("persisted", "modlist_persisted", "exact_match", "installed", "
                  "changes_may_have_occurred", "verified", *_REMOVAL_RECOVERY_FLAGS)
 _RESULT_TEXT = ("status", "name", "mod", "plugin", "previous_mod", "payload_sha256", "archive_sha256",
                 "original_job_id", "original_backup_id", "resume_job_id", "resume_backup_id")
-_FAILURE_FLAGS = ("changes_may_have_occurred", "automatic_rollback_attempted", "error_recorded",
+_FAILURE_FLAGS = ("checkpoint_invalidation_failed", "changes_may_have_occurred", "automatic_rollback_attempted", "error_recorded",
                   *_REMOVAL_RECOVERY_FLAGS)
 _FAILURE_TEXT = ("phase", "reason", "error_type", "stage", "original_job_id", "original_backup_id",
                  "resume_job_id", "resume_backup_id")
@@ -103,6 +103,15 @@ def _unique_pairs(items):
             raise ValueError("Duplicate mutation receipt metadata key")
         result[key] = value
     return result
+
+
+def receipt_path(root, job_id):
+    if not isinstance(job_id, str) or not job_id or len(job_id) > 80:
+        raise ValueError("Invalid request ID")
+    if root.is_symlink() or (hasattr(root, "is_junction") and root.is_junction()):
+        raise ValueError("Linked mutation receipt store refused")
+    key = hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+    return contained_path(root, key[:2] + "/" + key + ".json")
 
 
 def _decode_receipt(raw, job_id):
@@ -242,12 +251,14 @@ class JobStore(MutableMapping):
                 self._finish_phase(job, self.clock())
 
     def _file(self, job_id):
-        if not isinstance(job_id, str) or not job_id or len(job_id) > 80:
-            raise ValueError("Invalid request ID")
-        if self.root.is_symlink() or (hasattr(self.root, "is_junction") and self.root.is_junction()):
-            raise ValueError("Linked mutation receipt store refused")
-        key = hashlib.sha256(job_id.encode("utf-8")).hexdigest()
-        return contained_path(self.root, key[:2] + "/" + key + ".json")
+        return receipt_path(self.root, job_id)
+
+    def cached_for_recovery(self, job_id):
+        # The recovery reader independently checks the durable receipt.
+        # Ordinary polling and submission deduplication still use get().
+        with self.lock:
+            self.prune()
+            return self.cache.get(job_id)
 
     def _read(self, job_id):
         path = self._file(job_id)

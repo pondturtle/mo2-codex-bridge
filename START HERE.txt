@@ -1,0 +1,38 @@
+MO2 Codex Bridge 0.5.0
+======================
+
+For Windows and Mod Organizer 2.5.2 with Python plugin support.
+Tested with Skyrim Special Edition and Python 3.13 and 3.15.
+
+1. Extract the entire ZIP into a new, empty folder. Don't install it as
+   a game mod. Finish any bridge jobs, close MO2 and disconnect the
+   bridge in your clients.
+
+2. Open PowerShell in the folder containing setup.py. Replace the example
+   path below with the folder containing ModOrganizer.exe. This first
+   command checks the paths only.
+
+   python setup.py --mo2 'C:\Tools\MO2' --dry-run
+
+3. If the paths are right, choose ONE installation command.
+
+   First install with the Codex CLI available
+   python setup.py --mo2 'C:\Tools\MO2' --register-codex
+
+   Upgrade or manual connection
+   python setup.py --mo2 'C:\Tools\MO2'
+
+   For manual registration, copy the mo2_bridge command and arguments from
+   %USERPROFILE%\.mo2-codex-bridge\connector\.mcp.json into your client.
+   Use the installed connector for updates. Keep your settings private.
+
+4. If setup reports a problem, keep MO2 closed and open GUIDE.md.
+   Otherwise, open MO2 and check Tools > MO2 Codex Bridge. Reconnect
+   Codex and ask it to confirm version 0.5.0 and your active profile.
+
+New installations start read-only. Check both permissions after an
+upgrade. Keep your own backups. Removing a mod affects shared files,
+and the bridge does not keep a copy of the removed mod.
+
+Open README.md for examples and GUIDE.md for setup and troubleshooting.
+Give Codex AGENTS.md and AGENT-REFERENCE.md for operating instructions.

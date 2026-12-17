@@ -125,17 +125,26 @@ class Plugins:
     def write_files(self):
         (self.profile / 'loadorder.txt').write_text('# MO2\n' + '\n'.join(self.order) + '\n', encoding='utf-8')
         (self.profile / 'plugins.txt').write_text('# MO2\n' + '\n'.join(
-            ('*' if n in self.active else '') + n for n in self.order if n != 'Master.esm') + '\n', encoding='utf-8')
+            ('*' if n in self.active else '') + n for n in self.order if n != 'Master.esm') + '\n', encoding='mbcs' if os.name == 'nt' else 'cp1252')
 
 
 class Organizer:
+    game_inis = ('skyrim.ini', 'skyrimprefs.ini', 'skyrimcustom.ini')
+
+    def add_profile_inis(self, folder=None):
+        folder = folder or Path(self.profilePath())
+        (folder / 'settings.ini').write_bytes(b'[General]\r\nLocalSettings=true\r\n')
+        for name in self.game_inis:
+            (folder / name).write_bytes(b'[General]\r\n')
+
     def __init__(self, root):
         self.root = root
         for n in ['mods', 'downloads', 'profile', 'overwrite']:
             (root / n).mkdir()
         self.ml, self.pl = ModList(root / 'mods'), Plugins(root / 'profile')
     def managedGame(self):
-        return types.SimpleNamespace(gameShortName=lambda: 'SkyrimSE', primaryPlugins=lambda: ['Master.esm'])
+        return types.SimpleNamespace(gameShortName=lambda: 'SkyrimSE', primaryPlugins=lambda: ['Master.esm'],
+                                     iniFiles=lambda: list(self.game_inis))
     def modList(self): return self.ml
     def pluginList(self): return self.pl
     def modsPath(self): return str(self.root / 'mods')
@@ -143,7 +152,7 @@ class Organizer:
     def overwritePath(self): return str(self.root / 'overwrite')
     def profilePath(self): return str(self.root / 'profile')
     def profileName(self): return 'Test'
-    def appVersion(self): return Version()
+    def appVersion(self): return types.SimpleNamespace(displayString=lambda *args: '2.5.2')
     def profile(self): return self
     def localSettingsEnabled(self): return True
     def getFileOrigins(self, path): return ['A'] if Path(path).suffix.lower() in {'.esp', '.esm', '.esl'} else ['A', 'B']
@@ -156,6 +165,14 @@ class Organizer:
         return mod
 
 
+def setup_asset_mods(case):
+    # A and B have no plugins on disk. Their state must not change who
+    # supplies the base game's files in these persistence-only simulations.
+    BridgeTests.setUp(case)
+    case.organizer.pl.origin = lambda name: 'Data'
+    case.organizer.getFileOrigins = lambda name: ['Data']
+
+
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -163,6 +180,13 @@ class BridgeTests(unittest.TestCase):
         self.organizer = Organizer(self.root)
         self.ops = Operations(self.organizer, types.SimpleNamespace(ModState=ModState, PluginState=PluginState, GuessedString=str), self.root / 'data', lambda: None, wait_until=lambda check, timeout: check())
         self.ops.removal_policy_guard = lambda: True
+        # The offline organizer has no Qt window. Supply an empty lock model
+        # for this fixture only. Other windows use the real adapter.
+        from mo2_codex_bridge import plugin_order_locks
+        window = self.ops.plugin_window = object()
+        native = plugin_order_locks._live_locked_names
+        self.enterContext(patch.object(plugin_order_locks, '_live_locked_names',
+                                       lambda w, names: iter(()) if w is window else native(w, names)))
         fixture_root = self.root
 
         class FixtureProfileOS:
@@ -302,7 +326,10 @@ class BridgeTests(unittest.TestCase):
     def test_conflict_scope_uses_vfs(self):
         report = self.ops.dispatch('file_conflict', {'path': 'textures/example.dds'})
         self.assertEqual(report['origins_in_priority_order'], ['A', 'B'])
-        self.assertIn('/B/', report['winning_physical_path'].replace('\\', '/'))
+        # The mock resolves B while the index's first entry is A.
+        self.assertIsNone(report['winning_physical_path'])
+        self.assertIsNone(report['current_winner'])
+        self.assertEqual(report['winner_evidence'], 'unknown')
     def test_removal_requires_acknowledgement_and_saves_only_profile_metadata(self):
         path = self.root / 'mods/B/options.ini'
         path.write_bytes(b'irreplaceable user configuration')

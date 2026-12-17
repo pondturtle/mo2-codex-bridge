@@ -8,41 +8,25 @@ A priority change requires unambiguous current plugin-provider evidence.
 import hashlib
 import json
 import ntpath
+import os
 from pathlib import Path
 
-from .common import contained_path, digest
+from .common import MAX_BACKUP_SNAPSHOT_BYTES, contained_path, recovery_pairs, validate_backup_snapshot
 from .plugin_identity import plugin_filename_key, windows_name_key
+from .profile_usage import _read_saved
 
 PLUGIN_SUFFIXES = {'.esp', '.esm', '.esl'}
 SKYRIM_SE_FULL_PLUGIN_LIMIT = 254
 
 def read_order_backup(folder):
     """Read bounded, unlinked recovery JSON and reject duplicate metadata keys."""
-    def pairs(items):
-        value = {}
-        for key, item in items:
-            if key in value:
-                raise ValueError('Recovery metadata contains duplicate keys')
-            value[key] = item
-        return value
     path = contained_path(folder, 'before.json')
-    if path.stat().st_size > 16 * 1024 * 1024:
+    if path.stat().st_size > MAX_BACKUP_SNAPSHOT_BYTES:
         raise ValueError('Recovery snapshot exceeds its size limit')
-    value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    data = _read_saved(path, [MAX_BACKUP_SNAPSHOT_BYTES], file_limit=MAX_BACKUP_SNAPSHOT_BYTES)
+    value = json.loads(data.decode('utf-8'), object_pairs_hook=recovery_pairs)
     validate_backup_snapshot(value)
     return value
-
-
-def validate_backup_snapshot(snapshot):
-    if not isinstance(snapshot, dict):
-        raise ValueError('Recovery snapshot must be an object')
-    revision = snapshot.get('revision')
-    unhashed = dict(snapshot)
-    unhashed.pop('revision', None)
-    if (not isinstance(revision, str) or len(revision) != 64
-            or any(character not in '0123456789abcdef' for character in revision)
-            or digest(json.dumps(unhashed, sort_keys=True).encode()) != revision):
-        raise ValueError('Recovery snapshot integrity check failed')
 
 
 def _path_key(value):
@@ -111,31 +95,111 @@ def _managed(mod):
     return not mod['foreign'] and not mod['overwrite']
 
 
+def _mod_priorities(mods, label):
+    rows = _ordered(mods, label)
+    # allModsByProfilePriority excludes automatic rows. A hole could hide an
+    # omitted row, so never renumber a partial snapshot into a different goal.
+    for priority, row in enumerate(rows):
+        if row['priority'] != priority:
+            raise ValueError(label.capitalize() + ' priority is not available: ' + row['name'])
+    return rows
+
+
+def _restore_priorities(old_mods, mods):
+    # Resolve checkpoint identities to current API spellings. Keep all newer
+    # rows after the checkpoint, in their current relative priority order.
+    current_order = [row['name'] for row in _mod_priorities(mods, 'mod')]
+    target_order = [mods[windows_name_key(row['name'])]['name']
+                    for row in _mod_priorities(old_mods, 'backup mod')]
+    target_order.extend(name for name in current_order if windows_name_key(name) not in old_mods)
+    return current_order, target_order
+
+
+def check_restore_reachability(before, current):
+    """Managed moves cannot reverse protected rows, including later additions."""
+    if sum(not _managed(row) for row in current['mods']) < 2:
+        return
+    _same_context(recovery_context(before), recovery_context(current))
+    old = _named(before['mods'], 'backup mod')
+    mods = _named(current['mods'], 'mod')
+    if not old.keys() <= mods.keys():
+        raise ValueError('Backup refers to removed mods; restore them first')
+    original, target = _restore_priorities(old, mods)
+    protected = {mod['name'] for mod in mods.values() if not _managed(mod)}
+    if [n for n in original if n in protected] != [n for n in target if n in protected]:
+        raise ValueError('Restoring this checkpoint would reorder protected mods')
+
+
+def _mod_moves(current, target, protected):
+    """Simulate Profile::setModPriority without issuing a protected setter."""
+    projected = current.copy()
+    moves = []
+    cursor = 0
+    for name in target:
+        # Insert immediately after the previous target. When we pass a
+        # protected row, intervening managed rows still need to move out.
+        # Their eventual removal shifts the protected row and its suffix.
+        if cursor < len(projected) and projected[cursor] == name:
+            cursor += 1
+            continue
+        source = projected.index(name)
+        if name in protected:
+            if source < cursor:
+                raise ValueError('Restoring this checkpoint would reorder protected mods: ' + name)
+            cursor = source + 1
+            continue
+        if source < cursor:
+            cursor -= 1  # MO2 takes the destination after removing the source.
+        projected.insert(cursor, projected.pop(source))
+        moves.append((name, cursor))
+        cursor += 1
+    if projected != target:
+        raise ValueError('The complete checkpoint order cannot be restored with managed moves')
+    return moves
+
+
 def root_plugin_files(mod, mods_root):
     """Read only a validated regular mod's top-level physical filenames.
 
     No recursion, archive loading, plugin parsing or external process is used.
     A link/junction at the root or among its children makes proof unavailable.
-    This function is called only for an authorized restore at execution time.
+    Use only for an authorized mod toggle or restore.
     """
     path = contained_path(mods_root, mod['name'])
     if _path_key(str(path)) != _path_key(mod['path']) or not path.is_dir():
         raise ValueError('Mod folder identity cannot be proved: ' + mod['name'])
     plugins = []
-    for entry in path.iterdir():
-        if entry.is_symlink() or (hasattr(entry, 'is_junction') and entry.is_junction()):
-            raise ValueError('Linked mod contents prevent safe recovery: ' + mod['name'])
-        if entry.suffix.casefold() in PLUGIN_SUFFIXES:
-            if not entry.is_file():
-                raise ValueError('Ambiguous plugin entry prevents safe recovery: ' + entry.name)
-            plugins.append(entry.name)
+    # Windows enumeration supplies the type and link flags. Avoid stat
+    # calls and Path allocations for every unrelated top-level entry.
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.is_symlink() or (hasattr(entry, 'is_junction') and entry.is_junction()):
+                raise ValueError('Linked mod contents prevent safe recovery: ' + mod['name'])
+            if entry.name[-4:].lower() in PLUGIN_SUFFIXES:
+                if not entry.is_file(follow_symlinks=False):
+                    raise ValueError('Ambiguous plugin entry prevents safe recovery: ' + entry.name)
+                plugins.append(entry.name)
     return tuple(plugins)
+
+
+def require_plugin_header(item):
+    if item.get('header_unknown'):
+        error = ValueError('MO2 could not confirm the plugin header. Check this file: ' + item['name'])
+        error.bridge_failure = {'reason': 'plugin_header_unknown'}
+        raise error
+
+
+def refuse_self_dependency(name):
+    error = ValueError('A master must load before its dependent. A plugin cannot be its own master: ' + name)
+    error.bridge_failure = {'reason': 'self_dependency'}
+    raise error
 
 
 def _plugin_fingerprint(plugins, *, headers_only=False):
     facts = []
     for item in (sorted(plugins.values(), key=lambda value: plugin_filename_key(value['name']))
                  if headers_only else _ordered(plugins, 'plugin')):
+        require_plugin_header(item)
         masters = item.get('masters')
         if not isinstance(masters, list) or any(not isinstance(n, str) or not n for n in masters):
             raise ValueError('Current plugin master information is unavailable: ' + item['name'])
@@ -192,11 +256,14 @@ def validate_plugin_state(plugins, order, states, primary_plugins, current_order
         if positions[name] != current_positions.get(name):
             raise ValueError('Primary game plugin anchors cannot be moved during recovery: ' + names[name]['name'])
     for name, item in names.items():
+        require_plugin_header(item)
         masters = item.get('masters')
         if not isinstance(masters, list) or any(not isinstance(n, str) or not n for n in masters):
             raise ValueError('Current plugin master information is unavailable: ' + item['name'])
         for master in masters:
             key = plugin_filename_key(master)
+            if key == name:
+                refuse_self_dependency(item['name'])
             if enabled[name] and (key not in names or not enabled[key]):
                 raise ValueError('Restore has a missing or disabled master: ' + item['name'] + ' -> ' + master)
             if key in positions and positions[key] >= positions[name]:
@@ -261,35 +328,30 @@ def build_restore_plan(before, current, primary_plugins, *, plugin_origins=None,
             raise ValueError('Mod kind changed since backup: ' + mod['name'])
         if _path_key(old['path']) != _path_key(mod['path']):
             raise ValueError('Mod folder changed since backup: ' + mod['name'])
-    managed = [item for item in _ordered(old_mods, 'backup mod') if _managed(item)]
+    protected = set()
     for mod in mods.values():
-        _managed(mod)
-        if _managed(mod):
+        if not _managed(mod):
+            protected.add(mod['name'])
+        else:
             # Reject an API mod object resolving outside its configured directory.
             # This is lexical identity; the actual changed-folder reader additionally
             # rejects linked roots/components through contained_path.
             expected = ntpath.join(context['mods'], mod['name'])
             if _path_key(mod['path']) != _path_key(expected):
                 raise ValueError('Mod path is outside its exact configured identity: ' + mod['name'])
-    model_order = [mod['name'] for mod in _ordered(mods, 'mod')]
-    moves = []
-    for old in managed:
-        name = mods[windows_name_key(old['name'])]['name']
-        priority = old['priority']
-        if not 0 <= priority < len(model_order):
-            raise ValueError('Backup mod priority is not available: ' + name)
-        if model_order.index(name) != priority:
-            moves.append((name, priority))
-            model_order.remove(name)
-            model_order.insert(priority, name)
-    target_active = {}
+    current_order, target_order = _restore_priorities(old_mods, mods)
+    moves = _mod_moves(current_order, target_order, protected)
+    targets = {}
+    for priority, name in enumerate(target_order):
+        key = windows_name_key(name)
+        mod = mods[key]
+        targets[key] = dict(mod, path=_path_key(mod['path']), priority=priority)
+        if name not in protected and not mod['separator']:
+            targets[key]['active'] = old_mods[key]['active'] if key in old_mods else False
     changed_states = []
     extra_disabled = []
     for key, mod in mods.items():
-        if not _managed(mod) or mod['separator']:
-            continue
-        desired = old_mods[key]['active'] if key in old_mods else False
-        target_active[mod['name']] = desired
+        desired = targets[key]['active']
         if desired != mod['active']:
             try:
                 files = (plugin_files(mod) if plugin_files is not None
@@ -317,11 +379,7 @@ def build_restore_plan(before, current, primary_plugins, *, plugin_origins=None,
     providers = _provider_evidence(plugins, plugin_origins) if moves else None
     return {'context': context, 'order': order, 'states': states,
             'mod_moves': moves, 'mod_states': changed_states,
-            'mod_order': model_order, 'target_mod_active': target_active,
-            'mod_identities': {key: {'path': _path_key(mod['path']),
-                                    'foreign': mod['foreign'], 'overwrite': mod['overwrite'],
-                                    'separator': mod['separator']}
-                               for key, mod in mods.items()},
+            'mod_order': target_order, 'target_mods': targets,
             'plugin_fingerprint': baseline_fingerprint,
             'plugin_headers': _plugin_fingerprint(plugins, headers_only=True),
             'provider_evidence': providers, 'primary_plugins': list(primary_plugins),
@@ -343,17 +401,18 @@ def revalidate_restore_plan(plan, current, *, plugin_origins=None, primary_plugi
     if recovery_context(current) != plan['context']:
         raise ValueError('Profile, root or instance changed during recovery')
     mods = _named(current.get('mods'), 'mod')
-    if set(mods) != set(plan['mod_identities']):
+    if set(mods) != set(plan['target_mods']):
         raise ValueError('Mod inventory changed during recovery')
     for key, mod in mods.items():
-        expected = plan['mod_identities'][key]
-        if any(mod.get(flag) != expected[flag] for flag in ('foreign', 'overwrite', 'separator')) or _path_key(mod['path']) != expected['path']:
+        expected = plan['target_mods'][key]
+        if (any(mod.get(flag) is not expected[flag] for flag in ('foreign', 'overwrite', 'separator'))
+                or _path_key(mod['path']) != expected['path']
+                or (mod['foreign'] and mod.get('display_name') != expected.get('display_name'))):
             raise ValueError('Mod identity changed during recovery: ' + mod['name'])
-    if [item['name'] for item in _ordered(mods, 'mod')] != plan['mod_order']:
-        raise ValueError('MO2 did not apply the planned complete mod order')
-    for name, active in plan['target_mod_active'].items():
-        if mods[windows_name_key(name)]['active'] != active:
-            raise ValueError('MO2 did not apply the planned mod enabled state: ' + name)
+        if mod['name'] != expected['name'] or mod['priority'] != expected['priority']:
+            raise ValueError('MO2 did not apply the planned complete mod order')
+        if mod['active'] != expected['active']:
+            raise ValueError('MO2 did not apply the planned mod enabled state: ' + mod['name'])
     plugins = _named(current.get('plugins'), 'plugin', key_for=plugin_filename_key)
     plugin_order = [item['name'] for item in _ordered(plugins, 'plugin')]
     if remaining_active is None:

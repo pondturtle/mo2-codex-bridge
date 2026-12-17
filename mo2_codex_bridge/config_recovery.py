@@ -8,8 +8,9 @@ import os
 import re
 from pathlib import Path
 
-from .common import atomic_write, contained_path, digest
-from .configuration_encoding import encode_configuration
+from .common import (MAX_BACKUP_SNAPSHOT_BYTES, atomic_write, contained_path, digest,
+                     recovery_pairs, validate_backup_snapshot)
+from .configuration_encoding import encode_configuration, is_skyrim_se
 
 LIMIT = 1024 * 1024
 SCHEMA = 2
@@ -54,33 +55,28 @@ def _identity(ops, descriptor):
         root = paths['overwrite']
     else:
         root = _absolute(ops.mod(descriptor['mod'], writable=True).absolutePath())
+    game = ops.o.managedGame().gameShortName()
+    if descriptor['scope'] == 'profile' and (
+            not is_skyrim_se(game) or _absolute(str(destination.parent)) != profile_path):
+        raise ValueError('Active game or profile changed during configuration lookup')
     identity = {'profile': ops.o.profileName(), 'profile_path': profile_path,
                 'paths': paths, 'root': root, 'destination': _absolute(str(destination)),
                 'bridge_data_path': _absolute(str(ops.data)),
-                'game': ops.o.managedGame().gameShortName().casefold()}
+                'game': game.casefold()}
     if not isinstance(identity['profile'], str) or not identity['profile']:
         raise ValueError('Recovery identity requires a profile name')
     return identity, destination
-
-
-def _pairs(items):
-    result = {}
-    for key, value in items:
-        if key in result:
-            raise ValueError('Recovery metadata contains duplicate keys')
-        result[key] = value
-    return result
 
 
 def _backup_file(folder, name):
     return contained_path(folder, name)
 
 
-def _read_json(folder, name, limit=16 * LIMIT):
+def _read_json(folder, name, limit=MAX_BACKUP_SNAPSHOT_BYTES):
     path = _backup_file(folder, name)
     if path.stat().st_size > limit:
         raise ValueError('Recovery metadata exceeds its size limit')
-    value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_pairs)
+    value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=recovery_pairs)
     if not isinstance(value, dict):
         raise ValueError('Recovery metadata must be an object')
     return value
@@ -89,12 +85,7 @@ def _read_json(folder, name, limit=16 * LIMIT):
 def _validate_snapshot(ops, folder, descriptor, identity):
     """Legacy proof uses original physical context, never profile/mod name alone."""
     snapshot = _read_json(folder, 'before.json')
-    revision = snapshot.get('revision')
-    unhashed = dict(snapshot)
-    unhashed.pop('revision', None)
-    if not isinstance(revision, str) or not _HASH.fullmatch(revision) or digest(
-            json.dumps(unhashed, sort_keys=True).encode()) != revision:
-        raise ValueError('Recovery snapshot integrity check failed')
+    validate_backup_snapshot(snapshot)
     if snapshot.get('profile') != identity['profile']:
         raise ValueError('The configuration backup belongs to another profile')
     if _recorded_path(snapshot.get('profile_path')) != identity['profile_path']:
@@ -130,9 +121,11 @@ def _validate_snapshot(ops, folder, descriptor, identity):
 
 
 def _state(path):
-    if not path.exists():
+    try:
+        info = path.stat()
+    except FileNotFoundError:
         return None
-    if not path.is_file() or path.stat().st_size > LIMIT:
+    if not path.is_file() or info.st_size > LIMIT:
         raise ValueError('Configuration must be a regular file no larger than 1 MiB')
     data = path.read_bytes()
     if len(data) > LIMIT:
@@ -263,13 +256,28 @@ def _guard(ops, descriptor, identity, path, expected):
         raise ValueError('Configuration file changed during the operation; newer work was preserved')
 
 
-def _apply(ops, backup, descriptor, identity, path, before, after, manifest, progress):
+def _apply(ops, params, backup, descriptor, identity, path, before, after, manifest, progress):
+    profile_ini = descriptor['scope'] == 'profile'
+    needs_refresh = not profile_ini and (before is None) != (after is None)
+
+    def authorize(*, final=True):
+        ops.check_write_policy()
+        if needs_refresh and final:
+            ops._check_passive_reload(baseline, proof)
+        # Policy and reload checks can see callbacks or concurrent editor
+        # saves. Make the physical target and bytes the final observation.
+        _guard(ops, descriptor, identity, path, before)
+
     progress['stage'] = 'verify-recovery'
     _verify_prepared(ops, backup, descriptor, identity, manifest, before)
     progress['stage'] = 'last-target-check'
-    _guard(ops, descriptor, identity, path, before)
     if before != after:
-        ops.check_write_policy()
+        if needs_refresh:
+            baseline = ops._routine_write_snapshot(params)
+            proof = ops._prepare_passive_reload(baseline)
+        # Publishing a new file gets its full second observation after fsync.
+        # Deletion goes directly to unlink and needs that observation here.
+        authorize(final=after is None)
         progress.update(stage='apply-target', changes_may_have_occurred=True)
         if after is None:
             path.unlink()
@@ -278,25 +286,35 @@ def _apply(ops, backup, descriptor, identity, path, before, after, manifest, pro
                 # Staging flush/fsync may take time: guard again immediately
                 # before replacement, including the preserved recovery payload.
                 _verify_prepared(ops, backup, descriptor, identity, manifest, before)
-                _guard(ops, descriptor, identity, path, before)
-                ops.check_write_policy()
-            atomic_write(path, after, before_replace=before_replace)
-        if (before is None) != (after is None):
+                authorize()
+            if before is None:
+                atomic_write(path, after, before_replace=before_replace, create_only=True)
+            else:
+                atomic_write(path, after, before_replace=before_replace)
+        # A profile INI is outside the mod tree. A native refresh can run
+        # profile initialization and recreate the file just removed.
+        if needs_refresh:
             progress['stage'] = 'refresh'
             ops.refresh()
+            ops._check_passive_reload(baseline, proof, completed=ops._routine_write_snapshot(params))
     progress['stage'] = 'verify-final-state'
     _guard(ops, descriptor, identity, path, after)
     progress['stage'] = 'complete'
 
 
-def _annotate(error, progress, backup, identity=None, descriptor=None):
+def _annotate(ops, error, progress, backup, identity=None, descriptor=None):
     details = {**progress, 'backup_id': Path(backup).name if backup is not None else None,
                'recovery_backup_path': str(backup) if backup is not None else None,
                'automatic_rollback_attempted': False}
     if identity is not None:
         details['target'] = identity['destination']
         try:
-            path = contained_path(identity['root'], descriptor['path'], text_only=True)
+            if descriptor['scope'] == 'profile':
+                current, path = _identity(ops, descriptor)
+                if current != identity:
+                    raise ValueError('Original profile configuration identity changed')
+            else:
+                path = contained_path(identity['root'], descriptor['path'], text_only=True)
             if _absolute(str(path)) != identity['destination']:
                 raise ValueError('Original recovery destination changed')
             details['observed'] = _summary(_state(path))
@@ -305,15 +323,22 @@ def _annotate(error, progress, backup, identity=None, descriptor=None):
     error.recovery_details = details
 
 
+def check_config_hash(params, path):
+    old = _state(path)
+    if params.get('expected_sha256') != (digest(old) if old is not None else None):
+        raise ValueError('Configuration file changed. Read it again before writing.')
+    return old
+
+
 def write_configuration(ops, params, backup):
     progress = {'stage': 'validate-request', 'changes_may_have_occurred': False}
     identity, descriptor = None, None
     try:
         descriptor = _descriptor(params)
+        if descriptor['scope'] == 'profile' and 'expected_sha256' not in params:
+            raise ValueError('Use the explicit expected_sha256 from read_config for a profile game INI')
         identity, path = _identity(ops, descriptor)
-        old = _state(path)
-        if params.get('expected_sha256') != (digest(old) if old is not None else None):
-            raise ValueError('Configuration file changed. Read it again before writing.')
+        old = check_config_hash(params, path)
         text = params['text']
         if not isinstance(text, str) or '\x00' in text:
             raise ValueError('Text must be a string without null characters')
@@ -324,10 +349,10 @@ def write_configuration(ops, params, backup):
             raise ValueError('Configuration file exceeds the 1 MiB limit')
         progress.update(stage='preserve-current', before=_summary(old), requested_after=_summary(new))
         manifest = _prepare(ops, backup, descriptor, identity, old, new)
-        _apply(ops, backup, descriptor, identity, path, old, new, manifest, progress)
+        _apply(ops, params, backup, descriptor, identity, path, old, new, manifest, progress)
         return {'path': str(path), 'sha256': digest(new), 'bytes': len(new), 'recovery_verified': True, **output_format}
     except Exception as error:
-        _annotate(error, progress, backup, identity, descriptor)
+        _annotate(ops, error, progress, backup, identity, descriptor)
         raise
 
 
@@ -355,10 +380,10 @@ def restore_configuration(ops, params, backup):
         progress.update(stage='preserve-current', before=_summary(current), requested_after=_summary(desired),
                         source_backup=source.name)
         inverse = _prepare(ops, backup, descriptor, identity, current, desired)
-        _apply(ops, backup, descriptor, identity, path, current, desired, inverse, progress)
+        _apply(ops, params, backup, descriptor, identity, path, current, desired, inverse, progress)
         return {'restored': str(path), 'source_backup': source.name,
                 'exists': desired is not None, 'sha256': digest(desired) if desired is not None else None,
                 'recovery_verified': True}
     except Exception as error:
-        _annotate(error, progress, backup, identity, descriptor)
+        _annotate(ops, error, progress, backup, identity, descriptor)
         raise

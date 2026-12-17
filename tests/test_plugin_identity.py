@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from mo2_codex_bridge import profile_usage
 from mo2_codex_bridge.plugin_identity import plugin_filename_key
 from test_operation_fixes import OperationFixture
 
@@ -68,20 +69,46 @@ class PluginIdentityTests(OperationFixture):
             setter.assert_not_called()
         self.assertEqual((self.root / 'profile/plugins.txt').read_bytes(), before)
 
-    def test_direct_enable_accepts_case_alias_while_preserving_other_plugin(self):
+    def _case_alias(self, encoding):
         self.registry['A'][SHARP_S] = {'masters': [], 'master': True, 'light': False}
         self.registry['A']['Child.esp']['masters'] = ['STRA\u00dfE.ESM']
         self.refresh()
-        self.organizer.pl.active.remove('Child.esp')
-        self.organizer.pl.refresh_indexes()
-        self.organizer.pl.write_files()
+        plugins = self.organizer.pl
+        plugins.active.remove('Child.esp')
+        plugins.refresh_indexes()
+
+        # Model the same system encoding on the native writer and bridge.
+        def write_files():
+            lines = [('' if n not in plugins.active else '*') + n for n in plugins.order if n != 'Master.esm']
+            (plugins.profile / 'plugins.txt').write_bytes(('\r\n'.join(lines) + '\r\n').encode(encoding))
+            (plugins.profile / 'loadorder.txt').write_bytes(('\r\n'.join(plugins.order) + '\r\n').encode())
+
+        self.enterContext(patch.object(profile_usage, '_SYSTEM_ENCODING', encoding))
+        self.enterContext(patch.object(plugins, 'write_files', write_files))
+        write_files()
+
+    def test_direct_enable_accepts_case_alias_while_preserving_other_plugin(self):
+        self._case_alias('utf-8')
         result = self.change('set_plugin_active', plugin='Child.esp', active=True)
         self.assertTrue(result['persisted'])
         self.assertEqual(self.organizer.pl.active, {'Master.esm', 'Child.esp', STRASSE, SHARP_S})
         self.assertEqual(self.ops.dispatch('diagnostics', {})['problems'], [])
 
+    def test_direct_enable_stops_before_changing_an_active_legacy_code_page_master(self):
+        self._case_alias('cp1250')
+        before = (self.root / 'profile/plugins.txt').read_bytes()
+        with patch.object(self.organizer.pl, 'setState') as setter:
+            with self.assertRaises(ValueError) as failed:
+                self.change('set_plugin_active', plugin='Child.esp', active=True)
+            self.assertEqual(failed.exception.bridge_failure['reason'], 'plugin_name_reload_unsafe')
+            self.assertEqual(failed.exception.bridge_failure['plugin'], SHARP_S)
+            setter.assert_not_called()
+        self.assertEqual(self.organizer.pl.commit_calls, [])
+        self.assertEqual((self.root / 'profile/plugins.txt').read_bytes(), before)
+
     def test_prospective_install_does_not_activate_with_false_master_alias(self):
         self.new_specs = {'Added.esp': {'masters': [SHARP_S], 'master': False, 'light': False}}
+        self.write_fixture_archive()
         self.registry['A']['Child.esp']['masters'] = ['Master.esm']
         self.refresh()
         self.organizer.pl.write_files()

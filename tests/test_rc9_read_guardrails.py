@@ -17,7 +17,7 @@ class QuickInstallTests(unittest.TestCase):
         name = self.owner.active_job['params']['name']
         combo = qt.Combo('nameCombo', (name, 'Neighbor'))
         ok, cancel = qt.Button('okBtn'), qt.Button('cancelBtn')
-        self.dialog.children = [combo, ok, cancel]
+        self.dialog.populate([combo, ok, cancel])
         return combo, ok, cancel
 
     def test_explicit_quick_install_checks_current_destination_and_preserves_cancel(self):
@@ -71,7 +71,6 @@ class QuickInstallTests(unittest.TestCase):
 
     def test_stale_dialog_is_distinct_from_current_unapproved_name(self):
         combo, button, _ = self.quick()
-        button._name = 'nextBtn'
         stale = self.request(button)
         combo.index = 1
         with self.assertRaises(ValueError) as changed:
@@ -86,6 +85,7 @@ class QuickInstallTests(unittest.TestCase):
         for scenario in ('absent', 'hidden', 'duplicate', 'missing_approval'):
             with self.subTest(scenario=scenario):
                 combo, ok, _ = self.quick()
+                request = self.request(ok)
                 if scenario == 'absent':
                     self.dialog.children.remove(combo)
                 elif scenario == 'hidden':
@@ -95,7 +95,7 @@ class QuickInstallTests(unittest.TestCase):
                 else:
                     del self.owner.active_job['params']['name']
                 with self.assertRaises(ValueError):
-                    qt.dialogs.choose(self.owner, self.request(ok))
+                    qt.dialogs.choose(self.owner, request)
                 qt.dialogs.accept_quick_install(self.owner)
                 self.assertEqual(ok.clicks, 0)
 
@@ -123,9 +123,14 @@ class QuickInstallTests(unittest.TestCase):
 
     def test_unrelated_installer_with_same_button_name_still_works(self):
         ok = qt.Button('okBtn')
-        self.dialog.children = [ok]
-        qt.dialogs.choose(self.owner, self.request(ok))
-        self.assertEqual(ok.clicks, 1)
+        self.dialog.populate([ok])
+        # An okBtn on a FOMOD has no supported role.
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            qt.dialogs.choose(self.owner, self.request(ok))
+        self.assertEqual(ok.clicks, 0)
+        native = self.dialog.findChild(qt.Button, 'nextBtn')
+        qt.dialogs.choose(self.owner, self.request(native))
+        self.assertEqual(native.clicks, 1)
 
 
 class SyntheticState(Enum):

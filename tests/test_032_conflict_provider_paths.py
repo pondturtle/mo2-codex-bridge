@@ -52,7 +52,7 @@ class ConflictProviderPathTests(unittest.TestCase):
                 self.assertIsNone(report['winning_physical_path'])
                 self.assertIn('linked', report['reason'])
 
-    def test_actual_overwrite_winner_and_missing_archive_member_keep_normal_reports(self):
+    def test_actual_overwrite_winner_and_missing_member_without_archive_evidence(self):
         overwrite = Path(self.organizer.overwritePath())
         overwrite.joinpath(self.relative).parent.mkdir()
         overwrite.joinpath(self.relative).write_bytes(b'actual overwrite')
@@ -61,10 +61,13 @@ class ConflictProviderPathTests(unittest.TestCase):
         self.assertEqual(overwritten['current_winner'], 'Overwrite')
         self.assertEqual(Path(overwritten['winning_physical_path']), overwrite / self.relative)
 
-        # A virtual archive member can have an indexed path without a loose file.
+        # A stale origin and a virtual archive member can have the same indexed path.
         self.index(['B'], self.mod_folder)
         self.assertFalse((self.mod_folder / self.relative).exists())
-        self.assertEqual(self.report()['current_winner'], 'B')
+        missing = self.report()
+        self.assertIsNone(missing['current_winner'])
+        self.assertIsNone(missing['winning_physical_path'])
+        self.assertEqual(missing['winner_evidence'], 'unknown')
 
     def test_unsafe_relative_path_is_refused_before_calling_mo2(self):
         with patch.object(self.organizer, 'getFileOrigins', side_effect=AssertionError('MO2 was queried')):

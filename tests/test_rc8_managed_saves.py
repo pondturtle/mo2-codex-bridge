@@ -72,11 +72,11 @@ class ManagedSaves(fixtures.OperationFixture):
     def test_disputed_intermediate_update_preserves_previous_provider(self):
         self.disputed(self.update, lambda: self.ops.is_active('Replacement'))
         self.assertTrue(self.ops.is_active('B'))
-        self.assertEqual(len(self.pl.commit_calls), 1)
+        self.assertEqual(len(self.pl.commit_calls), 0)  # Disabled staging reused the exact native pair.
 
     def test_disputed_final_update_leaves_partial_receipt(self):
         self.disputed(self.update, lambda: not self.ops.is_active('B'))
-        self.assertEqual(len(self.pl.commit_calls), 2)
+        self.assertEqual(len(self.pl.commit_calls), 1)  # Disabled staging reused the exact native pair.
 
     def test_resumed_update_does_not_replace_later_saved_choice(self):
         self.store = JobStore(self.ops.data)
@@ -103,6 +103,8 @@ class ManagedSaves(fixtures.OperationFixture):
         self.assertEqual(self.pl.commit_calls, [])
 
     def test_conflicting_order_in_both_lists_at_last_callback_is_preserved(self):
+        # Exercise the actual save callback, not the exact-ASCII reuse path.
+        self.plugins.write_bytes(b'# \xe9\r\n' + self.plugins.read_bytes())
         commit = PluginPersistence.commit
         def intercept(owner, order, active, **kwargs):
             callback = kwargs['before_write']
@@ -174,6 +176,10 @@ class ManagedSaves(fixtures.OperationFixture):
 class FreshInstallReceipts(fixtures.OperationFixture):
     def after_save(self, old, new, *, active=False):
         modlist = self.root / 'profile/modlist.txt'
+        # Force the real save path even for a disabled stage. The fast path
+        # only accepts exact ASCII lists and emits no save callback.
+        path = self.root / 'profile/plugins.txt'
+        path.write_bytes(b'# \xe9\r\n' + path.read_bytes())
         save = self.organizer.pl.write_files
         observed = []
         def save_then_edit():

@@ -1,7 +1,7 @@
 """Read the MO2 2.5.2 live and saved plugin-order lock evidence."""
 from pathlib import Path
 
-from .plugin_identity import plugin_filename_key, windows_name_key
+from .plugin_identity import plugin_filename_key
 from .profile_usage import MAX_MODLIST_BYTES, _read_saved, _safe_stat
 
 
@@ -66,7 +66,7 @@ def _live_locked_names(window, native_names):
     if (not isinstance(model, QAbstractItemModel) or model.metaObject().className() != 'PluginList'
             or model.rowCount() != len(native_names) or model.columnCount() != 4):
         raise RuntimeError('The MO2 plugin source model could not be verified')
-    # v2.5.2 pluginlist.cpp 1081–1101,1356–1376. Read the source view,
+    # v2.5.2 pluginlist.cpp 1164–1185,1458–1479. Read the source view,
     # including rows hidden by a filter and locks still pending a disk save.
     for row, name in enumerate(native_names):
         name_index = model.index(row, 0)
@@ -94,26 +94,30 @@ def _observe(ops, current):
     if current['mo2_version'] != '2.5.2':
         return {}, ['unsupported_mo2_version']
     try:
-        saved = saved_locked_positions(current['profile_path'])
-    except _EVIDENCE_ERRORS:
-        issues.append('saved_locks_unavailable')
-    try:
         native = list(ops.o.pluginList().pluginNames())
         if len(indexed) != len(names) or len(native) != len(names) or set(native) != set(names):
             raise ValueError('Plugin identities changed')
         live = set(map(plugin_filename_key, live_locked_names(ops.plugin_window, native)))
     except _EVIDENCE_ERRORS:
         issues.append('live_locks_unavailable')
+    try:
+        saved = saved_locked_positions(current['profile_path'])
+    except _EVIDENCE_ERRORS:
+        issues.append('saved_locks_unavailable')
     if (ops.o.profileName(), ops.o.profilePath()) != (current['profile'], current['profile_path']):
         issues.append('profile_changed')
     if not (saved or live):
         return {}, issues
     if any(type(r['active']) is not bool or r.get('activation_unknown') for r in rows):
         issues.append('plugin_activation_unverified')
-    active = [r for r in rows if r['active']]
-    observed = {plugin_filename_key(r['name']): (i, r['load_order']) for i, r in enumerate(active)}
+    targets = live | saved.keys()
+    observed = {}
+    for i, r in enumerate(row for row in rows if row['active']):
+        key = plugin_filename_key(r['name'])
+        if key in targets:
+            observed[key] = i, r['load_order']
     locks = {}
-    for key in sorted(live | saved.keys()):
+    for key in sorted(targets):
         position, actual = observed.get(key, (None, None))
         agrees = (type(actual) is int and actual >= 0 and actual == position == saved.get(key, actual))
         locks[key] = {'plugin': indexed.get(key, key), 'saved_index': saved.get(key),
@@ -130,14 +134,34 @@ def _refuse(unverified, message):
     raise error
 
 
-def verified_locks(ops, current):
-    """Return a short-lived proof for this observation, never across waits."""
-    if current['mo2_version'] != '2.5.2':
-        return {}
-    locks, issues = _observe(ops, current)
+def require_lock_support(current):
+    # The source model role, index semantics and native save behavior are
+    # specific to this version. Never turn unknown evidence into zero locks.
+    if current.get('mo2_version') != '2.5.2':
+        _refuse(True, 'MO2 plugin-order locks could not be verified: unsupported_mo2_version')
+
+
+class _LockProof(dict):
+    """Hold only lock positions and provenance for this operation."""
+    def __init__(self, rows):
+        super().__init__((k, row['active_index']) for k, row in rows.items())
+        self.saved = frozenset(k for k, row in rows.items() if row['saved_index'] is not None)
+
+
+def verified_locks(ops, current, *plans):
+    """Prove native positions and any intermediate and final projections."""
+    require_lock_support(current)
+    rows, issues = _observe(ops, current)
     if issues:
         _refuse(True, 'MO2 plugin-order locks could not be verified: ' + ', '.join(issues))
-    return {k: row['active_index'] for k, row in locks.items()}
+    locks = _LockProof(rows)
+    if locks and any(_affected(locks, names, flags) for names, flags in plans):
+        _refuse(False, 'This change could disable or shift a locked plugin in MO2')
+    # PluginList::saveTo writes lockedorder.txt from the live map. Even an
+    # unrelated toggle could silently discard a saved-only lock.
+    if any(not row['live_lock'] for row in rows.values()):
+        _refuse(True, 'A saved plugin-order lock is absent from the live model. Reconcile it in MO2 first.')
+    return locks
 
 
 def _affected(locks, order, states):
@@ -160,13 +184,10 @@ def _affected(locks, order, states):
 
 
 def check_lock_plan(ops, current, order, states, *additional):
-    locks = verified_locks(ops, current)
-    if locks and any(_affected(locks, names, flags) for names, flags in ((order, states), *additional)):
-        _refuse(False, 'This change could disable or shift a locked plugin in MO2')
-    return locks
+    return verified_locks(ops, current, (order, states), *additional)
 
 
-def _view(ops, known=None):
+def _view(ops, known=None, *, retained=None):
     # No mod inventory, downloads or archive reads are needed for plugin locks.
     o = ops.o
     profile, path = known[0] if known else (o.profileName(), o.profilePath())
@@ -178,8 +199,11 @@ def _view(ops, known=None):
         state = pl.state(n)
         return True if state == ops.m.PluginState.ACTIVE else False if state == ops.m.PluginState.INACTIVE else None
 
-    rows = [{'name': n, 'active': active(n),
-             'priority': pl.priority(n), 'load_order': pl.loadOrder(n)}
+    # A retained proof needs derived indices only for its locked rows.
+    # An unexpected lock has no index proof and fails _observe. All rows
+    # still contribute current priority and activation to the projection.
+    rows = [{'name': n, 'active': active(n), 'priority': pl.priority(n),
+             'load_order': pl.loadOrder(n) if retained is None or plugin_filename_key(n) in retained else None}
             for n in (known[1] if known else pl.pluginNames())]
     rows.sort(key=lambda r: r['priority'])
     return {'profile': profile, 'profile_path': path, 'mo2_version': version, 'plugins': rows}
@@ -220,42 +244,64 @@ def deactivation_impact(ops, plugin, profile, names, active):
         return {'status': 'unverified', 'issues': ['plugin_state_unavailable']}
 
 
-def verify_retained_locks(ops, locks, *, now=None):
-    if not locks:
+def _check_restore_transition(transition, *, native=None, rows=None):
+    # Reuse the identities or the full rows gathered for the lock check.
+    # No extra pluginNames, sorting, index lookups or filesystem reads.
+    order, expected = transition
+    if rows is None:
+        names, pl, state = native
+        if len(names) != len(order) or set(names) != expected.keys():
+            raise RuntimeError('Plugin inventory changed between restore setters')
+    elif len(rows) != len(order):
+        raise RuntimeError('Plugin inventory changed between restore setters')
+    for index, name in enumerate(order):
+        if rows is None:
+            position = pl.priority(name)
+            matches = pl.state(name) == (state.ACTIVE if expected[name] else state.INACTIVE)
+        else:
+            row = rows[index]
+            position = row['priority'] if row['name'] == name else None
+            matches = row['active'] is expected[name]
+        if type(position) is not int or position != index:
+            raise RuntimeError('Plugin priority changed between restore setters: ' + name)
+        if not matches:
+            raise RuntimeError('Plugin activation changed or unavailable between restore setters: ' + name)
+
+
+def verify_retained_locks(ops, locks, *, now=None, allow_new=False, transition=None):
+    """An empty initial proof still needs verification. None means no plan."""
+    if locks is None:
         return
     if now is None:
-        now = verified_locks(ops, _view(ops))
-    if any(now.get(k) != i for k, i in locks.items()):
+        if not locks:
+            # There are no positions to reconstruct. Inspect source icons
+            # and disk without reading every plugin state, priority or index.
+            try:
+                o = ops.o
+                profile = o.profileName(), o.profilePath()
+                if o.appVersion().displayString() != '2.5.2':
+                    raise ValueError('Unsupported native version')
+                pl = o.pluginList()
+                names = list(pl.pluginNames())
+                added = live_locked_names(ops.plugin_window, names) or saved_locks_present(profile[1])
+                if (o.profileName(), o.profilePath()) != profile:
+                    raise ValueError('Profile changed')
+            except _EVIDENCE_ERRORS:
+                _refuse(True, 'MO2 plugin-order locks could not be verified during the operation.')
+            if added:
+                _refuse(False, 'New MO2 plugin-order locks appeared during the operation. Inspect them before retrying.')
+            if transition is not None:
+                _check_restore_transition(transition, native=(names, pl, ops.m.PluginState))
+            return
+        view = _view(ops, retained=None if allow_new else locks)
+        now = verified_locks(ops, view)
+        if transition is not None:
+            _check_restore_transition(transition, rows=view['plugins'])
+    # Only a new, explicitly checked projection can admit fresh live locks.
+    # A pending live lock may reach disk, but a saved row cannot disappear.
+    if ((not allow_new and len(now) != len(locks)) or any(now.get(k) != i for k, i in locks.items())
+            or not getattr(locks, 'saved', frozenset()).issubset(getattr(now, 'saved', frozenset()))):
         _refuse(True, 'MO2 locks changed during the operation. Inspect the saved state before retrying.')
-
-
-def check_mod_toggle(ops, current, name, enable):
-    locks = verified_locks(ops, current)
-    if not locks:
-        return {}
-    # Mod priority is not plugin priority. Prove an activation against the
-    # actual headers. An alternative provider can change native ordering.
-    from .prospective_plugins import read_headers, plan_activation
-    headers = read_headers(ops, name, preview=True)
-    if enable and headers:
-        plan = plan_activation(ops, current, current, name, headers)
-        states = {k: item['active'] for k, item in plan['expected'].items()}
-        if _affected(locks, plan['order'], states):
-            _refuse(False, 'Activating this mod could shift a locked plugin')
-    if not enable:
-        source = windows_name_key(name)
-        last = max(locks.values())
-        for row in current['plugins']:
-            if not row['active']:
-                continue
-            plugin = row['name']
-            winner = row['origin'] and windows_name_key(row['origin']) == source
-            if winner or plugin_filename_key(plugin) in headers:
-                if row['load_order'] <= last:
-                    _refuse(False, 'Cannot prove that disabling this provider preserves the locked indexes')
-                # A fallback ESP with the same name can be a master and load earlier.
-                origins = ops.o.getFileOrigins(plugin)
-                if (not winner or not isinstance(origins, (list, tuple)) or len(origins) != 1
-                        or not origins[0] or windows_name_key(origins[0]) != source):
-                    _refuse(True, 'Cannot verify the order with alternative plugin providers')
-    return locks
+    # A formerly pending lock reaching disk is now durable evidence too.
+    if isinstance(locks, _LockProof) and not allow_new:
+        locks.saved = getattr(now, 'saved', locks.saved)

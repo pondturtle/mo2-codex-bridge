@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_bridge
-from mo2_codex_bridge.common import snapshot_for_backup, write_backup_snapshot
+from mo2_codex_bridge.common import atomic_write, encode_backup_snapshot, snapshot_for_backup
 from mo2_codex_bridge import operations, plugin_order_locks
 from mo2_codex_bridge.plugin_order_locks import saved_locked_positions
 
@@ -34,7 +34,7 @@ class RestoreLockTests(unittest.TestCase):
     def checkpoint(self):
         folder = self.ops.data / 'backups/restore-fixture'
         folder.mkdir(parents=True)
-        write_backup_snapshot(folder / 'before.json', snapshot_for_backup(self.ops.snapshot()))
+        atomic_write(folder / 'before.json', encode_backup_snapshot(snapshot_for_backup(self.ops.snapshot())))
         return folder.name
 
     def saved(self):

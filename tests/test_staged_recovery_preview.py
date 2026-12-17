@@ -37,7 +37,7 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         self.setUp_bridge()
         self.store = JobStore(self.ops.data)
         self.ops.recovery_job = self.store.get
-        self.before = self.ops.snapshot()
+        self.before = {**self.ops.snapshot(), 'bridge_version': '0.3.0'}  # Schema 1 fixture.
         self.before['revision'] = legacy_snapshot_revision(self.before)
         self.job = {'job_id': _JOB, 'status': 'running', 'action': _UPDATE, 'params': {}}
         self.store.reserve(self.job, mutation=True)
@@ -95,7 +95,9 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         selected = {'tick', 'before_run', 'finished_run'}
         methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in selected]
         cls = ast.ClassDef(name='LaunchFixture', bases=[], keywords=[], body=methods, decorator_list=[])
-        module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
+        refresh_rules, = [node for node in tree.body if isinstance(node, ast.Assign)
+                          and any(isinstance(t, ast.Name) and t.id == '_REFRESH_INDEPENDENT' for t in node.targets)]
+        module = ast.fix_missing_locations(ast.Module(body=[refresh_rules, cls], type_ignores=[]))
         ns = {'Event': Event, 'time': time, 'WRITE_ACTIONS': WRITE_ACTIONS,
               'dialogs': SimpleNamespace(accept_quick_install=lambda _: None),
               'QApplication': SimpleNamespace(activeModalWidget=lambda: None)}
@@ -105,6 +107,9 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         owner.jobs = {}
         owner.pending = Queue()
         owner.busy = False
+        owner.stopping = False
+        owner.refreshes = []
+        owner.wait_for_native_idle = lambda: owner.refreshes.append(owner._tool_refresh)
         owner.active_staged_inspection = None
         owner.isActive = lambda: True
         owner.disable_epoch = 0
@@ -190,7 +195,12 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         self.assertEqual(phases, ['checking-staged-receipt', 'verifying-staged-payload'])
 
         cancelled_worker = verifier._future
+        refresh = owner._tool_refresh
+        self.assertIsNotNone(refresh)
+        self.assertFalse(owner.refreshes)
         retry = self.submit_fixture(owner, **result['next_read_only_check']['params'])
+        self.assertEqual(owner.refreshes, [refresh])
+        self.assertIsNone(owner._tool_refresh)
         self.assertEqual(retry['status'], 'deferred')
         self.assertEqual(retry['reason'], 'staged_verification_worker_stopping')
         self.assertEqual(retry['next_read_only_check'], result['next_read_only_check'])
@@ -202,6 +212,7 @@ class StagedRecoveryPreviewTests(unittest.TestCase):
         phases.clear()
         retried = self.submit_fixture(owner, **result['next_read_only_check']['params'])
         self.assertEqual(retried['status'], 'verified_stage')
+        self.assertEqual(owner.refreshes, [refresh])
         self.assertEqual(phases, ['checking-staged-receipt', 'verifying-staged-payload',
                                   'rechecking-staged-evidence'])
         self.assertEqual(self.ops.snapshot(), snapshot_before)

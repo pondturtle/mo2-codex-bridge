@@ -3,7 +3,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_bridge
 from mo2_codex_bridge.mod_persistence import ModListPersistence
@@ -16,6 +16,8 @@ class OrderRestoreSequenceTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix='sequence-', dir=self.fixture_parent)
         self.root = Path(self.temporary.name)
         self.organizer = test_bridge.Organizer(self.root)
+        self.enterContext(patch('mo2_codex_bridge.plugin_order_locks._live_locked_names',
+                                side_effect=lambda w, names: iter(())))
         self.ops = test_bridge.Operations(self.organizer, types.SimpleNamespace(
             ModState=test_bridge.ModState, PluginState=test_bridge.PluginState, GuessedString=str),
             self.root/'data', lambda:None, wait_until=lambda check,timeout:check())

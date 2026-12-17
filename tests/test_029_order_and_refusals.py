@@ -94,8 +94,10 @@ class OrderAndRefusalTests(unittest.TestCase):
     def test_native_extension_fact_does_not_infer_status_from_filename(self):
         order = ['Master.esm', 'Unclassified.esl', 'Anchor.esp']
         self.set_plugins(order, inactive=('Unclassified.esl',))
-        result = self.change('set_plugin_order', plugins=['Master.esm', 'Anchor.esp', 'Unclassified.esl'])
-        self.assertTrue(result['persisted'])
+        # Neither an ordinary plugin nor a master can be inferred when
+        # MO2 reports a contradictory extension, even on an inactive row.
+        self.assert_preflight('set_plugin_order', 'plugin_header_unknown', 'header.*Unclassified.esl',
+                              plugins=['Master.esm', 'Anchor.esp', 'Unclassified.esl'])
 
     def test_native_dependency_can_keep_a_regular_esp_between_masters(self):
         order = ['Master.esm', 'Required.esp', 'Flagged.esp', 'Anchor.esp', 'Other.esp']

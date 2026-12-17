@@ -30,7 +30,7 @@ class RecoveryListingTests(unittest.TestCase):
     add_backup = fixtures.RecoveryHistoryTests.add_backup
 
     def history(self, **params):
-        self.ops.recovery_job = JobStore(self.root).get
+        self.ops.recovery_job = JobStore(self.root).cached_for_recovery
         return recovery_history.search_recovery_history(self.ops, params, listings=self.listings)
 
     def follow(self, page):

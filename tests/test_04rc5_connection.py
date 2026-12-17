@@ -145,8 +145,8 @@ class ConnectionTests(unittest.TestCase):
         modal.setUp()
         self.addCleanup(modal.tearDown)
         modal.owner.connection_allows_write = self.owner.connection_allows_write
-        button = qt.Button('next')
-        modal.dialog.children = [button]
+        button = qt.Button('nextBtn')
+        modal.dialog.populate([button])
         request = modal.request(button)
         original = qt.dialogs.state
         def read(owner):

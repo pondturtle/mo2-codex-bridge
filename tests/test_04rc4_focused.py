@@ -82,6 +82,7 @@ class FocusedConfigurationTests(unittest.TestCase):
                 self.assertNotIn('next_read_only_check', end)
 
     def test_profile_and_overwrite_continuations_keep_scope(self):
+        self.organizer.add_profile_inis()
         for scope, name in [('profile', 'Skyrim.ini'), ('overwrite', 'config.ini')]:
             (self.root / scope / name).write_bytes(b'old\nnext\n')
             page = inspect(self.ops, 'read_config', {'scope': scope, 'path': name, 'line_count': 1})

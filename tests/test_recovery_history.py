@@ -23,7 +23,7 @@ class RecoveryHistoryTests(unittest.TestCase):
         self.backups = self.root / 'backups'
         self.backups.mkdir()
         self.jobs = JobStore(self.root)
-        self.ops = SimpleNamespace(data=self.root, recovery_job=self.jobs.get)
+        self.ops = SimpleNamespace(data=self.root, recovery_job=self.jobs.cached_for_recovery)
         self.sequence = 0
 
     def add_backup(self, *, status='unknown', original='Artifact', replacement='Artifact Update',
@@ -38,7 +38,7 @@ class RecoveryHistoryTests(unittest.TestCase):
         old = {'name': original, 'path': str(Path(root) / original), 'active': True, 'priority': 0}
         new = {'name': replacement, 'path': str(Path(root) / replacement), 'active': False, 'priority': 1}
         before = {
-            'profile': profile, 'paths': {'mods': root},
+            'bridge_version': '0.3.0', 'profile': profile, 'paths': {'mods': root},
             'mods': [{**old, 'foreign': False, 'overwrite': False, 'separator': False}],
         }
         before['revision'] = digest(json.dumps(before, sort_keys=True).encode())
@@ -63,7 +63,7 @@ class RecoveryHistoryTests(unittest.TestCase):
         return backup, job_id
 
     def history(self, **params):
-        self.ops.recovery_job = JobStore(self.root).get
+        self.ops.recovery_job = JobStore(self.root).cached_for_recovery
         return recovery_history.search_recovery_history(self.ops, params)
 
     def test_exact_case_insensitive_mod_and_profile_and_newest_first(self):
@@ -248,7 +248,7 @@ class RecoveryHistoryUpdateTests(fixtures.OperationFixture):
               self.assertRaises(AbruptExit)):
             self.ops.dispatch('update_archive', params)
         after = self.ops.snapshot()
-        self.ops.recovery_job = JobStore(self.ops.data).get
+        self.ops.recovery_job = JobStore(self.ops.data).cached_for_recovery
         history = recovery_history.search_recovery_history(self.ops, {'mod': 'replacement'})
         row, = history['history']
         self.assertEqual(row['job_id'], 'normal-update')

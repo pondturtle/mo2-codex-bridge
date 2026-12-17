@@ -109,9 +109,10 @@ class PriorityRefreshTests(unittest.TestCase):
     def test_permission_revocation_while_waiting_does_not_refresh(self):
         granted = True
 
-        def wait_for_idle():
+        def wait_for_idle(*, wait=True):
             nonlocal granted
-            granted = False
+            if wait:
+                granted = False
 
         def write_policy():
             if not granted:
@@ -130,7 +131,7 @@ class PriorityRefreshTests(unittest.TestCase):
     def test_saved_plugin_changed_while_waiting_refuses_refresh(self):
         plugins = self.root / 'profile' / 'plugins.txt'
         conflicting = b'# MO2\nChild.esp\n'
-        self.ops.wait_for_native_idle = lambda: plugins.write_bytes(conflicting)
+        self.ops.wait_for_native_idle = lambda *, wait=True: wait and plugins.write_bytes(conflicting)
         with self.assertRaisesRegex(RuntimeError, 'Saved profile changed before the priority refresh'):
             self.priority()
         self.ops.refresh.assert_not_called()
@@ -138,7 +139,7 @@ class PriorityRefreshTests(unittest.TestCase):
         self.assert_conflicts_unverified()
 
     def test_profile_changed_while_waiting_refuses_refresh(self):
-        self.ops.wait_for_native_idle = lambda: setattr(self.organizer, 'profileName', lambda: 'Other')
+        self.ops.wait_for_native_idle = lambda *, wait=True: wait and setattr(self.organizer, 'profileName', lambda: 'Other')
         with self.assertRaisesRegex(RuntimeError, 'profile or instance changed'):
             self.priority()
         self.ops.refresh.assert_not_called()

@@ -14,7 +14,7 @@ class RoutinePluginBudgetTests(unittest.TestCase):
     def populate(self, full_count, *, child_active=False):
         pl = self.organizer.pl
         fillers = [f'Full{n:03}.esp' for n in range(full_count - 1 - int(child_active))]
-        pl.order = ['Master.esm', 'Child.esp', *fillers, 'Reserve.esp', 'Flagged.esp', 'ByExtension.ESL']
+        pl.order = ['Master.esm', 'ByExtension.ESL', 'Child.esp', *fillers, 'Reserve.esp', 'Flagged.esp']
         pl.active = {'Master.esm', *fillers}
         if child_active:
             pl.active.add('Child.esp')
@@ -142,7 +142,7 @@ class RoutinePluginBudgetTests(unittest.TestCase):
         backup = self.checkpoint()
         pl.active.remove('Flagged.esp')
         # Force a real reordering before the simulated header change.
-        pl.order[1], pl.order[2] = pl.order[2], pl.order[1]
+        pl.order[2], pl.order[3] = pl.order[3], pl.order[2]
         self.save_fixture_plugins()
         set_order = pl.setLoadOrder
 

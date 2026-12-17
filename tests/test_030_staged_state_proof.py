@@ -8,7 +8,7 @@ import test_028_resume_claim as expiry
 import test_operation_fixes as fixtures
 import test_staged_update_resume as resume_fixtures
 from mo2_codex_bridge import operations, staged_resume
-from mo2_codex_bridge.common import legacy_snapshot_revision, write_backup_snapshot, write_json
+from mo2_codex_bridge.common import atomic_write, digest, legacy_snapshot_revision, write_json
 from mo2_codex_bridge.job_store import JobStore
 from mo2_codex_bridge.staged_recovery import RESUME_CLAIM, RESUME_JOURNAL, stage_state_digest
 
@@ -118,10 +118,10 @@ class StagedStateProofTests(fixtures.OperationFixture):
 
     def test_notice_after_initial_backup_write_cannot_break_checkpoint_link(self):
         def write_before_notice(path, value):
-            write_backup_snapshot(path, value)
+            atomic_write(path, value)
             self.metadata('A', '2.0')
 
-        with patch.object(operations, 'write_backup_snapshot', side_effect=write_before_notice):
+        with patch.object(operations, 'atomic_write', side_effect=write_before_notice):
             approved = self.interrupted_stage()
         self.assertEqual(approved['status'], 'verified_stage')
         before = json.loads((self.original_backup / 'before.json').read_bytes())
@@ -203,6 +203,8 @@ class StagedStateProofTests(fixtures.OperationFixture):
         journal['verified_revision'] = legacy_snapshot_revision(current)
         write_json(path, journal)
         legacy = path.read_bytes()
+        # Emulate an intact confirmation for the historical state digest.
+        (path.parent / 'staged-update.sha256').write_bytes(digest(legacy).encode('ascii'))
         self.assertEqual(self.preview()['status'], 'verified_stage')
         with patch.object(self.organizer.ml.mods['A'], 'newestVersion',
                           return_value=SimpleNamespace(displayString=lambda: '2.0')):

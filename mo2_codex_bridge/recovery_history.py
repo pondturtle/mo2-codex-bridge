@@ -9,21 +9,22 @@ import os
 import secrets
 from time import monotonic
 
-from .common import contained_path, safe_existing_name
+from .common import contained_path, digest, safe_existing_name
 from .conflict_scan import _TreeWatch
-from .job_store import _BACKUP_ID, _unique_pairs
-from .nexus_archive import _directory_signature, _root, _stable_read
+from .job_store import _BACKUP_ID
+from .nexus_archive import _directory_signature, _root
 from .nexus_file_identity import open_windows_file, supports_archive_hash_reuse
 from .order_recovery import _path_key, validate_backup_snapshot
 from .plugin_identity import windows_name_key
 from .staged_recovery import (
-    _ACTION, _DOCUMENTS, _JOB_ID, _PHASES, _is_hash, _job_info, staged_resume_outcome,
+    _ACTION, _DOCUMENTS, _JOB_ID, _ReadLimitReached, _is_hash, _job_info, _read_document,
+    _check_checkpoint, _confirmed, _linked_veto, _record_matches, _recovery_job, _staging_blocker, staged_resume_outcome,
 )
 
 
 _ENTRY_LIMIT = 4096
 _BACKUP_LIMIT = 256
-_READ_LIMIT = 16 * 1024 * 1024 + 128 * 1024
+_READ_LIMIT = _DOCUMENTS['before.json'] + 128 * 1024
 _DEFAULT_LIMIT = 20
 _MAX_LIMIT = 50
 _LINK_KEYS = {'schema', 'job_id', 'action', 'backup_id'}
@@ -32,10 +33,6 @@ _NAME_CHANGES = 0x001 | 0x002
 _LISTING_TTL_SECONDS = 60
 _FILE_LIST_DIRECTORY = 1
 _FILE_SHARE_READ_WRITE = 3
-
-
-class _ReadLimitReached(Exception):
-    pass
 
 
 @dataclass(frozen=True)
@@ -106,31 +103,25 @@ def _pin_listing_root(root, identity):
 
 
 def _read_record(folder, name, budget):
-    path = contained_path(folder, name)
-    with _stable_read(path, _DOCUMENTS[name]) as (stream, size):
-        if size + 1 > budget[0]:
-            raise _ReadLimitReached
-        budget[0] -= size + 1  # Charge even a failed read or invalid JSON document.
-        raw = stream.read(size + 1)
-        if len(raw) != size:
-            raise ValueError('Recovery record changed while it was read')
-    record = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_pairs)
-    if not isinstance(record, dict):
-        raise ValueError('Recovery record must be a JSON object')
-    return record
+    return _read_document(folder, name, budget=budget)[0]
 
 
 def _checkpoint(folder, backup_id, budget):
     try:
-        journal = _read_record(folder, 'staged-update.json', budget)
+        journal, raw = _read_document(folder, 'staged-update.json', budget=budget)
     except FileNotFoundError:
-        return None
-    if (type(journal.get('schema')) is not int or journal['schema'] != 1
-            or journal.get('action') != _ACTION or journal.get('backup_id') != backup_id
-            or journal.get('phase') not in _PHASES or type(journal.get('activate_update')) is not bool
-            or not _is_hash(journal.get('before_revision'))):
+        return None, None
+    _check_checkpoint(journal, backup_id)
+    if not _is_hash(journal.get('before_revision')):
         raise ValueError('Invalid staging checkpoint identity')
-    return journal
+    return journal, raw
+
+
+def _same_checkpoint(folder, raw, budget):
+    try:
+        return _record_matches(folder, 'staged-update.json', raw, budget=budget)
+    except FileNotFoundError:
+        return raw is None
 
 
 def _match_snapshot(before, journal, original, replacement):
@@ -160,7 +151,7 @@ def _match_snapshot(before, journal, original, replacement):
 def _match_backup(ops, root, backup_id, mod, profile, coverage, budget):
     folder, identity = _root(contained_path(root, backup_id))
     try:
-        link = _read_record(folder, 'job.json', budget)
+        link, link_raw = _read_document(folder, 'job.json', budget=budget)
     except FileNotFoundError:
         coverage['unlinked_backups'] += 1
         return None
@@ -172,7 +163,7 @@ def _match_backup(ops, root, backup_id, mod, profile, coverage, budget):
     if link['action'] != _ACTION:
         return None
 
-    job = ops.recovery_job(job_id)
+    job = _recovery_job(ops, job_id, budget=budget)
     action, status, linked_backup_id = _job_info(job, job_id)
     if action == _ACTION and status in {'queued', 'running'}:
         return None
@@ -182,7 +173,7 @@ def _match_backup(ops, root, backup_id, mod, profile, coverage, budget):
     if status == 'done' and isinstance(result, dict) and result.get('update_activated') is True:
         return None
 
-    journal = _checkpoint(folder, backup_id, budget)
+    journal, journal_raw = _checkpoint(folder, backup_id, budget)
     if journal is not None and journal['phase'] == 'completed':
         return None
     original = replacement = None
@@ -200,6 +191,7 @@ def _match_backup(ops, root, backup_id, mod, profile, coverage, budget):
     recorded_profile = safe_existing_name(before['profile'])
     if profile and profile != windows_name_key(recorded_profile):
         return None
+    blocker = None
     if journal is None:
         if mod:
             coverage['legacy_mod_identity_unavailable'] += 1
@@ -213,21 +205,33 @@ def _match_backup(ops, root, backup_id, mod, profile, coverage, budget):
         phase = journal['phase']
         disposition = 'checkpoint_recorded'
         next_check = {'action': 'inspect_staged_update', 'params': {'job_id': job_id}}
-        resume = staged_resume_outcome(ops, folder, job_id)
-    if (_root(folder)[1] != identity or _read_record(folder, 'job.json', budget) != link
-            or _checkpoint(folder, backup_id, budget) != journal):
+        resume = staged_resume_outcome(ops, folder, job_id, budget=budget)
+        blocker = _staging_blocker(job, journal, before)
+        if not blocker and phase == 'verified':
+            blocker = _linked_veto(folder, job, job_id, backup_id, budget=budget)
+            if (not blocker and journal['schema'] == 3
+                    and not _confirmed(folder, journal, digest(journal_raw), budget=budget)):
+                blocker = 'final_stage_unconfirmed'
+    # Reopen both files. Exact bytes preserve strict validation without decoding either twice.
+    if (_root(folder)[1] != identity or not _record_matches(folder, 'job.json', link_raw, budget=budget)
+            or not _same_checkpoint(folder, journal_raw, budget)):
         raise ValueError('Recovery metadata changed during the scan')
-    if resume and resume['status'] == 'completed':
+    if not blocker and resume and resume['status'] == 'completed':
         return None
     row = {'job_id': job_id, 'backup_id': backup_id, 'profile': recorded_profile,
            'original': original, 'replacement': replacement, 'phase': phase, 'job_status': status,
            'disposition': disposition, 'next_read_only_check': next_check}
-    if resume is not None:
-        row['disposition'] = 'resume_needs_review'
-        row['blocker'] = resume['blocker']
-        if 'resume_job_id' in resume:
-            row['resume_job_id'] = resume['resume_job_id']
-            row['resume_backup_id'] = resume['resume_backup_id']
+    if blocker:
+        # A cached job can describe an older failure. Keep the fresh
+        # staged inspection as the next check for a recorded checkpoint.
+        row.update(disposition='manual_review', blocker=blocker)
+        if resume:
+            row['resume_blocker'] = resume['blocker']
+    elif resume:
+        row.update(disposition='resume_needs_review', blocker=resume['blocker'])
+    if resume and 'resume_job_id' in resume:
+        row['resume_job_id'] = resume['resume_job_id']
+        row['resume_backup_id'] = resume['resume_backup_id']
     return row
 
 
@@ -247,8 +251,8 @@ def _backup_names(root, coverage):
 def _directory_limit(response):
     return {**response, 'status': 'partial', 'continuation_blocker': 'directory_limit_reached',
             'entry_limit': _ENTRY_LIMIT,
-            'message': 'Partial history. The directory limit counts every entry before filtering. '
-                       'No continuation is available. Query known job IDs with mo2_job.'}
+            'message': 'The limit counts all entries before filtering. No continuation. '
+                       'Query known IDs with mo2_job. This scan cannot prove absence or the newest match.'}
 
 
 def _history_cursor(position, scope):
@@ -304,8 +308,8 @@ def search_recovery_history(ops, params, *, listings=None):
                 'unlinked_backups': 0, 'unreadable_backups': 0,
                 'legacy_mod_identity_unavailable': 0}
     response = {'status': 'ok', 'limit': limit, 'history': history, 'coverage': coverage,
-                'scope': 'Archived update metadata only. Stage contents and current MO2 state are unverified. '
-                         'Rows are checked as visited. A cursor does not freeze earlier rows.',
+                'scope': 'Archived metadata only. Stage and live state unverified. Earlier rows can change. '
+                         'Partial results cannot prove absence.',
                 'next_cursor': None}
 
     def stale_cursor():
@@ -374,4 +378,7 @@ def search_recovery_history(ops, params, *, listings=None):
         }
     if any(value for key, value in coverage.items() if key != 'backups_scanned'):
         response['status'] = 'partial'
+        if ('read_limit_blocked_backup_id' in coverage or coverage['unreadable_backups']
+                or coverage['unlinked_backups'] or coverage['legacy_mod_identity_unavailable']):
+            response['message'] = 'Some records were skipped. Check known job IDs with mo2_job before retrying.'
     return response

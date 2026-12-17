@@ -66,7 +66,13 @@ class IntegrityTests(TestCase):
                     for member, raw in payload.items():
                         expected = (self.component / member).read_bytes()
                         self.assertEqual(raw, expected)
-                        self.assertEqual(archive.read("mo2_codex_bridge/" + member), expected)
+                        name = "mo2_codex_bridge/" + member
+                        if member in {"__init__.py", "common.py"}:
+                            self.assertEqual(archive.read(name), expected)
+                            self.assertEqual(record["files"][name], hashlib.sha256(expected).hexdigest())
+                        else:
+                            self.assertNotIn(name, archive.namelist())
+                            self.assertNotIn(name, record["files"])
                     for name, member in CONNECTOR.items():
                         expected = (self.source / name).read_bytes()
                         self.assertEqual(archive.read(member), expected)

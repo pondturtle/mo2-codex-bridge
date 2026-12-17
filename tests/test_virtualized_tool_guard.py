@@ -170,10 +170,17 @@ class VirtualizedToolGuardTests(unittest.TestCase):
             data = Path(folder) / "bridge"
             operations = Operations(None, None, data, None)
             operations.running = self.guard
-            operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": []})
+            operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": [], "mo2_version": "2.5.2",
+                                        "paths": {"downloads": folder}})
             operations._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             operations.install_archive = Mock(return_value={"simulated": True})
-            params = {"expected_profile": "Fixture", "expected_revision": "exact"}
+            operations.o = Mock()
+            operations.o.modsPath.return_value = folder
+            operations.o.modList.return_value.allMods.return_value = []
+            archive = Path(folder) / "fixture.zip"
+            archive.write_bytes(b"PK")
+            params = {"expected_profile": "Fixture", "expected_revision": "exact",
+                      "archive": str(archive), "name": "Fixture target"}
             with self.assertRaisesRegex(ValueError, "Close the game") as blocked:
                 operations.dispatch("install_archive", params)
             self.assertEqual(blocked.exception.bridge_failure["phase"], "preflight")
@@ -181,6 +188,7 @@ class VirtualizedToolGuardTests(unittest.TestCase):
             self.assertFalse(data.exists())
             operations._prepare_managed_profile_write.assert_not_called()
             operations.install_archive.assert_not_called()
+            operations.o.modsPath.assert_not_called()
 
             self.exit(worker)
             self.assertTrue(operations.dispatch("install_archive", params)["simulated"])

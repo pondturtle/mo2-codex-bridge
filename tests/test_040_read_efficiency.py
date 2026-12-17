@@ -56,7 +56,7 @@ class ReadEfficiencyTests(unittest.TestCase):
             self.assertEqual(self.ops.dispatch('downloads', {'name': name}), {'archives': []})
 
     def test_download_filter_rejects_unsafe_names_and_unknown_options_before_read(self):
-        for params in ({'limit': 1}, {'name': '../archive.zip'}, {'name': 'part\\archive.zip'},
+        for params in ({'unknown': 1}, {'limit': 0}, {'name': '../archive.zip'}, {'name': 'part\\archive.zip'},
                        {'name': 'C:archive.zip'}, {'name': ''}, {'name': None}):
             with (self.subTest(params=params),
                   patch.object(self.organizer, 'downloadsPath') as root,

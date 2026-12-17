@@ -29,11 +29,17 @@ class ConflictReportingTests(unittest.TestCase):
         self.organizer.getFileOrigins = lambda relative: origins
         self.organizer.resolvePath = lambda relative: '' if folder is None else str(folder / relative)
 
+    def competing_file(self):
+        rival = self.root / 'mods/A' / self.relative
+        rival.parent.mkdir(parents=True, exist_ok=True)
+        rival.write_bytes(b'other fixture bytes')
+
     def scan(self, **params):
         return self.ops.dispatch('mod_conflicts', {'mod': 'B', **params})
 
     def test_inactive_file_overlaps_even_one_live_provider(self):
         source = self.file(self.relative)
+        self.competing_file()
         self.organizer.ml.active.discard('B')
         self.index(['A'], self.root / 'mods/A')
         before = self.ops.snapshot()
@@ -50,6 +56,7 @@ class ConflictReportingTests(unittest.TestCase):
 
     def test_inactive_overlap_keeps_distinct_providers_and_raw_index_order(self):
         self.file(self.relative)
+        self.competing_file()
         self.organizer.ml.active.discard('B')
         self.index(['A', 'Data', 'A'], self.root / 'mods/A')
         row, = self.scan()['conflicts']
@@ -69,6 +76,7 @@ class ConflictReportingTests(unittest.TestCase):
 
     def test_active_winner_and_overridden_subject(self):
         self.file(self.relative)
+        self.competing_file()
         self.organizer.ml.active.add('B')
         for origins, provider, relationship in ((['B', 'A'], 'B', 'wins'), (['A', 'B'], 'A', 'loses')):
             with self.subTest(relationship=relationship):
@@ -89,6 +97,7 @@ class ConflictReportingTests(unittest.TestCase):
 
     def test_active_mod_absent_from_the_index_remains_unknown(self):
         self.file(self.relative)
+        self.competing_file()
         self.organizer.ml.active.add('B')
         self.index(['A'], self.root / 'mods/A')
         row, = self.scan()['conflicts']
@@ -114,7 +123,8 @@ class ConflictReportingTests(unittest.TestCase):
         self.assertEqual(row['relationship'], 'unknown')
         self.assertIsNone(row['current_winner'])
         self.assertEqual(row['origins_in_priority_order'], ['B', 'A'])
-        self.assertEqual(row['winning_physical_path'], str(self.root / 'mods/A' / self.relative))
+        self.assertIsNone(row['winning_physical_path'])
+        self.assertEqual(row['winner_evidence'], 'unknown')
 
     def test_archive_origin_can_win_without_a_loose_file(self):
         self.file(self.relative)
@@ -124,9 +134,18 @@ class ConflictReportingTests(unittest.TestCase):
         game.dataDirectory = lambda: SimpleNamespace(absolutePath=lambda: str(game_data))
         self.organizer.managedGame = lambda: game
         self.index(['Data', 'B'], game_data)
+        game_data.mkdir(parents=True, exist_ok=True)
+        def find(directory, accept):
+            self.assertEqual(directory, 'textures')
+            info = SimpleNamespace(filePath=str(game_data / self.relative), archive='Assets.bsa', origins=['Data', 'B'])
+            return [info] if accept(info) else []
+        self.organizer.findFileInfos = find
         self.assertFalse((game_data / self.relative).exists())
         row, = self.scan()['conflicts']
         self.assertEqual(row['current_winner'], 'Data')
+        self.assertEqual(row['archive'], 'Assets.bsa')
+        self.assertEqual(row['winner_evidence'], 'indexed_archive')
+        self.assertIsNone(row['winning_physical_path'])
         self.assertEqual(row['relationship'], 'loses')
 
     def test_overwrite_subject_is_current_without_an_activation_checkbox(self):
@@ -198,12 +217,14 @@ class ConflictReportingTests(unittest.TestCase):
             return ['A']
 
         self.organizer.getFileOrigins = origins
-        real = Path.is_symlink
+        real = Path.lstat
 
-        def is_symlink(path):
-            return path == linked_fixture or real(path)
+        def linked(path):
+            if path == linked_fixture:
+                return SimpleNamespace(st_mode=0o120777, st_file_attributes=0x400)
+            return real(path)
 
-        with patch.object(Path, 'is_symlink', is_symlink):
+        with patch.object(Path, 'lstat', linked):
             result = self.scan()
         self.assertEqual(calls, ['b.dds'])
         self.assertEqual([row['path'] for row in result['uninspected']], ['a-link.dds'])

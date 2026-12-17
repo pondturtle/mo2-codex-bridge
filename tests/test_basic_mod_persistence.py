@@ -4,10 +4,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_bridge
+from mo2_codex_bridge.common import snapshot_revision
 
 
 class BasicModPersistenceTests(unittest.TestCase):
-    setUp = test_bridge.BridgeTests.setUp
+    setUp = test_bridge.setup_asset_mods
     tearDown = test_bridge.BridgeTests.tearDown
     change = test_bridge.BridgeTests.change
 
@@ -186,13 +187,12 @@ class BasicModPersistenceTests(unittest.TestCase):
         snapshot = self.ops.snapshot
         cached = [True]
 
-        def cached_snapshot():
-            state = snapshot()
+        def cached_snapshot(**options):
+            state = snapshot(**options)
             if cached[0]:
                 row = state['mods'][1]
                 row.update(name=alias, path=str(self.root / 'mods' / alias))
-                state.pop('revision')
-                state['revision'] = test_bridge.digest(json.dumps(state, sort_keys=True).encode())
+                state['revision'] = snapshot_revision(state)
             return state
 
         self.ops.snapshot = cached_snapshot

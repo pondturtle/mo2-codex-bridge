@@ -10,7 +10,7 @@ from mo2_codex_bridge.order_recovery import read_order_backup
 
 
 class FailureReportingTests(unittest.TestCase):
-    setUp = test_bridge.BridgeTests.setUp
+    setUp = test_bridge.setup_asset_mods
     tearDown = test_bridge.BridgeTests.tearDown
     change = test_bridge.BridgeTests.change
 
@@ -44,7 +44,7 @@ class FailureReportingTests(unittest.TestCase):
         self.assertTrue(self.ops.is_active('A'))
 
     def test_before_snapshot_failure_retains_created_backup_id(self):
-        with patch.object(operations, 'write_backup_snapshot', side_effect=OSError('fake snapshot write failure')):
+        with patch.object(operations, 'atomic_write', side_effect=OSError('fake snapshot write failure')):
             _, failure = self.failure(lambda: self.change('set_mod_active', mod='A', active=False), OSError)
         self.assertEqual(failure['phase'], 'backup')
         self.assertFalse(failure['changes_may_have_occurred'])
@@ -62,7 +62,7 @@ class FailureReportingTests(unittest.TestCase):
         self.assertIn(b'\n  ', (backup / 'result.json').read_bytes())
 
     def test_partial_operation_retains_observed_state_and_recovery_link(self):
-        def partial(params, backup):
+        def partial(params, backup, **proof):
             self.organizer.ml.active.discard('A')
             raise RuntimeError('fake failure after state change')
         self.ops.set_mod_active = partial
@@ -76,7 +76,7 @@ class FailureReportingTests(unittest.TestCase):
         self.assertTrue(saved['changes_may_have_occurred'])
 
     def test_operation_preflight_can_prove_no_changes(self):
-        def rejected(params, backup):
+        def rejected(params, backup, **proof):
             error = ValueError('fake recovery preflight refusal')
             error.recovery_details = {'stage': 'identity', 'changes_may_have_occurred': False}
             raise error
@@ -101,7 +101,7 @@ class FailureReportingTests(unittest.TestCase):
         self.assertEqual(self.organizer.ml.order, ['B', 'A'])
 
     def test_error_record_failure_does_not_mask_partial_operation(self):
-        def partial(params, backup):
+        def partial(params, backup, **proof):
             self.organizer.ml.active.discard('A')
             raise RuntimeError('original operation failure')
         self.ops.set_mod_active = partial
@@ -120,9 +120,12 @@ class FailureReportingTests(unittest.TestCase):
 
     def test_failed_observation_does_not_mask_original_failure(self):
         original_snapshot = self.ops.snapshot
-        def partial(params, backup):
+        def partial(params, backup, **proof):
             self.organizer.ml.active.discard('A')
-            self.ops.snapshot = lambda: (_ for _ in ()).throw(OSError('fake observation failure'))
+            def failed_readback(*, include_version_notices):
+                self.assertIs(include_version_notices, False)
+                raise OSError('fake observation failure')
+            self.ops.snapshot = failed_readback
             raise RuntimeError('original operation failure')
         self.ops.set_mod_active = partial
         error, failure = self.failure(lambda: self.change('set_mod_active', mod='A', active=False), RuntimeError)

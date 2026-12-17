@@ -89,8 +89,9 @@ class InstallerChoiceTransportTests(unittest.TestCase):
         self.owner.organizer = modal.owner.organizer
         self.owner.ops = modal.owner.ops
         self.owner.connection_allows_write = lambda: True
-        option, field, next_button = qt.Button('option', checkable=True), qt.Line('name', 'original'), qt.Button('next')
-        modal.dialog.children = [option, field, next_button]
+        modal.owner = self.owner
+        option, field, next_button = qt.Choice(), qt.Line('name', 'original'), qt.Button('nextBtn')
+        modal.dialog.populate([option, field, next_button])
         initial = qt.dialogs.state(self.owner)
         authorize = qt.dialogs._authorize
 
@@ -107,7 +108,7 @@ class InstallerChoiceTransportTests(unittest.TestCase):
                     ('number', modal.request(option, checked=1), 'boolean'),
                     ('string', modal.request(option, checked='false'), 'boolean'),
                     ('missing', modal.request(option), 'boolean'),
-                    ('text', modal.request(field), 'inspect-only'),
+                    ('text', modal.request(field), 'unavailable'),
                     ('unsupported', modal.request(next_button), 'Unsupported')):
                 with self.subTest(label=label):
                     choose.reset_mock()

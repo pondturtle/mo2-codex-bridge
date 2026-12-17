@@ -27,8 +27,9 @@ class ModChangePreviews:
     def _build(self, action, arguments, before, issued, *, resources=None):
         if not isinstance(action, str) or action not in self.builders:
             raise ValueError('Unsupported preview action')
-        plan = self.builders[action](arguments, before, resources)
-        if self.ops.snapshot()['revision'] != before['revision']:
+        plan = self.builders[action](arguments, before, issued, resources)
+        observed = self.ops.snapshot(include_version_notices=False, require_all_mods=True)
+        if observed['revision'] != before['revision']:
             raise ValueError('MO2 state changed during preview; inspect again')
         signed = {
             'action': action, 'arguments': arguments, 'revision': before['revision'],
@@ -39,21 +40,20 @@ class ModChangePreviews:
         return plan, f'{issued:016x}.{signature}'
 
     def preview(self, params):
-        before = self.ops.snapshot()
         action = params.get('action')
+        before = self.ops.snapshot(include_version_notices=False, require_all_mods=True)
         arguments = {key: value for key, value in params.items() if key != 'action'}
         response = {'action': action, 'arguments': arguments,
                     'expected_profile': before['profile'], 'expected_revision': before['revision']}
-        if action == 'rename_mod':
-            if set(arguments) != {'mod', 'new_name'}:
+        if action in ('rename_mod', 'set_mod_active'):
+            if action == 'rename_mod' and set(arguments) != {'mod', 'new_name'}:
                 raise ValueError('Rename requires mod and new_name')
-            # A rename builds a full folder manifest. Do not read it if a plan
-            # cannot be issued or the disk coordinator already owns the work.
+            # Defer folder manifests and header reads during tracked launches or disk work.
             stopped = {**response, 'plan_token': None, 'expires_in_seconds': None}
             if self.ops.running:
                 return {**stopped, 'status': 'deferred', 'reason': 'game_or_tool_running',
                         'blocked_reason': 'A game or MO2-launched tool is running',
-                        'message': 'Repeat this rename preview after the game or tools have closed and launch tracking is clear.',
+                        'message': 'Repeat this preview after the game or tools have closed and launch tracking is clear.',
                         'next_read_only_check': {'action': 'preview_mod_change', 'params': dict(params)}}
             if not self.ops.disk_work.read_available():
                 return defer_disk_read({**stopped, 'blocked_reason': 'Another bridge storage operation is active'},
@@ -67,13 +67,17 @@ class ModChangePreviews:
             **plan.summary,
         }
 
+    @staticmethod
+    def require_current(issued):
+        if not 0 <= int(time.monotonic()) - issued < PREVIEW_LIFETIME_SECONDS:
+            raise ValueError('The preview expired; preview the exact change again')
+
     def prepare_apply(self, action, params, before, *, resources=None):
         token = params.get('plan_token')
         if not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{16}\.[a-f0-9]{64}', token):
             raise ValueError('A valid preview plan_token is required; preview the exact change first')
         issued = int(token.split('.')[0], 16)
-        if not 0 <= int(time.monotonic()) - issued < PREVIEW_LIFETIME_SECONDS:
-            raise ValueError('The preview expired; preview the exact change again')
+        self.require_current(issued)
         arguments = {key: value for key, value in params.items()
                      if key not in {'expected_profile', 'expected_revision', 'plan_token'}}
         if action == 'rename_mod' and arguments.pop('acknowledge_shared_folder', None) is not True:
@@ -85,6 +89,5 @@ class ModChangePreviews:
             raise ValueError('Close the game or running MO2-launched tools before changing mods')
         if action == 'rename_mod':
             self.ops.check_write_policy()
-            if not 0 <= int(time.monotonic()) - issued < PREVIEW_LIFETIME_SECONDS:
-                raise ValueError('The preview expired; preview the exact change again')
+            self.require_current(issued)
         return plan

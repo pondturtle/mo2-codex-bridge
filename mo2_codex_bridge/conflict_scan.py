@@ -44,10 +44,10 @@ def _directory_stamp(path):
 
 
 class _TreeWatch:
-    def __init__(self, path, *, changes=_TREE_CHANGES):
+    def __init__(self, path, *, changes=_TREE_CHANGES, subtree=True):
         self._handle = None
         self._kernel = _notifications()
-        self._handle = self._kernel.FindFirstChangeNotificationW('\\\\?\\' + str(path), True, changes)
+        self._handle = self._kernel.FindFirstChangeNotificationW('\\\\?\\' + str(path), subtree, changes)
         if self._handle in (None, _INVALID_HANDLE):
             self._handle = None
             raise ctypes.WinError(ctypes.get_last_error())
@@ -65,12 +65,12 @@ class _TreeWatch:
         self.close()
 
 
-def _open_watch(root):
+def _open_watch(root, *, changes=_TREE_CHANGES, subtree=True):
     # Unsupported filesystems keep the previous stateless offset behavior.
     if os.name == 'nt' and len(root.anchor) == 3 and root.is_absolute():
         try:
             if _notifications().GetDriveTypeW(root.anchor) == 3:  # DRIVE_FIXED
-                return _TreeWatch(root)
+                return _TreeWatch(root, changes=changes, subtree=subtree)
         except (OSError, ValueError):
             pass
     return None
@@ -85,6 +85,10 @@ class _ConflictScan:
         self.name, self.root, self.scope, self.expires = name, root, scope, expires
         self.token = secrets.token_hex(16)
         self.watch = None
+        self.rivals = []
+        self.roots = ()
+        self.generation = None
+        self.continuable = True
         try:
             self.root_stamp = _directory_stamp(root)
         except OSError:
@@ -92,6 +96,25 @@ class _ConflictScan:
         if self.root_stamp is not None:
             self.watch = _open_watch(root)
         self._reset_walk()
+
+    def watch_providers(self, roots):
+        # One recursive notification per configured root, never one per mod.
+        # A newly installed rival might have had no origins on the first page.
+        for root in dict.fromkeys(roots):
+            if root == self.root:
+                continue
+            if root is None or not root.is_absolute() or not root.name:
+                self.continuable = False
+                return
+            try:
+                stamp = _directory_stamp(root)
+                watch = _open_watch(root)
+            except (OSError, ValueError):
+                watch = None
+            if watch is None:
+                self.continuable = False
+                return
+            self.rivals.append((root, stamp, watch))
 
     def _reset_walk(self):
         self.position = 0
@@ -151,21 +174,30 @@ class _ConflictScan:
                 return
             dirs, names = listing
             dirs.sort()
-            children = (folder / name for name in dirs)
+            # MO2 cleans installer metadata only at the root of its data tree.
+            root = folder == self.root
+            children = (folder / name for name in dirs if not root or name.lower() != 'fomod')
             safe_dirs = [child for child in children if plain_directory(child)]
             pending.extend(reversed(safe_dirs))
             # The scandir handle is closed before any result can pause the walk.
             names.sort()
             for filename in names:
-                if filename.lower() != 'meta.ini' and not filename.endswith('.mohidden'):
-                    yield (folder / filename).relative_to(self.root).as_posix()
+                lower = filename.lower()
+                if lower.endswith('.mohidden') or (root and lower in {'meta.ini', 'readme.txt'}):
+                    continue
+                yield (folder / filename).relative_to(self.root).as_posix()
 
     def current(self, scope):
         if self.scope != scope:
             return False
         try:
             stamp = _directory_stamp(self.root)
+            for root, expected, watch in self.rivals:
+                if not watch.current() or expected != _directory_stamp(root):
+                    return False
         except OSError:
+            if self.rivals or self.root_stamp is not None:
+                return False
             stamp = None
         except ValueError:
             return False
@@ -195,6 +227,9 @@ class _ConflictScan:
         self.walk.close()
         if self.watch is not None:
             self.watch.close()
+        for _, _, watch in self.rivals:
+            watch.close()
+        self.rivals.clear()
 
 
 class ConflictScans:
@@ -203,6 +238,19 @@ class ConflictScans:
     def __init__(self):
         self._scans = {}
         self._legacy = {}
+        self.generation = 0
+        self.observed = True
+
+    def invalidate(self, *_):
+        # Native notifications may arrive in the middle of a page. Do not
+        # tear down a generator from a callback, or drop legacy offset state.
+        self.generation += 1
+
+    def observe(self, organizer):
+        try:
+            self.observed = organizer.pluginList().onRefreshed(self.invalidate) is True
+        except (AttributeError, RuntimeError, TypeError):
+            self.observed = False
 
     def close(self):
         for scan in self._scans.values():
@@ -217,29 +265,46 @@ class ConflictScans:
                 del self._legacy[scan.name]
             scan.close()
 
-    def get(self, name, root, scope, offset, token):
+    def prune(self, now=None):
+        if not self._scans:
+            return
+        if now is None:
+            now = time.monotonic()
+        for expired in [key for key, entry in self._scans.items() if entry.expires <= now]:
+            self._drop(expired)
+
+    def get(self, name, root, scope, offset, token, *, roots=()):
         now = time.monotonic()
         scan_id = token if token is not None else (self._legacy.get(name) if offset else None)
         scan = self._scans.get(scan_id)
         if token is not None and (scan is None or scan.name != name):
             raise ConflictScanChanged('The conflict scan is unavailable')
-        for expired in [key for key, entry in self._scans.items() if entry.expires <= now]:
-            self._drop(expired)
+        self.prune(now)
         if scan is not None:
-            if scan.expires <= now or scan.root != root or not scan.current(scope):
+            if (scan.expires <= now or scan.generation != self.generation or scan.root != root or scan.roots != roots
+                    or not scan.current(scope)):
                 self._drop(scan.token)
                 raise ConflictScanChanged('The conflict scan changed or expired')
             return scan
         # A new first page owns the next tokenless request. Earlier explicit
         # tokens stay valid until their own invalidation, expiry, or eviction.
         self._legacy.pop(name, None)
-        return _ConflictScan(name, root, scope, now + _SCAN_TTL_SECONDS)
+        scan = _ConflictScan(name, root, scope, now + _SCAN_TTL_SECONDS)
+        scan.generation = self.generation
+        scan.roots = roots
+        if scan.watch is not None:
+            try:
+                scan.watch_providers(roots)
+            except BaseException:
+                scan.close()
+                raise
+        return scan
 
     def finish(self, scan, scope, next_offset):
-        if not scan.current(scope):
+        if scan.generation != self.generation or not scan.current(scope):
             self.discard(scan)
             raise ConflictScanChanged('Files or the MO2 profile changed during the conflict scan')
-        if next_offset is None or scan.watch is None:
+        if next_offset is None or scan.watch is None or not scan.continuable or not self.observed:
             self.discard(scan)
             return None
         if self._scans.pop(scan.token, None) is None:

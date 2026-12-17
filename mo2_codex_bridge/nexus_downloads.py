@@ -21,7 +21,9 @@ from .nexus_archive import (
     revalidate_retry_baseline, revalidate_verified_archive,
 )
 from .nexus_archive_hashes import ArchiveDigests
-from .nexus_catalog import CatalogCancellation, PublicCatalogBackoff, PublicCatalogCooldown, fetch_public_files
+from .nexus_catalog import (
+    CatalogCancellation, PublicCatalogBackoff, PublicCatalogCooldown, _check_cancelled, fetch_public_files,
+)
 from .nexus_links import NexusLink, managed_nexus_game, normalize_nexus_file, normalize_nexus_files, parse_nexus_link
 from .nexus_native import NexusNative
 
@@ -443,8 +445,13 @@ class NexusDownloads:
     def _fetch_catalog(game, mod_id, catalog, cooldown, cancelled):
         # A resolver can finish after close. The task must not retain MO2 objects.
         if catalog is fetch_public_files:
-            return catalog(game, mod_id, cooldown=cooldown, cancelled=cancelled)
-        return cooldown.request(lambda: catalog(game, mod_id), cancelled=cancelled)
+            payload = catalog(game, mod_id, cooldown=cooldown, cancelled=cancelled)
+        else:
+            payload = cooldown.request(lambda: catalog(game, mod_id), cancelled=cancelled)
+        # A GUI poll can collect several catalogs at once. Validate every row
+        # on its existing worker, including rows beyond the requested page.
+        _check_cancelled(cancelled)
+        return normalize_nexus_files(payload)
 
     def _catalog_result(self, key, item):
         cooled = self._public_backoff(self.clock())
@@ -585,8 +592,7 @@ class NexusDownloads:
             return item
         item.pop("future")
         try:
-            data = normalize_nexus_files(future.result())
-            item.update(status="available", data=data)
+            item.update(status="available", data=future.result())
         except PublicCatalogBackoff as delay:
             item.update(self._rate_limited(delay.retry_after_seconds))
         except Exception:
@@ -596,7 +602,10 @@ class NexusDownloads:
         return item
 
     def files(self, params):
-        link = self._link(params, {"url", "file_id", "offset", "limit", "retry_lookup"})
+        link = self._link(params, {"url", "file_id", "offset", "limit", "retry_lookup", "compact"})
+        compact = params.get("compact", False)
+        if type(compact) is not bool:
+            raise ValueError("compact must be a boolean")
         offset, limit = params.get("offset", 0), params.get("limit", 30)
         retry_lookup = params.get("retry_lookup", False)
         if type(retry_lookup) is not bool or (link.file_id is None and "retry_lookup" in params):
@@ -617,9 +626,14 @@ class NexusDownloads:
             data = info["data"]
             if "files" in data:
                 total = len(data["files"])
-                result.update(total=total, offset=offset, next_offset=offset + limit if offset + limit < total else None,
-                              files=[dict(row, url=link.file_page(row["file_id"]))
-                                     for row in data["files"][offset:offset + limit]])
+                page = data["files"][offset:offset + limit]
+                result.update(total=total, offset=offset, next_offset=offset + limit if offset + limit < total else None)
+                if compact:
+                    # The shared files_url and each file_id suffice for an exact lookup.
+                    result["compact"] = True
+                    result["files"] = [{k: v for k, v in row.items() if v is not None} for row in page]
+                else:
+                    result["files"] = [dict(row, url=link.file_page(row["file_id"])) for row in page]
             else:
                 result["file"] = dict(data["file"], url=link.file_page(link.file_id))
         return result

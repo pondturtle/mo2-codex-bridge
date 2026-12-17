@@ -50,6 +50,30 @@ class StagedPayloadTests(unittest.TestCase):
         (self.stage / 'meta.ini').write_text('[General]\nversion=2\n', encoding='utf-8')
         return fixture_proof(self.archive, archive_identity(self.archive), self.stage)
 
+    def test_shared_ancestors_are_checked_once_per_handoff_and_each_folder_is_bound(self):
+        old = self.root / 'original'
+        old.mkdir()
+        record = {'original': {'path': str(old)}, 'replacement': {'path': str(self.stage)},
+                  'original_identity': staged_payload.staged_directory_identity(old),
+                  'replacement_identity': staged_payload.staged_directory_identity(self.stage)}
+        with patch.object(staged_payload, '_parents', wraps=staged_payload._parents) as parents:
+            staged_payload.verify_update_folders(record)
+            self.assertEqual(parents.call_count, 1)
+            parents.side_effect = ValueError('changed parent')
+            with self.assertRaisesRegex(ValueError, 'changed parent'):
+                staged_payload.verify_update_folders(record)
+        moved = self.root / 'different' / 'replacement'
+        moved.parent.mkdir()
+        self.stage.rename(moved)
+        record['replacement']['path'] = str(moved)
+        with patch.object(staged_payload, '_parents', wraps=staged_payload._parents) as parents:
+            staged_payload.verify_update_folders(record)
+            self.assertEqual([call.args[0] for call in parents.call_args_list], [old, moved])
+        moved.rename(self.stage)
+        moved.mkdir()
+        with self.assertRaisesRegex(ValueError, 'staged mod folder identity'):
+            staged_payload.verify_update_folders(record)
+
     def test_exact_files_and_generated_native_meta_verify_without_source(self):
         proof = self.fixture()
         self.assertEqual(proof['file_count'], 2)

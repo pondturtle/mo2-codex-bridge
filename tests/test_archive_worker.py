@@ -62,8 +62,8 @@ class ArchiveWorkerTests(ArchiveWorkerFixture):
                 self.assertEqual(json.loads(plan.read_bytes())['expected_sha256'], digest)
         self.assertEqual(self.install_calls, [(str(self.archive), 'Approved install'),
                                              (str(self.archive), 'Approved update')])
-        # Six source hash passes plus the staged payload check for the update.
-        self.assertEqual(len(self.waits), 7)
+        # Six source hash passes plus one payload comparison per installation.
+        self.assertEqual(len(self.waits), 8)
         self.assertTrue(self.ops.is_active('Approved update'))
         self.assertFalse(self.ops.is_active('A'))
 
@@ -125,7 +125,7 @@ class ArchiveWorkerTests(ArchiveWorkerFixture):
                                   name="Updated", activate_update=False)
         expected = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.assertEqual([installed["archive_sha256"], updated["archive_sha256"]], [expected, expected])
-        self.assertEqual(self.waits, [owner] * 7)
+        self.assertEqual(self.waits, [owner] * 8)
         self.assertEqual(len(worker_threads), 6)
         self.assertEqual(len(set(worker_threads)), 1)
         self.assertNotIn(owner, worker_threads)
@@ -666,21 +666,21 @@ class ArchiveHandoffContinuityTests(ArchiveWorkerFixture):
                                              expected_sha256=expected, **options)
                         self.assertEqual(result['archive_sha256'], expected)
                         worker_passes = 2 if reuse else 3
-                        self.assertEqual(len(self.waits), worker_passes + update)
+                        self.assertTrue(result['payload_verified'])
+                        self.assertEqual(len(self.waits), worker_passes + 1)
                         self.assertEqual(sum(size for _, _, size in hash_reads), len(archive_bytes) * worker_passes)
                         self.assertEqual(sum(size for step, _, size in hash_reads if step == before_native + 1),
                                          len(archive_bytes))
                         self.assertTrue(all(thread != get_ident() for _, thread, _ in hash_reads))
-                        self.assertEqual(bool(staged_reads), update)
-                        if update:
-                            stage_bytes = sum(size for _, _, size in staged_reads)
-                            # Aside from the optional whole-file hash, exact stage
-                            # comparison still reads the stored ZIP member bytes.
-                            self.assertGreaterEqual(stage_bytes, len(payload))
-                            if reuse:
-                                self.assertLess(stage_bytes, 2 * len(archive_bytes))
-                            else:
-                                self.assertGreaterEqual(stage_bytes, len(archive_bytes) + len(payload))
+                        stage_bytes = sum(size for _, _, size in staged_reads)
+                        # Aside from the optional whole-file hash, exact stage
+                        # comparison still reads the stored ZIP member bytes.
+                        self.assertGreaterEqual(stage_bytes, len(payload))
+                        self.assertTrue(all(thread != get_ident() for _, thread, _ in staged_reads))
+                        if reuse:
+                            self.assertLess(stage_bytes, 2 * len(archive_bytes))
+                        else:
+                            self.assertGreaterEqual(stage_bytes, len(archive_bytes) + len(payload))
                         self.assertEqual(received[-1], archive_bytes)
         self.assertEqual(len(received), 4)
 
@@ -770,7 +770,7 @@ class ArchiveHandoffContinuityTests(ArchiveWorkerFixture):
         self.assertTrue(result['installed'])
         self.assertEqual(effects, [original, original])
         self.assertEqual(self.install_calls, [(str(self.archive), 'New version')])
-        self.assertEqual(len(self.waits), 2)
+        self.assertEqual(len(self.waits), 3)
 
     def test_changed_initial_pinned_identity_refuses_without_leaking_handle(self):
         self.require_ntfs_fixture()

@@ -1,6 +1,7 @@
 """Read the internal launch prefix from an already pinned MO2 helper."""
 
 import ctypes
+import re
 from ctypes import wintypes
 
 
@@ -43,26 +44,12 @@ def _command_line(query, process_handle):
 
 
 def _launch_arguments(command):
-    shell = ctypes.WinDLL("shell32", winmode=0x800)
-    split = shell.CommandLineToArgvW
-    split.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
-    split.restype = ctypes.POINTER(wintypes.LPWSTR)
-    kernel = ctypes.WinDLL("kernel32", winmode=0x800)
-    free = kernel.LocalFree
-    free.argtypes = (ctypes.c_void_p,)
-    free.restype = ctypes.c_void_p
-
-    count = ctypes.c_int()
-    args = split(command, ctypes.byref(count))
-    if not args:
-        return None
-    try:
-        if count.value < 4 or args[1] != "launch":
-            return None
-        prefix = tuple(args[index] for index in range(4))
-        return prefix if all(prefix) else None
-    finally:
-        free(args)
+    # MO2 2.5.2 emits exactly this prefix. Its internal LaunchCommand
+    # splits at single spaces and treats escaped quotes specially. A more
+    # permissive argv parser can report a different directory or target.
+    field = r'"([^"\x00-\x1f]+)(?<!\\)"'
+    prefix = re.match(field + r' (launch) ' + field + ' ' + field + r'(?= |\Z)', command)
+    return prefix.groups() if prefix else None
 
 
 def read_launch_command(query, process_handle):

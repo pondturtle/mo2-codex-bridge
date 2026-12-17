@@ -14,6 +14,8 @@ from .plugin_identity import windows_name_key
 
 _MAX_MODS = 10000
 _MAX_PAGE = 200
+_MAX_FILTERS = 8
+_CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 _RESTORE_NAME = re.compile(r"(.*)_backup[0-9]*\Z")
 _BACKUP_NAME = re.compile(r".*backup[0-9]*\Z")
 _RESERVED = {'CON', 'PRN', 'AUX', 'NUL',
@@ -33,7 +35,7 @@ def _call(owner, method, *args):
 
 def _text(value, label, maximum=32767):
     if (not isinstance(value, str) or not value or len(value) > maximum
-            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+            or _CONTROL.search(value)):
         raise RuntimeError('Native backup inventory is incomplete: invalid ' + label)
     try:
         value.encode('utf-8')
@@ -67,7 +69,7 @@ def _ordinary_name_problem(name):
     return None
 
 
-def _read_model(organizer):
+def _read_model(organizer, *, compare=None):
     version = _call(_call(organizer, 'appVersion'), 'displayString', 3)
     if version != '2.5.2':
         raise RuntimeError('Native backup name association supports MO2 2.5.2 only')
@@ -78,10 +80,20 @@ def _read_model(organizer):
     names = _call(mod_list, 'allMods')
     if not isinstance(names, (list, tuple)) or len(names) > _MAX_MODS:
         raise RuntimeError('Native backup inventory is incomplete: unsupported or oversized allMods result')
-    names = [_text(name, 'mod name', 512) for name in names]
+    for name in names:
+        _text(name, 'mod name', 512)
     if len(set(names)) != len(names):
         raise RuntimeError('Native backup inventory is incomplete: duplicate mod names')
-    entries = []
+    changed = 'Native backup inventory changed during inspection; no partial inventory returned'
+    if compare is None:
+        entries = []
+    else:
+        # Native allMods order is not part of the revision. Match by exact
+        # internal name, including distinct Windows-equivalent spellings.
+        if (version != compare['mo2_version'] or root != compare['mods_root']
+                or len(names) != len(compare['entries'])):
+            raise RuntimeError(changed)
+        expected = {entry['name']: entry for entry in compare['entries']}
     for name in names:
         mod = _call(mod_list, 'getMod', name)
         if mod is None:
@@ -100,7 +112,14 @@ def _read_model(organizer):
         entry['display_name'] = display
         entry['path'] = (None if entry['isForeign'] else
                          _text(_call(mod, 'absolutePath'), 'mod path'))
-        entries.append(entry)
+        if compare is None:
+            entries.append(entry)
+        elif entry != expected.pop(name, None):
+            raise RuntimeError(changed)
+    if compare is not None:
+        if expected:
+            raise RuntimeError(changed)
+        return
     entries.sort(key=lambda item: (item['name'].casefold(), item['name']))
     return {'mo2_version': version, 'mods_root': root, 'entries': entries}
 
@@ -147,18 +166,21 @@ def _associate(backup, names, root):
 
 
 def _parameters(params):
-    allowed = {'mod', 'offset', 'limit', 'expected_inventory_revision'}
-    if not isinstance(params, dict) or set(params) - allowed:
-        raise ValueError('Use only mod, offset, limit and expected_inventory_revision')
-    mod = params.get('mod')
-    if 'mod' in params and (not isinstance(mod, str) or not mod or len(mod) > 512
-                            or any(ord(char) < 32 or ord(char) == 127 for char in mod)):
-        raise ValueError('mod must be an exact nonempty native mod name')
-    if mod is not None:
+    allowed = {'mod', 'mods', 'offset', 'limit', 'expected_inventory_revision'}
+    if not isinstance(params, dict) or set(params) - allowed or {'mod', 'mods'} <= params.keys():
+        raise ValueError('Use mod or mods, offset, limit and expected_inventory_revision')
+    selected = params.get('mods', [params['mod']] if 'mod' in params else [])
+    if 'mods' in params and (not isinstance(selected, list) or not 1 <= len(selected) <= _MAX_FILTERS):
+        raise ValueError('mods must contain 1 to 8 distinct exact native mod names')
+    for mod in selected:
+        if not isinstance(mod, str) or not mod or len(mod) > 512 or _CONTROL.search(mod):
+            raise ValueError('mod must be an exact nonempty native mod name')
         try:
             mod.encode('utf-8')
         except UnicodeError as error:
             raise ValueError('mod must be an exact valid native mod name') from error
+    if len(set(map(windows_name_key, selected))) != len(selected):
+        raise ValueError('Duplicate or case-equivalent backup filters')
     offset, limit = params.get('offset', 0), params.get('limit', 100)
     if type(offset) is not int or not 0 <= offset <= _MAX_MODS:
         raise ValueError('offset must be an integer from 0 to 10000')
@@ -168,7 +190,7 @@ def _parameters(params):
     if 'expected_inventory_revision' in params and (not isinstance(revision, str)
             or re.fullmatch(r'[0-9a-f]{64}', revision) is None):
         raise ValueError('expected_inventory_revision must be a returned inventory revision')
-    return mod, offset, limit, revision
+    return params.get('mods', params.get('mod')), offset, limit, revision
 
 
 def browse_native_mod_backups(organizer, params):
@@ -176,12 +198,14 @@ def browse_native_mod_backups(organizer, params):
 
     ``mod`` is an exact name filter, including exact names of explicitly labelled
     association candidates.  A missing original can still have listed backups.
+    A batch shares both complete reads and pages their sorted union once.
     Use ``expected_inventory_revision`` to refuse changed metadata between pages.
     """
-    selected, offset, limit, expected_revision = _parameters(params)
+    requested, offset, limit, expected_revision = _parameters(params)
+    batch = 'mods' in params
+    filters = requested if batch else ([requested] if requested is not None else [])
     model = _read_model(organizer)
-    if _read_model(organizer) != model:
-        raise RuntimeError('Native backup inventory changed during inspection; no partial inventory returned')
+    _read_model(organizer, compare=model)
     revision = hashlib.sha256(json.dumps(model, sort_keys=True, ensure_ascii=False,
                                         separators=(',', ':')).encode('utf-8')).hexdigest()
     if expected_revision is not None and expected_revision != revision:
@@ -190,30 +214,45 @@ def browse_native_mod_backups(organizer, params):
     for entry in model['entries']:
         names.setdefault(windows_name_key(entry['name']), []).append(entry)
     backups = [entry for entry in model['entries'] if entry['isBackup']]
-    selection = {'mod': selected, 'status': 'not_requested'}
-    matched = backups
-    if selected is not None:
+    selections = {}
+    exact_keys = set()
+    for selected in filters:
         selected_key = windows_name_key(selected)
         candidates = names.get(selected_key, [])
         exact = next((entry for entry in candidates if entry['name'] == selected), None)
+        if exact:
+            exact_keys.add(selected_key)
+        selection = selections[selected_key] = {'mod': selected}
         selection['status'] = 'resolved' if (exact and len(candidates) == 1
             and not any(exact[flag] for flag in ('isBackup', 'isForeign', 'isOverwrite', 'isSeparator'))
             and not _ordinary_name_problem(selected) and _direct_child(exact, model['mods_root'])) else 'unresolved'
         selection['reason'] = ('Exact ordinary mod name exists in the native model; backup associations remain inferred'
                                if selection['status'] == 'resolved' else
                                'No exact ordinary original was resolved; matching inferred or candidate names may still be shown')
-        def matches(entry):
+        if batch:
+            selection['matched_backups'] = 0
+    page, matched = [], 0
+    for entry in backups:
+        if filters:
             inferred = _inferred_name(entry)
-            # A resolved target must equal the inferred name. An exact native
-            # candidate also matches even if association evidence is incomplete.
-            return (selected == inferred or (exact is not None and inferred is not None
-                                             and windows_name_key(inferred) == selected_key))
-        matched = [entry for entry in backups if matches(entry)]
-    page = [{'name': entry['name'], 'display_name': entry['display_name'],
-             'path': entry['path'], 'native_is_backup': True,
-             'association': _associate(entry, names, model['mods_root']),
-             'content_verified': False, 'historical_completeness': 'unknown',
-             'restore_ready': False} for entry in matched[offset:offset + limit]]
+            key = windows_name_key(inferred) if inferred is not None else None
+            # Include an exact native candidate even for an ambiguous mapping.
+            if key not in selections or (key not in exact_keys and inferred != selections[key]['mod']):
+                continue
+            if batch:
+                selections[key]['matched_backups'] += 1
+        matched += 1
+        if offset < matched <= offset + limit:
+            row = {'name': entry['name'], 'display_name': entry['display_name'],
+                   'path': entry['path'], 'native_is_backup': True,
+                   'association': _associate(entry, names, model['mods_root']),
+                   'content_verified': False, 'historical_completeness': 'unknown',
+                   'restore_ready': False}
+            if batch:
+                row['matched_mod'] = selections[key]['mod']
+            page.append(row)
+    selection = ({'filters': list(selections.values())} if batch else
+                 {'filter': next(iter(selections.values()), {'mod': None, 'status': 'not_requested'})})
     return {'read_only': True, 'scope': 'Native MO2 mod-content backup metadata; not bridge snapshots or external backups',
             'mo2_version': model['mo2_version'], 'mods_root': model['mods_root'],
             'model_inventory_complete': True, 'inventory_revision': revision,
@@ -221,7 +260,7 @@ def browse_native_mod_backups(organizer, params):
             'revision_scope': 'Native names, paths and classification only; excludes file contents and profile states',
             'content_checked': False, 'historical_backup_completeness': 'unknown', 'restore_supported': False,
             'path_verification': 'Lexical metadata comparison only; filesystem links and directory contents were not inspected',
-            'filter': selection, 'total_backups': len(backups), 'matched_backups': len(matched),
+            **selection, 'total_backups': len(backups), 'matched_backups': matched,
             'offset': offset, 'limit': limit, 'returned': len(page),
-            'next_offset': offset + len(page) if offset + len(page) < len(matched) else None,
+            'next_offset': offset + len(page) if offset + len(page) < matched else None,
             'backups': page}

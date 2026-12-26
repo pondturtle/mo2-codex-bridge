@@ -2,6 +2,19 @@
 
 Each entry compares a published version with the previous published version.
 
+## 0.5.4 Beta
+
+**A full independent review of 0.5.4 has not been completed.** This beta includes the following changes since 0.5.0.
+
+- Numeric priority moves check which mod would supply each affected plugin. The bridge can refuse a move if the new provider needs a missing master.
+- Replacement previews warn when several other mods could take over a plugin. File conflict checks recheck the winning mod for individual paths.
+- Mod removal and changes to dependent plugins require evidence that MO2 is idle. Shared renames check for ambiguous profile entries and external references.
+- Compact diagnostics can summarize plugin problems and show remaining plugin slots. You can also request mod flags and game details.
+- Refresh waits use a single deadline. After an interrupted update or partial change, the bridge keeps the original job ID and remaining checks visible.
+- Before changing a setup, the bridge checks the managed game and load order method. Changes still require Skyrim Special Edition.
+
+The shared rename limits are unchanged. A missing-master refusal during a priority move can incorrectly say “Restore”. The move is still blocked.
+
 ## 0.5
 
 ### Performance and token use

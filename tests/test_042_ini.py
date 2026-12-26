@@ -126,8 +126,13 @@ class ProfileConfiguration(unittest.TestCase):
         for params in ({'scope': 'mod', 'mod': 'A'}, {'scope': 'overwrite'}):
             params['path'] = 'ordinary.cfg'
             self.assertFalse(self.ops.dispatch('read_config', params)['exists'])
+            # Creating a file triggers a native refresh, even outside the profile.
+            with self.assertRaisesRegex(ValueError, 'Skyrim SE only'):
+                self.change('write_config', **params, text='new', expected_sha256=None)
+            self.game.gameShortName = lambda: 'SkyrimSE'
             written = self.change('write_config', **params, text='new', expected_sha256=None)
             self.assertFalse(self.restore(written)['exists'])
+            self.game.gameShortName = lambda: 'Other'
 
     def test_declared_windows_paths_supply_only_the_local_leaf(self):
         external = self.root / 'documents'

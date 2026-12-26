@@ -129,7 +129,7 @@ class CompactSavedProfileTests(unittest.TestCase):
             report = self.inspect(compact=True)
         self.assertEqual(report['status'], 'inconclusive')
         self.assertEqual(report['files'], {})
-        self.assertEqual(report['next_read_only_check'], {'action': 'snapshot', 'params': {}})
+        self.assertEqual(report['next_read_only_check'], {'action': 'status', 'params': {'compact': True}})
 
     def test_invalid_options_refused_before_any_snapshot(self):
         with patch.object(self.ops, 'snapshot', side_effect=AssertionError('unexpected snapshot')):

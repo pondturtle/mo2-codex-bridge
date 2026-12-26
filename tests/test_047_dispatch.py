@@ -44,7 +44,9 @@ class ToggleDispatch(base.OperationFixture):
     def test_preview_and_round_trip_sole_winner_then_check_both_lists(self):
         self.add()
         with patch.object(self.ml, 'setActive') as setter:
-            plan = self.preview()
+            # Start on a whole second so this is the exact 600 s control.
+            with patch('mo2_codex_bridge.mod_change_previews.time', monotonic=lambda: 10):
+                plan = self.preview()
             setter.assert_not_called()
         self.assertEqual(plan['added_plugins'], ['New.esp'])
         self.assertEqual(plan['required_masters'], ['Child.esp'])
@@ -52,7 +54,8 @@ class ToggleDispatch(base.OperationFixture):
         self.assertNotIn('header_sha256', json.dumps(plan))
         self.assertFalse(self.backups.exists())
         original = {key: (self.folder/key).read_bytes() for key in ('modlist.txt', 'plugins.txt', 'loadorder.txt')}
-        receipt = self.toggle(plan_token=plan['plan_token'])
+        with patch('mo2_codex_bridge.mod_change_previews.time', monotonic=lambda: 11):
+            receipt = self.toggle(plan_token=plan['plan_token'])
         self.assertEqual(receipt['verified_plugin_files'], ['plugins.txt', 'loadorder.txt'])
         saved = self.backups / receipt['backup_id'] / 'saved-profile'
         self.assertEqual(original, {key: (saved/key).read_bytes() for key in original})

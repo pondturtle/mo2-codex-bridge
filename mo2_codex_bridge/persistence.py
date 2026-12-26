@@ -12,6 +12,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 from . import profile_usage
+from .game_capabilities import game_support
 from .plugin_identity import plugin_filename_key
 from .mod_persistence import MAX_PROFILE_LIST_BYTES
 from .profile_usage import MAX_TOTAL_BYTES, decode_profile_text, observe_saved_lists, wait_for_profile_save
@@ -184,8 +185,8 @@ class PluginPersistence:
             raise RuntimeError('Plugin persistence support unavailable; no plugin changes made')
         # This verifier implements Skyrim SE asterisk plugin-list semantics.
         game = organizer.managedGame()
-        if game.gameShortName().casefold() not in {'skyrimse'}:
-            raise RuntimeError('Verified plugin persistence supports Skyrim SE only')
+        if not game_support(game, mobase)['supported']:
+            raise RuntimeError('Verified plugin persistence supports Skyrim SE only with PluginsTxt')
         self.primary = set(map(plugin_filename_key, game.primaryPlugins()))
         # An unchanged request never signals MO2 to save. Keep the same
         # game restrictions and live checks without requiring a writable ESP.
@@ -275,6 +276,8 @@ class PluginPersistence:
         if before_write is not None:
             before_write()
             check_live()
+        if not game_support(self.o.managedGame(), self.m)['supported']:
+            raise RuntimeError('Managed game or load order mechanism changed before the save signal')
         if self.pl.setPriority(self.anchor, priority) is False:
             raise RuntimeError('MO2 rejected the save signal; plugin persistence is unconfirmed')
         check_live()

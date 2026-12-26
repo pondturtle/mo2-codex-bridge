@@ -340,7 +340,10 @@ class ProfileTests(RefreshFixture):
         (self.target / 'plugins.txt').write_bytes(b'*Caf\xe9.esp\r\n')
         (self.target / 'loadorder.txt').write_bytes(b'\xff\xff')
         with patch.object(profile_usage, '_SYSTEM_ENCODING', 'cp1250'):
-            self.assertEqual(self.change('select_profile', profile='Other')['profile'], 'Other')
+            with self.assertRaisesRegex(ValueError, 'Skyrim SE only'):
+                self.change('select_profile', profile='Other')
+        self.selector.assert_not_called()
+        self.assertFalse((self.root / 'data/backups').exists())
 
     def test_lost_target_lists_during_switch_are_not_fresh_evidence(self):
         populate = self.populate

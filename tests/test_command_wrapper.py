@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from mo2_codex_bridge.operations import Operations
 from mo2_codex_bridge.running_apps import RunningApplications
-from test_skse_exit import FakeHandle, FakeObserver, OTHER, TICKS
+from test_skse_exit import FakeGame, FakeHandle, FakeObserver, OTHER, TICKS
 
 CMD = r"C:\Windows\System32\cmd.exe"
 REQTIFICATOR = r"C:\fixture\Reqtificator.exe"
@@ -58,10 +58,11 @@ class CommandWrapperTests(unittest.TestCase):
             ops = Operations(None, None, data, None)
             ops.running = self.guard
             ops.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": [], "mo2_version": "2.5.2",
-                                        "paths": {"downloads": folder}})
+                                        "recovery_identity": {"game": "SkyrimSE"}, "paths": {"downloads": folder}})
             ops._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             ops.install_archive = Mock(return_value={"simulated": True})
             ops.o = Mock()
+            ops.o.managedGame.return_value = FakeGame()
             ops.o.modsPath.return_value = folder
             ops.o.modList.return_value.allMods.return_value = []
             archive = Path(folder) / "fixture.zip"

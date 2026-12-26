@@ -26,7 +26,7 @@ from .prospective_plugins import (
 from .removal_target import observe_empty_separator, observe_removal_target, validate_removal_target
 from .staged_payload import (
     StagedPayloadEvidenceChanged, StagedPayloadMismatch, StagedPayloadUnsupportedLayout,
-    capture_staged_payload_with_evidence,
+    capture_staged_payload_with_evidence, check_zip_activation_capacity,
     confirm_staged_payload_current, plugin_free_zip_layout, staged_directory_identity, verify_update_folders,
 )
 from .staged_recovery import (
@@ -148,7 +148,7 @@ class _Change:
             self.mod_saves.before_first_refresh(data, self.progress['staged_mod'])
         else:
             self.mod_saves.check(data)
-        self.ops.refresh()
+        self.ops.refresh_profile(self.before)
         return self.guard()
 
     def refresh_origin(self):
@@ -259,6 +259,7 @@ class _Change:
             # A revocation inside the saved-list or recovery checks must
             # stop this setter even if the earlier policy check passed.
             self.ops.check_write_policy()
+            self.ops.check_game(self.before)
             self.progress['changes_may_have_occurred'] = True
 
     def step(self, stage, *, mutating=False):
@@ -339,11 +340,11 @@ def available_mod_name(ops, value, *, separator=False):
     raise ValueError('A mod or separator with this name already exists')
 
 
-def _archive_hash(ops, path):
+def _archive_hash(ops, path, *, inspect=None):
     verifier = getattr(ops, 'archive_verifier', None)
     if verifier is None:
-        return archive_identity(path)
-    return verifier.hash(path)
+        return archive_identity(path, inspect=inspect)
+    return verifier.hash(path, inspect=inspect)
 
 
 def _same_archive(ops, path, expected):
@@ -454,7 +455,12 @@ def _install_plan(ops, params, *, update=False):
     name, archive, priority, expected_hash, acknowledged = _install_arguments(ops, params, update=update)
     with ExitStack() as source_pin:
         pinned = source_pin.enter_context(pin_install_archive(archive))
-        identity = _archive_hash(ops, archive)
+        # Updates always install disabled. Check the original activation
+        # request before creating an intent or handing anything to MO2.
+        activate = params.get('activate_update' if update else 'active')
+        inspect = (partial(check_zip_activation_capacity, expected_hash=expected_hash)
+                   if activate and archive.suffix.casefold() == '.zip' else None)
+        identity = _archive_hash(ops, archive, inspect=inspect)
         if pinned is not None:
             require_matching_archive_identity(pinned, identity)
         plan = {'name': name, 'archive': archive, 'archive_identity': identity,
@@ -587,13 +593,17 @@ def create_separator(ops, params, backup):
         change.step('create-separator')
         ops.check_write_policy()
         ops._check_passive_reload(change.before, proof)
+        ops.check_game(change.before)
         change.progress['changes_may_have_occurred'] = True
+        ops._model_refresh_required = True
         created = ops.o.createMod(ops.m.GuessedString(name))
         if created is None:
             raise RuntimeError('MO2 did not create the separator')
         change.completed(created=name)
-        change.guard()
-        ops.refresh()
+        change.guard_context()
+        change.step('refresh-after-separator-creation')
+        ops.refresh_profile(change.before)
+        ops._model_refresh_required = False
         current = change.guard()
         if not ops.mod(name).isSeparator():
             raise RuntimeError('MO2 did not recognize the new separator')
@@ -646,12 +656,15 @@ def remove_empty_separator(ops, params, backup):
             change.guard_context()
             change.step('native-remove')
             finish()
+            ops.check_game(before)
             change.progress['changes_may_have_occurred'] = True
+            ops._model_refresh_required = True
             removed = remove(mod)
         change.completed(native_remove_returned=bool(removed), mod=name)
         change.guard_context()
         change.step('refresh-after-native-remove')
-        ops.refresh()
+        ops.refresh_profile(before)
+        ops._model_refresh_required = False
         if not removed:
             raise RuntimeError('MO2 did not confirm separator removal; inspect the folder and saved state')
         change.step('verify-removed-mod-save')
@@ -808,7 +821,7 @@ def _settle_install(change, plan):
         # No public directory generation ID. Before relying on the active
         # tree, require one observed rebuild after the folder was established.
         change.step('rebuild-after-install')
-        ops.refresh()
+        ops.refresh_profile(change.before)
         return _staged_model(change, change.guard(), name)
     except Exception as error:
         failure = dict(getattr(error, 'bridge_failure', {}))
@@ -869,6 +882,7 @@ def _install(change, plan, *, check_saved_profile, release_source_pin, stage_sou
             # Native MO2 receives the path with its original sharing behavior.
             release_source_pin()
         ops.check_write_policy()
+        ops.check_game(change.before)
         # Final check after callbacks and pin release. No organizer work between
         # this check and installMod. The job may already own a recovery record.
         check_install_source(archive, change.before['paths']['downloads'])
@@ -1314,6 +1328,11 @@ def update_archive(ops, params, backup, *, check_saved_profile, backup_revision)
             _write_update_checkpoint(change, checkpoint, 'completed')
         change.check_update_folders()
         result['archive_origin'] = change.check_origin()
+        # The disabled stage and the final activation are separate commits.
+        # A non-reused final commit omits the reuse flag. Do not inherit it.
+        if activate:
+            result.pop('reused_saved_plugin_lists', None)
+            result.pop('commit_method', None)
         return {**result, **verified, **payload}
 
 
@@ -1396,6 +1415,7 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
         _fields(params, {'mod', 'acknowledge_shared_folder', 'expected_removal_scope'})
         if params.get('acknowledge_shared_folder') is not True:
             raise ValueError('Removing a mod affects every profile. Explicitly acknowledge_shared_folder=true.')
+        ops._require_index_idle()
         ops.check_removal_policy()
         name = params['mod']
         scope = capture_removal_scope(ops, name)
@@ -1412,6 +1432,7 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
         report('validating-removal-target')
         with observe_removal_target(root, identity) as verify_current:
             evidence = ops.archive_verifier.run(validate_removal_target, root, identity)
+            ops._require_index_idle()
             current = change.guard(unchanged=True)
             with observe_removal_scope(ops, scope, partial(change.confirm_profile, check_saved_profile)):
                 mod = ops.mod(name, writable=True)
@@ -1423,11 +1444,17 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
                 ops.check_removal_policy()
                 change.retain_locks(check_lock_plan(ops, current, plan['order'], plan['states']))
                 _check_removal_providers(ops, current, plan, root, evidence)
+                # removeMod reaches shell deletion before any saving refresh.
+                # Refuse an overlap while the scope and target are still observed.
+                ops._require_index_idle()
+                ops.check_removal_policy()
                 change.guard_context()
             verify_current(evidence)
+            ops.check_game(change.before)
             # Only native removal can change state. Checks above may refuse
             # permission or a scope change without changing any mod files.
             change.progress['changes_may_have_occurred'] = True
+            ops._model_refresh_required = True
             removed = mods.removeMod(mod)
         change.completed(native_remove_returned=bool(removed),mod=name)
         if not removed:
@@ -1435,7 +1462,8 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
         change.guard_context()
         change.step('refresh-after-native-remove')
         report('refreshing-after-removal')
-        ops.refresh()
+        ops.refresh_profile(change.before, removal=True)
+        ops._model_refresh_required = False
         change.guard_context()
 
         report('verifying-removal-saved-state')
@@ -1455,7 +1483,10 @@ def remove_mod(ops, params, backup, *, check_saved_profile):
         plugin_save = PluginPersistence(ops.o, ops.m, ops.wait_until)
 
         def before_write():
+            ops._require_index_idle()
             ops.check_write_policy()
+            if not ops.permanent_removal_enabled():
+                raise RuntimeError('Permanent removal was disabled before saving plugin lists')
             change.guard_context()
             verify_retained_locks(ops, change.plugin_locks)
             change.require_plugin_save(survivors)

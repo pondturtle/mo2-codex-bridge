@@ -171,7 +171,7 @@ class InstallerChoiceTests(unittest.TestCase):
         self.profile, self.allow = 'Test Profile', True
         self.owner = types.SimpleNamespace(busy=True, archive_native_active=True, active_job={'job_id': 'fixtureinstall', 'action': 'install_archive',
             'params': {'expected_profile': 'Test Profile', 'name': 'fixture AI MADE'}}, name=lambda: 'bridge',
-            connection_allows_write=lambda: True, ops=types.SimpleNamespace(running=set()), organizer=types.SimpleNamespace(
+            connection_allows_write=lambda: True, ops=types.SimpleNamespace(running=set(), check_game=lambda: None), organizer=types.SimpleNamespace(
                 profileName=lambda: self.profile, pluginSetting=lambda *_: self.allow))
         self.dialog = Dialog()
         Application.dialog = self.dialog

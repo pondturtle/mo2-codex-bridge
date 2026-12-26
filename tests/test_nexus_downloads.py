@@ -16,7 +16,7 @@ from mo2_codex_bridge import nexus_downloads
 from mo2_codex_bridge.operations import Operations, READ_ACTIONS, WRITE_ACTIONS
 from client import MUTATING_ACTIONS
 from mcp_server import READ, WRITE, dispatch as mcp_dispatch
-from test_bridge import ModState, Organizer, PluginState
+from test_bridge import LoadOrderMechanism, ModState, Organizer, PluginState
 
 
 MOD_URL = "https://www.nexusmods.com/skyrimspecialedition/mods/91"
@@ -87,6 +87,7 @@ class DownloadsFixture(TestCase):
         self.organizer = Organizer(self.root)
         self.organizer.managedGame = lambda: SimpleNamespace(
             gameShortName=lambda: "SkyrimSE", gameNexusName=lambda: "skyrimspecialedition",
+            loadOrderMechanism=lambda: LoadOrderMechanism.PluginsTxt,
             primaryPlugins=lambda: ["Master.esm"],
         )
         self.organizer.appVersion = lambda: SimpleNamespace(displayString=lambda *_: "2.5.2")
@@ -238,7 +239,7 @@ class DownloadsFixture(TestCase):
         first = self.bridge.files({"url": MOD_URL, "limit": 1})
         self.assertEqual(first["status"], "available")
         self.assertEqual((first["total"], first["next_offset"]), (3, 1))
-        second = self.bridge.files({"url": MOD_URL, "offset": 1, "limit": 1})
+        second = self.bridge.files({"url": MOD_URL, "offset": 1, "limit": 1, "catalog_id": first["catalog_id"]})
         self.assertEqual(second["files"][0]["url"], FILE_URL)
         self.assertEqual(second["files"][0]["version"], "2")
         self.assertEqual(self.native.requests, [])

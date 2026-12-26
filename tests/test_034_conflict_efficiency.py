@@ -188,6 +188,8 @@ class ConflictEfficiencyTests(unittest.TestCase):
         self.file('b.dds')
         (self.root / 'mods/A/a.dds').touch()
         (self.root / 'mods/A/b.dds').touch()
+        from test_conflict_reporting import confirm_loose
+        confirm_loose(self.organizer, self.root / 'mods/A', ['a.dds', 'b.dds'], ['A'])
         lookups = []
         for mod in self.organizer.ml.mods.values():
             lookup = Mock(wraps=mod.newestVersion)

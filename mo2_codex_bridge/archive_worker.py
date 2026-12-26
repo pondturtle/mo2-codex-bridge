@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -45,10 +46,11 @@ def archive_path(value):
     return path
 
 
-def _archive_conflict():
+def _archive_conflict(*, unfinished):
     error = ValueError('Another download uses this archive name. Check Downloads. '
                        'Use a uniquely named external archive and verify its checksum before retrying.')
-    error.bridge_failure = {'reason': 'archive_name_conflict'}
+    error.bridge_failure = {'reason': 'archive_name_conflict',
+                            'detail': 'unfinished_name_collision' if unfinished else 'archive_name_collision'}
     return error
 
 
@@ -79,7 +81,7 @@ def check_install_source(archive, downloads, *, preflight=False):
                 (root / leaf).lstat()
             except FileNotFoundError:
                 continue
-            raise _archive_conflict()
+            raise _archive_conflict(unfinished=leaf != archive.name)
         # InstallationManager reads the sibling even for external archives.
         # Inspect the entry only. MO2 owns reading and updating the companion.
         try:
@@ -132,28 +134,35 @@ def _installed_ids(raw):
     return values[r'1\modid'], values[r'1\fileid']
 
 
-def _origin_failure(*, oversized=None):
+def _origin_failure(detail, *, oversized=None):
     message = (f'{oversized} exceeds the 1 MiB verification limit after installation.' if oversized else
                'Cannot confirm the installed archive source.')
     error = RuntimeError(f'{message} Inspect the original job with mo2_job and check the staged mod '
                          'and Downloads before changing activation. Do not reinstall.')
-    error.bridge_failure = {'reason': 'installed_archive_origin_unverified'}
+    error.bridge_failure = {'reason': 'installed_archive_origin_unverified', 'detail': detail}
     if oversized:
-        error.bridge_failure.update(detail='installed_meta_too_large' if oversized == 'meta.ini'
-                                    else 'download_meta_too_large', limit_bytes=_MAX_META_BYTES)
+        error.bridge_failure.update(limit_bytes=_MAX_META_BYTES)
     return error
 
 
 def _read_origin_file(path, evidence, parse):
+    installed = parse is _installed_ids
+    kind = 'installed_meta' if installed else 'download_meta'
     try:
         with _stable_read(path, _MAX_META_BYTES) as (stream, size):
             evidence[path] = _download_signature(stream)
-            return parse(_metadata_bytes(stream, size, [size]))
+            raw = _metadata_bytes(stream, size, [size])
+            try:
+                return parse(raw)
+            except ValueError as exc:
+                raise _origin_failure(kind + '_malformed') from exc
+    except FileNotFoundError as exc:
+        raise _origin_failure(kind + '_missing') from exc
     except ValueError as exc:
         # Obtain the actual limit diagnosis only on the failed path.
         if _file_info(path).st_size > _MAX_META_BYTES:
-            raise _origin_failure(oversized='meta.ini' if parse is _installed_ids else 'Download .meta') from exc
-        raise
+            raise _origin_failure(kind + '_too_large', oversized='meta.ini' if installed else 'Download .meta') from exc
+        raise _origin_failure(kind + '_unverified') from exc
 
 
 def _origin_metadata(archive, downloads, path, cancelled):
@@ -166,21 +175,22 @@ def _origin_metadata(archive, downloads, path, cancelled):
         # of sentinel IDs cannot establish any particular Nexus identity.
         if ids is not None:
             if not local:
-                raise ValueError('An external archive inherited download IDs')
+                raise _origin_failure('external_zero_ids' if ids == (0, 0) else 'external_inherited_ids')
             if max(ids) > 0:
                 if min(ids) <= 0 or max(ids) > 2147483647:
-                    raise ValueError('Incomplete or invalid installed download IDs')
+                    raise _origin_failure('invalid_download_ids')
                 companion = archive.with_name(archive.name + '.meta')
                 meta = _read_origin_file(companion, evidence, _metadata)
                 if (str(ids[0]), str(ids[1])) != (meta.get('modid'), meta.get('fileid')):
-                    raise ValueError('Native IDs disagree with the download')
+                    raise _origin_failure('download_ids_disagree')
             else:
                 ids = None
         return local, (path, ids, evidence)
     except (OSError, ValueError, RuntimeError) as exc:
         if getattr(exc, 'bridge_failure', {}).get('reason') == 'installed_archive_origin_unverified':
             raise
-        raise _origin_failure() from exc
+        detail = getattr(exc, 'bridge_failure', {}).get('detail', 'origin_metadata_unavailable')
+        raise _origin_failure(detail) from exc
 
 
 def installed_identity(archive, downloads, folder, cancelled):
@@ -200,7 +210,7 @@ class InstallOrigin:
         try:
             return all(pinned_path_change_signature(p, download=True) == sig for p, sig in self.files.items())
         except (OSError, ValueError, RuntimeError) as exc:
-            raise _origin_failure() from exc
+            raise _origin_failure('metadata_identity_unavailable') from exc
 
     def refresh(self, verifier):
         """Only changed metadata needs another worker. Recheck all guards after any wait."""
@@ -210,28 +220,36 @@ class InstallOrigin:
             local, (_, ids, files) = verifier.run(_origin_metadata, self.archive, self.downloads, self.path,
                                                    retry_interrupted=True)
         except ArchiveVerificationError as exc:
-            error = _origin_failure()
-            error.bridge_failure['detail'] = exc.reason
-            raise error from exc
+            raise _origin_failure(exc.reason) from exc
         # MO2 may save IDs late. Once confirmed they cannot disappear or
         # change, even if both files are edited to match each other.
-        if local != self.local or (self.ids is not None and ids != self.ids):
-            raise _origin_failure()
+        if local != self.local:
+            raise _origin_failure('download_location_changed')
+        if self.ids is not None and ids != self.ids:
+            raise _origin_failure('confirmed_ids_changed')
         self.ids, self.files = ids, files
 
     def check(self, mod):
         """Non-yielding check immediately before a setter or successful completion."""
         try:
             reported = mod.installationFile()
-            expected = Path(self.archive.name) if self.local else self.archive
-            if not isinstance(reported, str) or Path(reported) != expected:
-                raise ValueError('Unexpected native installation source')
-            if self.local != check_install_source(self.archive, self.downloads):
-                raise ValueError('The configured Downloads folder changed')
         except (OSError, ValueError, RuntimeError, AttributeError, TypeError) as exc:
-            raise _origin_failure() from exc
+            raise _origin_failure('native_source_unavailable') from exc
+        if not isinstance(reported, str) or not reported:
+            raise _origin_failure('native_source_unavailable')
+        expected = Path(self.archive.name) if self.local else self.archive
+        if Path(reported) != expected:
+            raise _origin_failure('native_basename_only' if Path(reported) == Path(self.archive.name)
+                                  else 'native_source_mismatch')
+        try:
+            local = check_install_source(self.archive, self.downloads)
+        except (OSError, ValueError, RuntimeError) as exc:
+            detail = getattr(exc, 'bridge_failure', {}).get('detail', 'downloads_unverified')
+            raise _origin_failure(detail) from exc
+        if self.local != local:
+            raise _origin_failure('download_location_changed')
         if not self._current():
-            raise _origin_failure()
+            raise _origin_failure('metadata_changed')
         return 'download_ids_match' if self.ids else 'path_only'
 
 
@@ -271,7 +289,7 @@ def validate_archive(value):
     return path
 
 
-def archive_identity(path, cancelled=None):
+def archive_identity(path, cancelled=None, *, inspect=None):
     if cancelled is not None and cancelled.is_set():
         raise RuntimeError("Archive verification cancelled")
     with _pinned_archive(path) as (stream, facts):
@@ -287,7 +305,10 @@ def archive_identity(path, cancelled=None):
             remaining -= len(chunk)
         if stream.read(1):
             raise ArchiveEvidenceChanged("Archive changed during verification")
-        return {**facts, "sha256": digest.hexdigest()}
+        identity = {**facts, "sha256": digest.hexdigest()}
+        if inspect is not None:
+            inspect(stream, identity, cancelled)
+        return identity
 
 
 @contextmanager
@@ -336,8 +357,9 @@ class ArchiveVerifier:
     def worker_active(self):
         return self._future is not None and not self._future.done()
 
-    def hash(self, path, *, retry_interrupted=False):
-        return self.run(archive_identity, path, retry_interrupted=retry_interrupted)
+    def hash(self, path, *, retry_interrupted=False, inspect=None):
+        task = archive_identity if inspect is None else partial(archive_identity, inspect=inspect)
+        return self.run(task, path, retry_interrupted=retry_interrupted)
 
     def run(self, task, *args, retry_interrupted=False, interrupt=None):
         """Run a bounded filesystem verification with no organizer calls."""

@@ -112,6 +112,7 @@ class GroupedConflictTests(unittest.TestCase):
 
         self.organizer.getFileOrigins = origins
         self.organizer.resolvePath = resolve
+        fixtures.confirm_loose(self.organizer, self.mod_folder, ['a', 'b'], ['B'])
         rows = self.group(paths)['conflicts']
         self.assertEqual([row['path'] for row in rows], paths)
         self.assertEqual([row['winner_evidence'] for row in rows], ['loose', 'not_indexed'] + ['unknown'] * 4 + ['loose'])
@@ -232,6 +233,7 @@ class GroupedConflictTests(unittest.TestCase):
         for name in names:
             self.file(name)
         self.index(['B', 'Data', 'A', 'A', 'Český provider'], self.mod_folder)
+        fixtures.confirm_loose(self.organizer, self.mod_folder, names[:-1], ['B', 'Data', 'A', 'A', 'Český provider'])
         self.organizer.resolvePath = lambda name: '' if name == names[-1] else str(self.mod_folder / name)
 
         for action, args in [('file_conflict', {'paths': names}), ('mod_conflicts', {'mod': 'B'})]:

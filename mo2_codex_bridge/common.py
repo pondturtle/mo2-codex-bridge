@@ -6,7 +6,7 @@ import re
 import tempfile
 from pathlib import Path
 
-VERSION = '0.5.0'
+VERSION = '0.5.4'
 MAX_BACKUP_SNAPSHOT_BYTES = 16 * 1024 * 1024
 
 # The connector and plugin both load this dependency-free module. Preserve

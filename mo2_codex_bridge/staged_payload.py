@@ -187,6 +187,37 @@ def _zip_footer(stream, size):
     return count, offset
 
 
+def check_zip_activation_capacity(stream, identity, cancelled, *, expected_hash):
+    """Check declared budgets on the hash worker. This grants no activation authority."""
+    if expected_hash is not None and identity['sha256'] != expected_hash:
+        return  # The caller rejects the checksum first.
+    _check_cancelled(cancelled)
+    size = identity['bytes']
+    if size > _MAX_BYTES:
+        detail, amount, label = 'zip_source_too_large', size, 'Source ZIP'
+    else:
+        try:
+            count, offset = _zip_footer(stream, size)
+            with zipfile.ZipFile(stream) as archive:
+                if len(archive.infolist()) != count or archive.start_dir != offset:
+                    raise ValueError('Conflicting ZIP directory records')
+                total = sum(member.file_size for member in archive.infolist())
+        except (ValueError, zipfile.BadZipFile, struct.error, NotImplementedError, EOFError) as exc:
+            error = ValueError('Cannot establish the ZIP verification budget. No installation was attempted.')
+            error.bridge_failure = {'reason': 'zip_activation_directory_unverified'}
+            raise error from exc
+        if total <= _MAX_BYTES:
+            return
+        detail, amount, label = 'zip_unpacked_too_large', total, 'ZIP unpacked payload'
+    error = ValueError(f'{label} exceeds its verification limit. Nothing was installed. '
+                       'Request disabled staging separately for manual review.')
+    error.bridge_failure = {'reason': 'zip_activation_capacity_exceeded', 'detail': detail,
+                            'limit_bytes': _MAX_BYTES, 'source_bytes': size}
+    if detail == 'zip_unpacked_too_large':
+        error.bridge_failure['unpacked_bytes'] = amount
+    raise error
+
+
 def _safe_extra(data):
     offset = 0
     seen = set()

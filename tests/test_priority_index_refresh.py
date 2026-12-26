@@ -1,6 +1,7 @@
 """Verify priority updates against a MO2 index rebuilt independently of the mod list."""
 import ast
 import json
+import time
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -196,8 +197,9 @@ class PriorityRefreshTests(unittest.TestCase):
 
 
     def test_compatible_same_named_plugin_provider_can_change(self):
+        from test_operation_fixes import plugin_bytes
         for mod in self.ml.order:
-            (self.root / 'mods' / mod / 'Child.esp').write_bytes(mod.encode())
+            (self.root / 'mods' / mod / 'Child.esp').write_bytes(plugin_bytes(light=mod == 'A'))
         plugins = self.organizer.pl
         plugins.origin = lambda name: self.organizer.getFileOrigins(name)[0] if name == 'Child.esp' else 'Data'
         plugins.isLightFlagged = lambda name: name == 'Child.esp' and plugins.origin(name) == 'A'
@@ -275,11 +277,18 @@ class NativeRefreshWaitTests(unittest.TestCase):
         organizer = Organizer()
 
         class Loop:
+            stopped = False
+
             def quit(self):
-                pass
+                self.stopped = True
 
             def exec(self):
                 organizer.finish()
+                if not self.stopped:
+                    # A dropped callback models an actual timer signal. Separate
+                    # fixtures cover application exit without a timer signal.
+                    with patch('time.monotonic', return_value=time.monotonic() + 15.1):
+                        timer.timeout.connect.call_args.args[0]()
 
         timer = Mock()
         globals_ = {'QEventLoop': Loop, 'QTimer': lambda: timer}

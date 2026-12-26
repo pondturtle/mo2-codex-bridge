@@ -120,6 +120,8 @@ class CatalogTests(TestCase):
             self.assertIs(small.pop("compact"), True)
             full = self.bridge.files(params)
             self.assertEqual(full, self.bridge.files(dict(params, compact=False)))
+            if offset == 0:
+                query["catalog_id"] = full["catalog_id"]
             compact_rows = small.pop("files")
             full_rows = full.pop("files")
             self.assertEqual(full, small)

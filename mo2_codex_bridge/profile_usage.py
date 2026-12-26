@@ -36,9 +36,14 @@ MAX_SETTINGS_BYTES = 1024 * 1024
 _REPARSE = 0x400
 
 
-def _bounded(values, maximum, label):
+def _bounded(values, maximum, label, *, total_limit=None):
     result = list(islice(iter(values), maximum + 1))
     if len(result) > maximum:
+        if total_limit is not None:
+            # The local allowance can be the remainder of a larger tree walk.
+            count, unit = total_limit
+            raise ValueError(f'{label} exceeds the report limit of {count} {unit}. '
+                             f'Observed at least {count + 1}. Scan incomplete.')
         raise ValueError(label + ' exceeds the report limit')
     return result
 

@@ -5,7 +5,7 @@ import json
 import ntpath
 import re
 
-from .common import READ_ACTION_NAMES, VERSION, WRITE_ACTION_NAMES, safe_existing_name
+from .common import READ_ACTION_NAMES, VERSION, WRITE_ACTION_NAMES, removed_action_message, safe_existing_name
 from .plugin_identity import windows_name_key
 
 
@@ -46,16 +46,32 @@ def _metadata(value, *, archive=False, version=False):
     return value
 
 
-def game_details(ops):
+def game_details(ops, support=None):
     """Report declarations only. Do not repair INIs, resolve paths or guess a loader."""
-    from .configuration_encoding import declared_inis, is_skyrim_se
+    from .configuration_encoding import ini_basenames
+    from .game_capabilities import declaration_inis, game_support, is_skyrim_se, load_order_mechanism
 
     game = _optional(ops.o, 'managedGame')
-    short = _metadata(_optional(game, 'gameShortName'))
+    support = support or game_support(game, ops.m)
+    short = _metadata(support['game'])
     result = {'game': short, 'binary': None, 'loader': None, 'profile_inis': None,
-              'scope': 'MO2 declarations only. Null means unavailable or unsupported.'}
-    if not is_skyrim_se(short):
+              'load_order_mechanism': support['load_order_mechanism'],
+              'light_plugins': None, 'medium_plugins': None,
+              'scope': 'MO2 declarations only. Null means unavailable or unverified. No permission implied.'}
+    expected = declaration_inis(short)
+    if not expected or _optional(game, 'gameShortName') != short:
         return result
+    if not is_skyrim_se(short):
+        result['load_order_mechanism'] = load_order_mechanism(game, ops.m)
+    try:
+        feature_type = ops.m.GamePlugins
+        feature = ops.o.gameFeatures().gameFeature(feature_type)
+    except Exception:
+        feature = None
+    for kind in ('light', 'medium'):
+        supported = _optional(feature, kind + 'PluginsAreSupported')
+        if type(supported) is bool:
+            result[kind + '_plugins'] = supported
     for field, owner, getter in (('binary', game, 'binaryName'),
                                  ('loader', _optional(ops.running, 'script_extender'), 'loaderName')):
         name = _optional(owner, getter)
@@ -63,23 +79,84 @@ def game_details(ops):
                 and _metadata(name[:-4])):
             result[field] = name
     try:
-        result['profile_inis'] = list(declared_inis(game).values())
+        result['profile_inis'] = list(ini_basenames(game.iniFiles(), expected).values())
     except Exception:
         pass  # Unknown rather than leaking an exception containing a local path.
     return result
 
 
-def mod_details(mod):
-    def version(getter):
-        info = _optional(mod, getter)
-        if _optional(info, 'isValid') is False:
-            return None
-        return _metadata(_optional(info, 'displayString'), version=True)
+def _display_version(info):
+    if _optional(info, 'isValid') is False:
+        return None
+    return _metadata(_optional(info, 'displayString'), version=True)
 
-    return {'version': version('version'), 'latest_known_version': version('newestVersion'),
-            'repository': _metadata(_optional(mod, 'repository')),
-            'game_name': _metadata(_optional(mod, 'gameName')),
-            'installation_archive': _metadata(_optional(mod, 'installationFile'), archive=True)}
+
+def _cached_tracking(mod, binding):
+    # TrackedState has three values. A truthy enum can also mean unknown.
+    try:
+        enum = binding.TrackedState
+        value = mod.trackedState()
+        if type(value) is enum and value != enum.TRACKED_UNKNOWN and enum.TRACKED_TRUE != enum.TRACKED_FALSE:
+            if value == enum.TRACKED_TRUE:
+                return True
+            if value == enum.TRACKED_FALSE:
+                return False
+    except Exception:
+        pass
+    return None
+
+
+def _mod_flags(mod, latest, binding, state, row):
+    """Use MO2's existing state sample and cached local notices only."""
+    def bit(name):
+        try:
+            flags = binding.ModState
+            if hasattr(flags, 'EXISTS') and not (state & flags.EXISTS):
+                return None
+            return bool(state & getattr(flags, name))
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return None
+
+    details = {'mo2_empty': bit('EMPTY'), 'mo2_essential': bit('ESSENTIAL'),
+               'tracked': None, 'ignored_version': None, 'ignores_latest': None}
+    if row['foreign'] or row['overwrite'] or row['separator']:
+        return details
+    details['tracked'] = _cached_tracking(mod, binding)
+    ignored = _optional(mod, 'ignoredVersion')
+    valid = _optional(ignored, 'isValid')
+    if valid is True:
+        details['ignored_version'] = _metadata(_optional(ignored, 'displayString'), version=True)
+    if _optional(latest, 'isValid') is True:
+        if valid is False:
+            details['ignores_latest'] = False
+        elif valid is True and type(ignored) is type(latest):
+            try:
+                # Match ModInfoRegular::updateAvailable, including native version equivalence.
+                match = ignored == latest
+                if type(match) is bool:
+                    details['ignores_latest'] = match
+            except Exception:
+                pass
+    return details
+
+
+def mod_details(mod, *, flags=None, native_details=True):
+    latest = _optional(mod, 'newestVersion')
+    result = {'version': _display_version(_optional(mod, 'version'))}
+    if flags is not None:
+        result.update(_mod_flags(mod, latest, *flags))
+    if not native_details:
+        return result
+    result.update(latest_known_version=_display_version(latest),
+                  repository=_metadata(_optional(mod, 'repository')),
+                  game_name=_metadata(_optional(mod, 'gameName')),
+                  installation_archive=_metadata(_optional(mod, 'installationFile'), archive=True))
+    if callable(getattr(mod, 'categories', None)):
+        names = _optional(mod, 'categories')
+        clean = ([_metadata(name) for name in names] if isinstance(names, (list, tuple))
+                 and len(names) <= 64 else None)
+        result['categories'] = clean if clean is not None and all(clean) else None
+    return result
 
 
 def extension_confirmed(model, name, suffix, details):
@@ -126,6 +203,9 @@ def _focused(ops, p, kind):
     if not plugin and kind != 'mods':
         raise ValueError('Specify mods or plugins')
     search = 'search' in p
+    flags = p.get('include_mod_flags', False)
+    if type(flags) is not bool or ('include_mod_flags' in p and (plugin or search)):
+        raise ValueError('include_mod_flags must be a boolean on exact or names mod inventory')
     details = p.get('native_details', False)
     if type(details) is not bool:
         raise ValueError('native_details must be a boolean')
@@ -139,7 +219,7 @@ def _focused(ops, p, kind):
     else:
         single = 'exact' in p
         wanted = [p['exact']] if single else p['names']
-        if (p.keys() - {'kind', 'compact', 'native_details', 'exact' if single else 'names'}
+        if (p.keys() - {'kind', 'compact', 'native_details', 'include_mod_flags', 'exact' if single else 'names'}
                 or not isinstance(wanted, list) or not 1 <= len(wanted) <= 8):
             raise ValueError('Use exact or names with 1–8 distinct exact names')
         for name in wanted:
@@ -187,7 +267,7 @@ def _focused(ops, p, kind):
             mod = model.getMod(name)
             if mod is None or (not mod.isForeign() and mod.name() != name):
                 raise ValueError('Inventory incomplete. The exact mod is unavailable or changed.')
-            items.append(ops._mod_row(model, name, mod, native_details=details))
+            items.append(ops._mod_row(model, name, mod, native_details=details, include_mod_flags=flags))
     if names != tuple(get_names()) or profile != (o.profileName(), o.profilePath()):
         raise ValueError('Inventory or active profile changed during inspection')
     result = {'profile': profile[0], 'kind': kind, 'total': len(names), 'matched': len(found),
@@ -411,6 +491,70 @@ def _page_start(ops, params, revision):
     return start, token
 
 
+def _version_hint(mod):
+    # Use native VersionInfo comparison. MO2's private Nexus file-status flags
+    # are not exposed by IModInterface, so this is strictly a local lead.
+    try:
+        newest = mod.newestVersion()
+        if not newest.isValid():
+            return 'unknown'
+        ignored = mod.ignoredVersion()
+        if ignored.isValid() and ignored == newest:
+            return 'ignored'
+        installed = mod.version()
+        if not installed.isValid():
+            return 'unknown'
+        if installed < newest:
+            old = _metadata(installed.displayString(), version=True)
+            new = _metadata(newest.displayString(), version=True)
+            if old and new and old != new:
+                return old, new
+            return 'unknown'
+        return 'no_notice'
+    except Exception:
+        return 'unknown'
+
+
+def _version_leads(ops, params, limit):
+    if (params.get('kind') != 'mods' or params['version_leads'] is not True
+            or params.keys() - {'kind', 'version_leads', 'cursor', 'limit', 'compact'}
+            or type(limit) is not int or not 1 <= limit <= 100):
+        raise ValueError('Use kind mods, version_leads:true with optional limit 1–100 and cursor')
+    _require_cursor(params)
+    o = ops.o
+    profile = o.profileName(), o.profilePath()
+    if not all(profile):
+        raise ValueError('Active profile unavailable for inventory')
+    model = o.modList()
+    names = tuple(model.allModsByProfilePriority())
+    counts = dict(ignored=0, unknown=0, excluded=0, no_notice=0)
+    leads = []
+    for name in names:
+        mod = model.getMod(name)
+        if mod is None:
+            hint = 'unknown'
+        elif mod.isSeparator() or mod.isForeign() or mod.isOverwrite() or mod.isBackup():
+            hint = 'excluded'
+        else:
+            hint = _version_hint(mod) if mod.name() == name else 'unknown'
+        if isinstance(hint, tuple):
+            leads.append({'name': name, 'version': hint[0], 'latest_known_version': hint[1]})
+        else:
+            counts[hint] += 1
+    if profile != (o.profileName(), o.profilePath()) or names != tuple(model.allModsByProfilePriority()):
+        raise ValueError('Inventory or active profile changed during inspection')
+    start, token = _page_start(ops, params, (profile, counts, leads))
+    end = min(start + limit, len(leads))
+    result = dict(profile=profile[0], kind='mods', version_leads=True, total=len(names), **counts,
+                  items=leads[start:end], matched=len(leads), remaining=len(leads) - end,
+                  scope='Local hints only. Verify the exact file and variant independently. No notice does not mean current.')
+    if counts['unknown']:
+        result['incomplete'] = True
+    if end < len(leads):
+        result['next_read_only_check'] = {'action': 'inventory', 'params': {**params, 'cursor': token(end)}}
+    return result
+
+
 def inventory(ops, params):
     kind = params.get('kind')
     query = params.get('query', '')
@@ -418,6 +562,8 @@ def inventory(ops, params):
     compact = params.get('compact', False)
     if type(compact) is not bool:
         raise ValueError('compact must be a boolean')
+    if 'version_leads' in params:
+        return _version_leads(ops, params, limit)
     if kind == 'overwrite':
         return _overwrite(ops, params)
     if params.keys() & {'exact', 'names', 'search'}:
@@ -465,6 +611,104 @@ def inventory(ops, params):
     if end < len(hits):
         result['next_read_only_check'] = {'action': 'inventory', 'params': {**filters, 'cursor': token(end)}}
     return _compact_inventory(result) if compact else result
+
+
+class ConflictSummary:
+    """Aggregate only the checked page, without keeping every path or origin list."""
+
+    def __init__(self):
+        self.by_type = {}
+        self.competitors = {}
+        self.relationships = {}
+        self.examples = {}
+        self.other = 0
+        self.unverified_sources = 0
+
+    def append(self, report):
+        path = report['path']
+        relationship = report['relationship']
+        self.relationships[relationship] = self.relationships.get(relationship, 0) + 1
+        if relationship not in self.examples:
+            example = {'path': path}
+            for field in ('current_winner', 'winner_evidence', 'reason'):
+                if report.get(field):
+                    example[field] = report[field]
+            self.examples[relationship] = example
+        if report['winner_evidence'] == 'provider_only':
+            self.unverified_sources += 1
+        # Don't present rivals on a contradictory row as verified conflicts.
+        if relationship == 'unknown':
+            return
+        ext = ntpath.splitext(path)[1].lower()
+        kind = ext if re.fullmatch(r'\.[a-z0-9_]{1,16}', ext) else '(other)'
+        self.by_type[kind] = self.by_type.get(kind, 0) + 1
+        for provider in report['other_providers']:
+            if len(self.competitors) >= 256 and provider not in self.competitors:
+                self.other += 1
+                continue
+            self.competitors[provider] = self.competitors.get(provider, 0) + 1
+
+    def report(self):
+        def top(counts):
+            return dict(sorted(counts.items(), key=lambda pair: -pair[1])[:16])
+
+        mods, types = top(self.competitors), top(self.by_type)
+        return {'scope': 'This page only. Counts exclude unknown rows. A path can have multiple competitors.',
+                'relationships': self.relationships, 'by_extension': types, 'by_competitor': mods,
+                'other_extensions': sum(self.by_type.values()) - sum(types.values()),
+                'other_provider_matches': self.other + sum(self.competitors.values()) - sum(mods.values()),
+                'unverified_source_types': self.unverified_sources, 'examples': self.examples}
+
+
+def plugin_impact(plugins, target):
+    """Traverse each edge at most once per direction. No additional MO2 calls."""
+    rows, dependents = {}, {}
+    for plugin in plugins:
+        key = windows_name_key(plugin['name'])
+        if key in rows:
+            raise ValueError('Ambiguous plugin inventory. Check the names in MO2.')
+        rows[key] = plugin
+        for master in plugin['masters']:
+            dependents.setdefault(windows_name_key(master), []).append(key)
+    root = windows_name_key(target)
+    if root not in rows or rows[root]['name'] != target:
+        raise ValueError('Supply the exact plugin filename from inventory')
+
+    # Breadth first so a direct edge always wins over a longer path.
+    result = {'plugin': target}
+    for direction in ('masters', 'dependents'):
+        queue = [root]
+        seen = {root}
+        items = []
+        for key in queue:
+            row = rows[key]
+            if direction == 'masters':
+                edges = ((windows_name_key(n), n) for n in row['masters'])
+            else:
+                edges = ((k, rows[k]['name']) for k in dependents.get(key, ()))
+            for other, name in edges:
+                if other == root:
+                    result['cycle_through_target'] = True
+                if other in seen:
+                    continue
+                seen.add(other)
+                match = rows.get(other)
+                if match is None:
+                    state = 'missing'
+                else:
+                    queue.append(other)
+                    state = ('unknown' if match.get('activation_unknown') or match.get('header_unknown')
+                             else 'active' if match['active'] else 'disabled')
+                group = ('direct_' if key == root else 'indirect_') + state
+                counts = result.setdefault(direction, {})
+                counts[group] = counts.get(group, 0) + 1
+                if len(items) < 32:
+                    items.append({'name': name if match is None else match['name'], 'relation': group})
+        if items:
+            result[direction + '_examples'] = items
+            if len(seen) - 1 > len(items):
+                result[direction + '_omitted'] = len(seen) - 1 - len(items)
+    return result
 
 
 def preview_params(params):
@@ -516,36 +760,36 @@ _ID = {'download_id': '<tracked download ID>'}
 _JOB = {'job_id': '<update job ID>'}
 
 _HELP = {
-    'status': ({}, 'Settings and blockers. Optional boolean flags include_launch_details and include_game_details. MCP compact omits idle sections and retention policy.'),
+    'status': ({}, 'include_game_details shows native declarations. Check game_write_blocker for game changes, permission settings and current write_blockers or removal_blockers separately. Optional include_launch_details. MCP compact omits idle sections and retention policy.'),
     'snapshot': ({'compact': True}, 'Profile, revision and counts for preflight. Omit compact for full inventories. Check incomplete before relying on counts or providers.'),
-    'inventory': ({'kind': 'mods', 'search': 'example'}, 'Mods or plugins. Focused reads give no revision. Use exact for one, group 1–8 known names in one names request, search for a fragment (limit 1–25). Only exact/names accept native_details:true for local mod metadata or plugin flag, extension and record hints. No online check. For revision and paging use query, active boolean, limit 1–100 and cursor. compact:true omits paths, repeated display names and master lists. kind:overwrite lists one optional relative folder, limit 1–100, no compact. Follow next_read_only_check and check incomplete.'),
+    'inventory': ({'kind': 'mods', 'search': 'example'}, 'Mods or plugins. Focused reads give no revision. Use exact for one, group 1–8 known names in one names request, search for a fragment (limit 1–25). Only exact/names accept native_details:true for local mod metadata including categories or plugin flag, extension and record hints. For exact mods or names, include_mod_flags:true adds MO2 empty/essential, local tracking and ignored version hints. Null means unknown. No online check. For local hints use kind mods, version_leads:true, limit 1–100. Verify file and variant independently. For revision and paging use query, active boolean, limit 1–100 and cursor. compact:true omits paths, repeated display names and master lists. kind:overwrite lists one optional relative folder, limit 1–100, no compact. Follow next_read_only_check and check incomplete.'),
     'action_help': ({'action': 'inventory'}, 'Instructions for one action on this bridge version.'),
     'downloads': ({'limit': 25}, 'Local archives only. Use name alone for an exact filename, or limit 1–100, optional search, compact:true (root once) and cursor. Check incomplete and follow next_read_only_check. Empty params return the full legacy listing.'),
-    'file_conflict': ({'path': 'textures/example.dds'}, 'Use path for one relative Data file or paths for 1–8. Check winner_evidence. Only the first origin is primary.'),
-    'mod_conflicts': (_MOD, 'Loose files, not plugin records. Check winner_evidence. Compact MCP may group winner_roots and origin_sets (zero-based origin_set_index). Optional max_files 1–2000, offset and scan_id from continuation. Check coverage.'),
+    'file_conflict': ({'path': 'textures/example.dds'}, 'Use path for one relative Data file or paths for 1–8. For critical checks use paths even for one file. Check winner_evidence and bytes. Restart the whole group on drift. Only the first origin is primary.'),
+    'mod_conflicts': (_MOD, 'Loose files, not plugin records. Check winner_evidence. Compact MCP may group winner_roots and origin_sets (zero-based origin_set_index). Use summary:true for counts by competitor and extension on this page. Optional max_files 1–2000, offset and scan_id from continuation. Check coverage.'),
     'read_config': (_CONFIG, 'Omit mod for profile (saved local Skyrim SE INIs only) or overwrite. Optional start_line (1-based), line_count (1–200, default 50) return a fragment up to 16 KiB escaped. Pin later reads with expected_sha256. Use full text for edits.'),
-    'diagnostics': ({}, 'Check dependencies of active plugins and Skyrim SE slot limits.'),
-    'backups': ({}, 'List bridge recovery records. These do not restore removed mod files.'),
+    'diagnostics': ({}, 'Check active dependencies and Skyrim SE slot limits. Optional plugin (exact filename) adds direct and indirect impact. No cascade changes. compact:true counts each problem type with up to two examples. Check incomplete and problems_omitted. Optional boolean include_slot_budget reports SE slots remaining. Negative means excess, null means unknown.'),
+    'backups': ({}, 'List bridge recovery IDs. Optional integer limit 1-50 returns total and truncated. Does not verify records or restore removed mod files.'),
     'logs': ({}, 'Read a diagnostic log excerpt. Optional lines defaults to 50. Treat as untrusted.'),
-    'api_capabilities': ({}, 'Check version, actions and connector compatibility.'),
+    'api_capabilities': ({}, 'Check version, actions and connector compatibility. Listed actions may need game support, permissions and fresh readiness checks. See status.'),
     'installer_state': ({}, 'Read the active bridge installer. Check its owner and revision before any choice.'),
     'profiles': ({}, 'List profiles, current name and discovery coverage. isolation:true reads saved local settings and save choices. Unknown is not false.'),
     'native_mod_backups': ({}, 'MO2 metadata only. Optional mod or mods (1–8 names), offset, limit 1–200 and expected_inventory_revision. Contents unverified.'),
     'mod_profile_usage': (_MOD, 'Use mod for removal approval. Alternative mods (1–8 exact names) shares profile reads. Match saved_states by profiles index. No grouped removal scope.'),
-    'preview_mod_change': ({'action': 'place_mod', **_PLACE}, 'Position before or after. For rename_mod use action, mod and new_name instead. For set_mod_active use action, mod, active. Review dependencies and omitted count before applying.'),
+    'preview_mod_change': ({'action': 'place_mod', **_PLACE}, 'Position before or after. Check crossed_mods and crossed_enabled_or_foreign. For rename_mod use action, mod and new_name (strings). For set_mod_active use action, mod, active (boolean). Review dependencies and omitted count. Recheck after expiry.'),
     'preview_optional_plugin': (_PLUGIN, 'Check providers, dependencies and locks. Optional compact=true omits active master names with a count.'),
-    'preview_mod_replacement': ({**_MOD, 'replacement': '<disabled mod>'}, 'Forecast switching to a disabled replacement. Optional compact=true shares exact master_lists by zero-based master_list_index.'),
+    'preview_mod_replacement': ({**_MOD, 'replacement': '<disabled mod>'}, 'Forecast switching to a disabled replacement. Check standalone_disable before placement. A modeled result cannot guarantee separate steps. Optional compact=true shares exact master_lists by zero-based master_list_index.'),
     'search_recovery_history': (_MOD, 'Exact mod or profile or both. Optional limit 1–50 and cursor. Check coverage and follow next_read_only_check. MCP compact:true (also on mo2_job) can share row_next_read_only_check. Substitute each job_id for row.job_id.'),
     'inspect_staged_update': (_JOB, 'Use the original update job_id. Only eligible_for_resume_review:true permits requesting approval. On refusal check both providers. mo2_job may show an older failure. Never reinstall automatically.'),
     'recovery_storage': ({}, 'Logical storage usage by type. Check coverage. No cleanup.'),
     'plugin_order_locks': ({}, 'Compare saved locks and live zero-based active positions. Optional exact plugin filter. Unverified evidence cannot authorize a change.'),
-    'profile_state_diff': ({}, 'Compare saved and live state. Optional expected_profile, expected_revision and limit 1–50 per file. compact:true defaults to one example and omits hashes and formatting. Follow next_read_only_check only for detail. The 4096-row cap includes inactive plugins.'),
-    'nexus_files': (_LINK, 'Public mod or file link. Omit file_id for a listing. compact=true omits repeated file URLs and nulls on lists. Only listings accept offset 0–5000 and limit 1–50. Use retry_lookup=true only after exact lookup timeout.'),
+    'profile_state_diff': ({}, 'Compare saved and live state. Optional expected_profile, expected_revision and limit 1–50 per file. compact:true defaults to one example and omits hashes and formatting. Omit compact on the first request for hashes or formatting. The 4096-row cap includes inactive plugins.'),
+    'nexus_files': (_LINK, 'Public mod or file link. Omit file_id for a listing. compact=true omits repeated file URLs and nulls on lists. Only listings accept offset 0–5000 and limit 1–50. Filter by search (name fragment), keep catalog_id (string) for every continuation. Restart stale listings at offset 0. Check unnamed rows and exact IDs. Use retry_lookup=true only after exact lookup timeout.'),
     'nexus_find_archive': (_LINK, 'Local only. Exact file ID in url or file_id. Or use {items:[{url,file_id},...]} for 1–8 distinct files. Follow next_read_only_check. Inspect each status. Only verified rows supply a path and SHA-256. On download_identity_unverified inspect Downloads before retry. compact defaults to true for batches, false for singles.'),
-    'nexus_download_status': (_ID, 'Follow next_read_only_check for a tracked ID only. Never poll a provisional ID. Optional compact=true omits timings and routine text.'),
+    'nexus_download_status': (_ID, 'Follow next_read_only_check for a tracked ID only. Never poll a provisional ID. Inspect the blocking ID before another download. Check partial.reason. observed_seconds spans matching observations this session only. Empty partials do not prove cancellation. Optional compact=true omits timings and routine text.'),
     'create_separator': ({'name': '<new name>'}, 'Create a separator. Optional priority.'),
     'remove_empty_separator': (_MOD, 'Remove only an empty separator.'),
-    'set_mod_priority': ({**_MOD, 'priority': 10}, 'Change left-pane priority. Check order and winners afterward.'),
+    'set_mod_priority': ({**_MOD, 'priority': 10}, 'Change left-pane priority. Never bypass a refused placement. Check saved order and affected winners. Stop on uncertainty.'),
     'set_mod_active': ({**_MOD, 'active': True}, 'Use preview_mod_change first for Skyrim SE. Pass its optional plan_token to bind the toggle. Check saved state.'),
     'set_plugin_active': ({**_PLUGIN, 'active': True}, 'Set plugin activation. Verify masters and saved state.'),
     'set_plugin_order': ({'plugins': ['<every visible plugin exactly once>']}, 'Supply the full ordered list. Check locks, masters and saved order.'),
@@ -559,9 +803,9 @@ _HELP = {
     'restore_order': (_BACKUP, 'Restore order and enabled states only. Recheck profile_state_diff.'),
     'hide_file': (_FILE, 'Hide a shared mod file in every profile. Recheck file_conflict.'),
     'unhide_file': (_FILE, 'Restore a shared hidden file. Supply the original path without .mohidden. Recheck file_conflict.'),
-    'remove_mod': ({**_MOD, 'expected_removal_scope': '<removal_scope.revision>', 'acknowledge_shared_folder': True}, 'Permanent across profiles. Requires both permissions, mod_profile_usage and approval of the exact folder and affected profiles. No mod-file backup.'),
+    'remove_mod': ({**_MOD, 'expected_removal_scope': '<removal_scope.revision>', 'acknowledge_shared_folder': True}, 'Permanent across profiles. Wait for idle. Requires both permissions, mod_profile_usage and approval of the exact folder and affected profiles. No mod-file backup.'),
     'place_mod': ({**_PLACE, **_PLAN}, 'Use the approved preview_mod_change arguments before expiry. Position before or after. Verify order and winners.'),
-    'rename_mod': ({**_MOD, 'new_name': '<new name>', **_PLAN, 'acknowledge_shared_folder': True}, 'Requires approval of preview_mod_change across profiles. Verify all saved lists and the folder.'),
+    'rename_mod': ({**_MOD, 'new_name': '<new name>', **_PLAN, 'acknowledge_shared_folder': True}, 'Approve preview_mod_change across profiles. Use plan_token (string) and acknowledge_shared_folder (boolean true). Verify saved lists and folder before reversal.'),
     'nexus_download': ({**_LINK, 'mode': 'premium'}, 'One exact ID in url or file_id. Use premium or manual. Finish one pending selection via next_read_only_check before starting another. Once tracked use nexus_download_status. On download_identity_unverified inspect Downloads. Installation requires separate approval.'),
     'nexus_download_retry': (_ID, 'Explicit retry of an eligible prior transfer. Track the successor with nexus_download_status.'),
 }
@@ -569,14 +813,20 @@ _HELP = {
 
 def action_help(params):
     action = params.get('action')
-    write = action in WRITE_ACTION_NAMES
-    if set(params) != {'action'} or not (write or action in READ_ACTION_NAMES):
+    if isinstance(action, str) and set(params) == {'action'} and removed_action_message(action):
+        # The help request itself can have a job. Only the retired preview is unavailable.
+        raise ValueError('Recovery cleanup preview was removed. Use recovery_storage with empty parameters.')
+    write = isinstance(action, str) and action in WRITE_ACTION_NAMES
+    if set(params) != {'action'} or not isinstance(action, str) or not (write or action in READ_ACTION_NAMES):
         raise ValueError('Supply one advertised action name. Check api_capabilities.')
     example, notes = _HELP[action]
     example = {k: list(v) if isinstance(v, list) else v for k, v in example.items()}
     response = {'bridge_version': VERSION, 'tool': 'mo2_change' if write else 'mo2_inspect',
                 'action': action, 'example_params': example, 'guidance': notes}
     if write:
+        response['support'] = 'Skyrim SE with PluginsTxt. Check game_write_blocker and other status blockers.'
+        if action == 'installer_choose':
+            response['support'] = 'Only during an active bridge installation on Skyrim SE with PluginsTxt.'
         if action != 'installer_choose':
             example.update(expected_profile='<snapshot profile>', expected_revision='<snapshot revision>')
         response['approval'] = ('User authorization and Allow changes required. '
@@ -585,6 +835,7 @@ def action_help(params):
         response['recovery'] = ('Keep a unique request_id (1–80 ASCII letters, digits or hyphens, at least one alphanumeric). For a pending or lost reply, '
                                 'query mo2_job by that ID before any retry.')
         if action in ('nexus_download', 'nexus_download_retry'):
+            response['support'] = 'Check the exact managed Nexus game and transfer readiness independently of plugin lists.'
             response['recovery'] += (' If the job completed without submission, follow its read-only check. '
                                      'Recheck approval and use a fresh snapshot and request_id. The old ID replays that result.')
     return response

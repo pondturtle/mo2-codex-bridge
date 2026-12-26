@@ -41,7 +41,9 @@ class PlannedModRenameTests(unittest.TestCase):
         self.organizer.profilePath = lambda: str(self.current)
         self.secondary = self.profiles / "Secondary"
         self.secondary.mkdir()
-        (self.secondary / "modlist.txt").write_bytes(b"\xef\xbb\xbf# Native fixture\r\n-A\r\n+B\r\n")
+        # Native rename copies the first raw byte of non-comment rows. Exercise
+        # unsafe BOM-prefixed headers separately from the canonical success case.
+        (self.secondary / "modlist.txt").write_bytes(b"# Native fixture\r\n-A\r\n+B\r\n")
         (self.secondary / "plugins.txt").write_bytes(b"# Fixture\nChild.esp\n")
         (self.secondary / "loadorder.txt").write_bytes(b"# Fixture\nMaster.esm\nChild.esp\n")
         self.unaffected = self.profiles / "Unrelated"

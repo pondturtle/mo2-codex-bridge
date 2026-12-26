@@ -26,14 +26,14 @@ _DETAIL_JOURNAL_BYTES = 2 * 1024 * 1024
 _BACKUP_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{8}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _REMOVAL_RECOVERY_FLAGS = ("payload_backup_created", "restoring_mod_files_requires_user_backup")
-_RESULT_FLAGS = ("persisted", "modlist_persisted", "exact_match", "installed", "removed", "active", "resumed",
+_RESULT_FLAGS = ("native_request_attempted", "plugin_lists_verified", "payload_verified", "no_op", "new_download_submitted", "persisted", "modlist_persisted", "exact_match", "installed", "removed", "active", "resumed",
                  "previous_mod_preserved", "previous_mod_active", "update_activated", "pending",
-                 "changes_may_have_occurred", "verified", *_REMOVAL_RECOVERY_FLAGS)
-_RESULT_TEXT = ("status", "name", "mod", "plugin", "previous_mod", "payload_sha256", "archive_sha256",
+                 "changes_may_have_occurred", "verified", "external_references_changed", *_REMOVAL_RECOVERY_FLAGS)
+_RESULT_TEXT = ("reason", "download_id", "previous_download_id", "status", "name", "mod", "plugin", "previous_mod", "payload_sha256", "archive_sha256",
                 "original_job_id", "original_backup_id", "resume_job_id", "resume_backup_id")
-_FAILURE_FLAGS = ("checkpoint_invalidation_failed", "changes_may_have_occurred", "automatic_rollback_attempted", "error_recorded",
+_FAILURE_FLAGS = ("model_refresh_required", "checkpoint_invalidation_failed", "changes_may_have_occurred", "automatic_rollback_attempted", "error_recorded",
                   *_REMOVAL_RECOVERY_FLAGS)
-_FAILURE_TEXT = ("phase", "reason", "error_type", "stage", "original_job_id", "original_backup_id",
+_FAILURE_TEXT = ("reverse_rename_blocked", "detail", "refresh_phase", "next_step", "phase", "reason", "error_type", "stage", "original_job_id", "original_backup_id",
                  "resume_job_id", "resume_backup_id")
 _NEXUS_PHASES = {
     "collecting-nexus-evidence": "Checking the saved download observation and the current Downloads folder.",
@@ -75,12 +75,57 @@ def request_fingerprint(action, params):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _completion(job):
+    """Report the operation separately from durable receipt storage or downstream effects."""
+    action = job['action']
+    if job['status'] == 'failed':
+        failure = job.get('failure') or {}
+        entered = (failure.get('phase') not in ('preflight', 'queued', 'backup')
+                   and failure.get('reason') not in ('zip_activation_capacity_exceeded',
+                                                     'zip_activation_directory_unverified'))
+        possible = failure.get('changes_may_have_occurred') is not False
+        return {'requested': action, 'attempted': entered, 'outcome': 'unconfirmed' if possible else 'refused',
+                'saved': 'unverified' if possible else 'not_claimed'}
+    data = job.get('result')
+    data = data if isinstance(data, dict) else {}
+    state, saved = 'completed', 'unverified'
+    if data.get('no_op') is True:
+        state = 'no_op'
+    if action in ('nexus_download', 'nexus_download_retry'):
+        # Returning an existing ID or a manual URL is not a new transfer.
+        state = 'not_submitted' if data.get('new_download_submitted') is False else 'check_download_status'
+        return {'requested': action, 'attempted': data.get('native_request_attempted') is True,
+                'outcome': state, 'saved': 'not_applicable'}
+    elif action == 'installer_choose':
+        state, saved = 'check_parent_job', 'not_applicable'
+    elif data.get('installed') is False or data.get('changes_may_have_occurred') is True:
+        state = 'unconfirmed'
+    elif data.get('plugin_lists_verified') is False:
+        state, saved = 'partial', 'modlist_only'
+    elif data.get('verified_profiles') and data.get('mod_files_verified') is True:
+        saved = 'affected_profiles'
+    elif data.get('recovery_verified') is True and action in ('write_config', 'restore_config'):
+        saved = 'config'
+    elif data.get('persisted') is True or data.get('plugin_lists_verified') is True:
+        saved = 'listed_files'
+    elif data.get('modlist_persisted') is True:
+        saved = 'modlist'
+    if data.get('installed') is True and state == 'completed' and data.get('active') is False:
+        state = 'staged'
+    return {'requested': action, 'attempted': state != 'no_op',
+            'outcome': state, 'saved': saved}
+
+
 def public_job(job, *, clock=time.monotonic):
     # Capture the phase and its start time from the same observation while the
     # GUI thread may be entering the next phase or completing the job.
     job = job.copy()
     result = {key: value for key, value in job.items()
               if key not in {"params", "created", "finished"} and not key.startswith("_")}
+    # A cold replay must use the recorded verdict. Never infer one from a
+    # compact or legacy receipt which may lack crucial original evidence.
+    if job.get("_mutation") and "params" in job and job.get("status") in TERMINAL:
+        result["completion"] = _completion(job)
     if job.get("status") == "running" and "_operation_phase" in job:
         phase, started = job["_operation_phase"]
         result["operation_phase"] = {
@@ -160,6 +205,34 @@ def _compact_result(action, result):
     fields = _short_fields(result, _RESULT_FLAGS, _RESULT_TEXT)
     if not isinstance(result, dict):
         return fields
+    if action == "rename_mod":
+        warning = _short_fields(result.get("recovery"), (), ("reverse_rename_blocked",))
+        if warning:
+            fields["recovery"] = warning
+    residual = result.get("residual_inactive_plugins")
+    if result.get("plugin_lists_verified") is False and isinstance(residual, dict):
+        fields["verified_plugin_files"] = []
+        if result.get("verified_mod_files") == ["modlist.txt"]:
+            fields["verified_mod_files"] = ["modlist.txt"]
+        fields.update(_short_fields(result, ("audit_recorded",), ("job_id", "warning")))
+        # A Windows filename may exceed the ordinary short field byte limit.
+        # Never truncate an identity or copy unbounded follow-up arguments.
+        mod = result.get("mod")
+        if isinstance(mod, str) and len(mod) <= 255:
+            fields["mod"] = mod
+        check = result.get("next_read_only_check")
+        params = check.get("params") if isinstance(check, dict) else None
+        profile = params.get("expected_profile") if isinstance(params, dict) else None
+        if isinstance(profile, str) and 0 < len(profile) <= 255:
+            fields["next_read_only_check"] = {
+                "action": "profile_state_diff", "params": {"expected_profile": profile, "compact": True}}
+        count = residual.get("count")
+        if type(count) is int and count > 0:
+            examples = residual.get("examples")
+            sample = ([name for name in examples[:min(5, count)] if isinstance(name, str) and 0 < len(name) <= 255]
+                      if isinstance(examples, list) else [])
+            fields["residual_inactive_plugins"] = {
+                "count": count, "examples": sample, "omitted": count - len(sample)}
     verified = result.get("verified_files")
     if (isinstance(verified, list) and len(verified) <= 16
             and all(isinstance(name, str) and len(name.encode("utf-8")) <= 128 for name in verified)):
@@ -174,15 +247,73 @@ def _compact_result(action, result):
     return fields
 
 
+def _archive_effects(details, fields):
+    """Keep only bounded facts about effects. Never equate a returned setter with a save."""
+    def identity(row, key):
+        value = row.get(key) if isinstance(row, dict) else None
+        return value if isinstance(value, str) and 0 < len(value) <= 255 else None
+
+    staged = details.get("staged_mod")
+    name = identity(staged, "name")
+    names = []
+    if name:
+        names.append(name)
+        fields["staged_mod"] = {"name": name, **_short_fields(staged, ("active_when_staged",), ())}
+    observations = details.get("observed_activation")
+    if isinstance(observations, dict):
+        observed = {}
+        for role in ("original", "replacement", "installed"):
+            row = observations.get(role)
+            target = identity(row, "name")
+            if target:
+                if target not in names:
+                    names.append(target)
+                active = row.get("active")
+                observed[role] = {"name": target, "active": active if type(active) is bool else None}
+        if observed:
+            fields["observed_activation"] = observed
+    if names:
+        fields["next_read_only_check"] = {"action": "inventory", "params": {"kind": "mods", "names": names}}
+    steps = details.get("completed_steps")
+    if isinstance(steps, list) and steps and isinstance(steps[-1], dict):
+        last = steps[-1]
+        effect = _short_fields(last, ("active", "previous_still_active", "native_remove_returned"), ())
+        for key in ("installed", "mod", "created"):
+            value = identity(last, key)
+            if value:
+                effect[key] = value
+        if type(last.get("priority")) is int:
+            effect["priority"] = last["priority"]
+        if effect:
+            fields["last_completed_step"] = effect
+
+
+def _failure_summary(details):
+    fields = _short_fields(details, _FAILURE_FLAGS, _FAILURE_TEXT)
+    if isinstance(details, dict):
+        for key in ("source_bytes", "limit_bytes", "unpacked_bytes"):
+            if type(details.get(key)) is int and details[key] >= 0:
+                fields[key] = details[key]
+        _archive_effects(details, fields)
+        wait = details.get("refresh_wait")
+        if isinstance(wait, dict):
+            summary = _short_fields(wait, ("callback_observed", "timer_fired", "queued"), ("outcome",))
+            for key in ("elapsed_ms", "budget_ms", "callback_ms", "first_timer_ms", "early_wakes"):
+                if type(wait.get(key)) in (int, float) and 0 <= wait[key] <= 2**53:
+                    summary[key] = wait[key]
+            fields["refresh_wait"] = summary
+    return fields
+
+
 def _compact_failure(action, outcome):
     failure = outcome.get("failure")
     failure = failure if isinstance(failure, dict) else {}
-    fields = _short_fields(failure, _FAILURE_FLAGS, _FAILURE_TEXT)
+    fields = _failure_summary(failure)
     message = failure.get("message", outcome.get("error"))
     if isinstance(message, str):
         encoded = message.encode("utf-8")
         fields["message"] = message if len(encoded) <= 384 else encoded[:381].decode("utf-8", "ignore") + "..."
-    recovery = _short_fields(failure.get("recovery_details"), _FAILURE_FLAGS, _FAILURE_TEXT)
+    recovery = _failure_summary(failure.get("recovery_details"))
     if recovery:
         fields["recovery_details"] = recovery
     completed = failure.get("completed_result")
@@ -404,7 +535,8 @@ class JobStore(MutableMapping):
                 expected.pop("audit_recorded", None)
                 expected.pop("audit_error", None)
             if key == "result":
-                if prior["action"] == "update_archive" and expected.get("job_id") == prior["job_id"]:
+                if (prior["action"] in ("update_archive", "set_mod_active")
+                        and expected.get("job_id") == prior["job_id"]):
                     del expected["job_id"]
                 matches = journal == {"action": prior["action"], "result": expected}
             else:
@@ -427,6 +559,8 @@ class JobStore(MutableMapping):
     def _compact_terminal(self, prior, outcome):
         """Retain the known terminal verdict even when its full result cannot fit."""
         result = {key: outcome[key] for key in ("job_id", "action", "status")}
+        if "completion" in outcome:
+            result["completion"] = outcome["completion"]
         key = "result" if outcome["status"] == "done" else "failure"
         fields = (_compact_result(prior["action"], outcome.get(key)) if key == "result"
                   else _compact_failure(prior["action"], outcome))

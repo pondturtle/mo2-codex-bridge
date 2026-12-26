@@ -18,6 +18,7 @@ from itertools import islice
 from threading import current_thread
 from types import MappingProxyType
 
+from .game_capabilities import is_skyrim_se
 from .launch_command import read_launch_command
 from .steam_bootstrap import SteamBootstrap
 
@@ -1379,8 +1380,7 @@ class RunningApplications:
 
     def _skse_paths(self, key):
         managed = self.managed_game()
-        short_name = managed.gameShortName()
-        if type(short_name) is not str or not short_name.isascii() or short_name.lower() != "skyrimse":
+        if not is_skyrim_se(managed.gameShortName()):
             return None
         directory = _launch_path(managed.gameDirectory().absolutePath(), directory=True)
         if ntpath.dirname(key) != directory:

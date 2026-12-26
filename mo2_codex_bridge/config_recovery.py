@@ -264,6 +264,7 @@ def _apply(ops, params, backup, descriptor, identity, path, before, after, manif
         ops.check_write_policy()
         if needs_refresh and final:
             ops._check_passive_reload(baseline, proof)
+        ops.check_game()
         # Policy and reload checks can see callbacks or concurrent editor
         # saves. Make the physical target and bytes the final observation.
         _guard(ops, descriptor, identity, path, before)
@@ -295,7 +296,7 @@ def _apply(ops, params, backup, descriptor, identity, path, before, after, manif
         # profile initialization and recreate the file just removed.
         if needs_refresh:
             progress['stage'] = 'refresh'
-            ops.refresh()
+            ops.refresh_profile(baseline)
             ops._check_passive_reload(baseline, proof, completed=ops._routine_write_snapshot(params))
     progress['stage'] = 'verify-final-state'
     _guard(ops, descriptor, identity, path, after)

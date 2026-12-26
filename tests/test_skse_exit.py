@@ -29,6 +29,13 @@ class FakeGame:
     def gameShortName(self):
         return self.short_name
 
+    def loadOrderMechanism(self):
+        from test_bridge import LoadOrderMechanism
+        return LoadOrderMechanism.PluginsTxt
+
+    def primaryPlugins(self):
+        return []
+
     def gameDirectory(self):
         return self
 
@@ -162,6 +169,18 @@ class SkseExitTests(unittest.TestCase):
 
     def observe(self):
         return bool(self.guard)
+
+    def simulated_ops(self, folder, profile="Fixture", revision="fixture"):
+        import test_bridge
+        from mo2_codex_bridge.operations import Operations
+
+        game = self.guard.managed_game()
+        ops = Operations(mock.Mock(managedGame=lambda: game), test_bridge, Path(folder), lambda: None)
+        ops.running = self.guard
+        ops.snapshot = mock.Mock(return_value={"profile": profile, "revision": revision, "plugins": [],
+                                              "recovery_identity": {"game": game.gameShortName()}})
+        ops._read_routine_profile_files = mock.Mock(return_value={"plugins.txt": b"# Offline fixture\r\n"})
+        return ops
 
     def launch(self, root_pid=10, game_pid=20):
         self.guard.starting(LOADER)
@@ -430,13 +449,10 @@ class SkseExitTests(unittest.TestCase):
         self.assertFalse(self.observe())
 
     def test_dispatch_rejects_write_before_proof_and_enters_fake_write_after_proof(self):
-        from mo2_codex_bridge.operations import Operations
         root, game = self.launch()
         with tempfile.TemporaryDirectory(prefix="offline-skse-dispatch-") as folder:
             data = Path(folder)
-            ops = Operations(None, None, data, lambda: None)
-            ops.running = self.guard
-            ops.snapshot = mock.Mock(return_value={"profile": "Offline Test Profile", "revision": "unchanged-fixture"})
+            ops = self.simulated_ops(data, "Offline Test Profile", "unchanged-fixture")
             ops.write_config = mock.Mock(return_value={"simulated": True})
             params = {"expected_profile": "Offline Test Profile", "expected_revision": "unchanged-fixture"}
             with self.assertRaisesRegex(ValueError, "Close the game") as caught:
@@ -491,8 +507,6 @@ class SkseExitTests(unittest.TestCase):
         self.assertTrue(self.observe())
 
     def test_47_unrelated_survivors_do_not_hold_write_preflight(self):
-        from mo2_codex_bridge.operations import Operations
-
         desktop = self.observer.spawn(2, 0, OTHER)
         root, game = self.launch()
         external_parent = self.observer.spawn(30, desktop.pid, OTHER)
@@ -502,9 +516,7 @@ class SkseExitTests(unittest.TestCase):
         self.assertTrue(all(item.ended is None for item in outsiders))
         self.observer.birth_stamp.assert_not_called()
         with tempfile.TemporaryDirectory(prefix="offline-skse-unrelated-burst-") as folder:
-            ops = Operations(None, None, Path(folder), lambda: None)
-            ops.running = self.guard
-            ops.snapshot = mock.Mock(return_value={"profile": "Offline Test Profile", "revision": "fixture"})
+            ops = self.simulated_ops(folder, "Offline Test Profile")
             ops.write_config = mock.Mock(return_value={"simulated": True})
             result = ops.dispatch("write_config", {"expected_profile": "Offline Test Profile",
                                                    "expected_revision": "fixture"})
@@ -987,12 +999,9 @@ class SkseExitTests(unittest.TestCase):
         self.assertEqual([row["executable"] for row in rows], [OTHER])
 
     def test_active_survivor_prevents_write_preflight_until_observed_exit(self):
-        from mo2_codex_bridge.operations import Operations
         helper = self.finish_with_survivor()
         with tempfile.TemporaryDirectory(prefix="offline-skse-survivor-") as folder:
-            ops = Operations(None, None, Path(folder), lambda: None)
-            ops.running = self.guard
-            ops.snapshot = mock.Mock(return_value={"profile": "Fixture", "revision": "fixture"})
+            ops = self.simulated_ops(folder)
             ops.write_config = mock.Mock(return_value={"mock_write": True})
             params = {"expected_profile": "Fixture", "expected_revision": "fixture"}
             with self.assertRaisesRegex(ValueError, "Close the game") as caught:
@@ -1006,15 +1015,11 @@ class SkseExitTests(unittest.TestCase):
             ops.write_config.assert_called_once()
 
     def test_early_finish_prevents_write_preflight_until_the_exact_tree_exits(self):
-        from mo2_codex_bridge.operations import Operations
-
         root, game = self.launch()
         helper = self.observer.spawn(40, game.pid, OTHER)
         self.finish_root(root)
         with tempfile.TemporaryDirectory(prefix="offline-skse-late-exit-") as folder:
-            ops = Operations(None, None, Path(folder), lambda: None)
-            ops.running = self.guard
-            ops.snapshot = mock.Mock(return_value={"profile": "Fixture", "revision": "fixture"})
+            ops = self.simulated_ops(folder)
             ops.write_config = mock.Mock(return_value={"mock_write": True})
             params = {"expected_profile": "Fixture", "expected_revision": "fixture"}
             for producer in (game, helper):

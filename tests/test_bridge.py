@@ -29,6 +29,12 @@ class PluginState(Enum):
     INACTIVE = 0
 
 
+class LoadOrderMechanism(Enum):
+    NONE = 0
+    FileTime = FILE_TIME = 1
+    PluginsTxt = PLUGINS_TXT = 2
+
+
 class Version:
     def displayString(self):
         return '1.0'
@@ -144,6 +150,7 @@ class Organizer:
         self.ml, self.pl = ModList(root / 'mods'), Plugins(root / 'profile')
     def managedGame(self):
         return types.SimpleNamespace(gameShortName=lambda: 'SkyrimSE', primaryPlugins=lambda: ['Master.esm'],
+                                     loadOrderMechanism=lambda: LoadOrderMechanism.PluginsTxt,
                                      iniFiles=lambda: list(self.game_inis))
     def modList(self): return self.ml
     def pluginList(self): return self.pl
@@ -179,6 +186,7 @@ class BridgeTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.organizer = Organizer(self.root)
         self.ops = Operations(self.organizer, types.SimpleNamespace(ModState=ModState, PluginState=PluginState, GuessedString=str), self.root / 'data', lambda: None, wait_until=lambda check, timeout: check())
+        self.ops.m.LoadOrderMechanism = LoadOrderMechanism
         self.ops.removal_policy_guard = lambda: True
         # The offline organizer has no Qt window. Supply an empty lock model
         # for this fixture only. Other windows use the real adapter.

@@ -73,6 +73,38 @@ def _download_status_check(download_id):
     return {"action": "nexus_download_status", "params": {"download_id": download_id}}
 
 
+def _search_page(info, fragment, offset, limit, now, result):
+    """Page the validated public rows. Never narrow the data used for handoff."""
+    rows = info["data"]["files"]
+    # Keep one bounded index per catalog for repeated pages. Never cache URLs
+    # or derive identity from a filename or the number of matches.
+    key = _catalog_id(info, fragment)
+    match = info.get("matches")
+    if match is None or match[0] != key:
+        selected = []
+        unnamed = 0
+        for row in rows:
+            name = row["name"]
+            if not name or not name.strip():
+                unnamed += 1
+            elif fragment not in name.casefold():
+                continue
+            selected.append(row)
+        match = info["matches"] = (key, selected, unnamed)
+    _, selected, unnamed = match
+    result.update(catalog_total=len(rows), matched=len(selected) - unnamed, unnamed=unnamed,
+                  age_seconds=max(0, int(now + _LOOKUP_TTL - info["expires"])))
+    if offset + limit < len(selected):
+        result["catalog_id"] = key
+    return selected
+
+
+def _catalog_id(info, fragment):
+    if "nonce" not in info:
+        info["nonce"] = os.urandom(16)
+    return hashlib.sha256(info["nonce"] + fragment.encode("utf-8")).hexdigest()[:24]
+
+
 def _read_options(params, *, default=False):
     compact = params.get("compact", default)
     if type(compact) is not bool:
@@ -156,6 +188,7 @@ class NexusDownloads:
         self.started_at = self.clock()
         self.archive_digests = ArchiveDigests(clock)
         self.pacing = None
+        self._partial_seen = None
         self.catalog_cooldown = PublicCatalogCooldown(data, clock=clock, wall_clock=wall_clock)
         self._catalog_cancel = CatalogCancellation()
         self.lookups = {}
@@ -179,6 +212,7 @@ class NexusDownloads:
         """Cancel verification from an earlier launch state without touching transfers."""
         self.archive_read_cancel.set()
         self.archive_digests.invalidate_pending()
+        self._partial_seen = None
         self.archive_read_cancel = threading.Event()
         for checks in (self.existing_checks, self.checks):
             for work in checks.values():
@@ -602,7 +636,8 @@ class NexusDownloads:
         return item
 
     def files(self, params):
-        link = self._link(params, {"url", "file_id", "offset", "limit", "retry_lookup", "compact"})
+        link = self._link(params, {"url", "file_id", "offset", "limit", "retry_lookup", "compact",
+                                   "search", "catalog_id"})
         compact = params.get("compact", False)
         if type(compact) is not bool:
             raise ValueError("compact must be a boolean")
@@ -614,7 +649,24 @@ class NexusDownloads:
                 or type(limit) is not int or not 1 <= limit <= 50
                 or (link.file_id is not None and {"offset", "limit"} & params.keys())):
             raise ValueError("Use an offset from 0 to 5000 and a file-list limit from 1 to 50")
-        info = self._lookup(link, retry_lookup=retry_lookup)
+        fragment = None
+        if "search" in params:
+            search = params["search"]
+            if (link.file_id is not None or not isinstance(search, str) or not 1 <= len(search) <= 256
+                    or not search.isprintable() or not search.strip()):
+                raise ValueError("Use search with a public list and a printable name fragment up to 256 characters")
+            fragment = search.casefold()
+        if offset:
+            # A continuation never dispatches a new network request. An
+            # expired or replaced catalog must be searched from the start.
+            info = self.lookups.get((link.game, link.mod_id, None))
+            if (not info or info["status"] != "available" or self.clock() >= info["expires"]
+                    or "nonce" not in info or params.get("catalog_id") != _catalog_id(info, fragment or "")):
+                raise ValueError("Use the same search and catalog_id or restart at offset 0")
+        else:
+            if "catalog_id" in params:
+                raise ValueError("Use catalog_id only to continue a Nexus list")
+            info = self._lookup(link, retry_lookup=retry_lookup)
         result = {"status": info["status"], "game": link.game, "mod_id": link.mod_id,
                   "file_id": link.file_id, "files_url": link.files_url}
         if "message" in info:
@@ -625,8 +677,13 @@ class NexusDownloads:
         if info["status"] == "available":
             data = info["data"]
             if "files" in data:
-                total = len(data["files"])
-                page = data["files"][offset:offset + limit]
+                rows = (data["files"] if fragment is None else
+                        _search_page(info, fragment, offset, limit, self.clock(), result))
+                total = len(rows)
+                # Search excludes the empty string. Reserve it for the full listing.
+                if fragment is None and offset + limit < total:
+                    result["catalog_id"] = _catalog_id(info, "")
+                page = rows[offset:offset + limit]
                 result.update(total=total, offset=offset, next_offset=offset + limit if offset + limit < total else None)
                 if compact:
                     # The shared files_url and each file_id suffice for an exact lookup.
@@ -1165,9 +1222,9 @@ class NexusDownloads:
                 pass  # The bridge is closing or its worker is unavailable.
         return {"status": "waiting_for_previous_download", "previous_download_id": previous,
                 "message": "No new download was submitted. Check previous_download_id with nexus_download_status. "
-                           "If it verifies an archive, finds a matching partial file, or confirms absence, "
-                           "take a fresh snapshot and repeat the exact approved request. The start interval still applies. "
-                           "If the status lists files with uncertain identity, resolve the listed evidence before retrying."}
+                           "Inspect an empty, paused or uncertain transfer in MO2. Wait for confirmed progress, "
+                           "verification or absence before repeating the approved request with a fresh snapshot. "
+                           "The start interval still applies."}
 
     def _claim_and_submit(self, record, scope, native_call, *, ready, revalidate, expires,
                           before_claim=None, retry_of=None):
@@ -1262,6 +1319,7 @@ class NexusDownloads:
         finally:
             release_nexus_pins(approved)
         submitted = self.pacing
+        result["native_request_attempted"] = True
         try:
             native_call()
         except Exception:
@@ -1489,6 +1547,55 @@ class NexusDownloads:
         params, compact = _read_options(params)
         return _archive_reply(self._tracked_status(params), compact)
 
+    def _partial_status(self, record, evidence):
+        # A single transient sample. It cannot confirm a native start, clear
+        # pacing or authorize a retry. The worker's full proof stays private.
+        prior = self._partial_seen
+        self._partial_seen = None
+        sample = evidence.get("_partial_sample")
+        if not sample or not sample.get("stamp"):
+            if evidence["status"] == "incomplete":
+                evidence["message"] = ("Incomplete download without a confirmed partial pair. "
+                                       "Inspect the exact file in MO2 before repeating any request.")
+            return
+        stamp = sample["stamp"]
+        now = self.clock()
+        size = stamp[2]
+        identity = (record["download_id"], sample["name"], stamp[:2], sample["meta"])
+        part = {"bytes": size, "metadata_paused": sample["paused"], "metadata_removed": sample["removed"],
+                "observation": "sampled"}
+        # Duration of matching observations in this process only. Neither
+        # download age nor a pacing input. Lose the history on any drift.
+        since = now
+        if prior and prior[:2] == (identity, stamp) and now >= prior[2]:
+            since = prior[3]
+        part["observed_seconds"] = int(now - since)
+        self._partial_seen = (identity, stamp, now, since)
+        if prior and prior[0] == identity and now > prior[2]:
+            if prior[1] == stamp:
+                if now - prior[2] < 1:
+                    self._partial_seen = prior  # Don't diagnose an immediate repeat.
+                else:
+                    part.update(observation="no_growth_observed", interval_seconds=int(now - prior[2]))
+            elif size > prior[1][2]:
+                part.update(observation="growth_observed", interval_seconds=round(now - prior[2], 3))
+        evidence["partial"] = part
+        expected = record["target"].get("size_bytes")
+        if expected and size > expected:
+            part["reason"] = "size_exceeded"
+            evidence["message"] = ("This partial exceeds the expected file size. "
+                                   "Inspect its identity in MO2. Do not resubmit it.")
+        elif not size or sample["paused"] is not False or sample["removed"] is not False:
+            part["reason"] = ("metadata_removed" if sample["removed"] is True else
+                              "metadata_paused" if sample["paused"] is True else
+                              "empty_partial" if not size else "metadata_uncertain")
+            evidence["message"] = ("This partial cannot confirm a start. Inspect the row in MO2 Downloads. "
+                                   "Check this ID after its state changes. Do not resubmit or delete it.")
+        elif part["observation"] == "no_growth_observed":
+            part["reason"] = "no_growth_observed"
+            evidence["message"] = ("No growth observed between checks. Inspect MO2 Downloads. "
+                                   "This does not prove a stall or cancellation.")
+
     def _tracked_status(self, params):
         if set(params) != {"download_id"}:
             raise ValueError("Check one exact Nexus download ID")
@@ -1581,6 +1688,7 @@ class NexusDownloads:
                                         "and check this ID again once the files are stable and readable.")
                 future = None
             else:
+                self._partial_status(record, evidence)
                 if "_pacing_start" in evidence:
                     self._remember_verified_start(state, *evidence["_pacing_start"])
                 if evidence["status"] == "no_archive" and state is not None:

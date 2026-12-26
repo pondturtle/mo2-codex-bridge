@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from test_bridge import LoadOrderMechanism
 from mo2_codex_bridge import profile_state_diff as comparison
 from mo2_codex_bridge import profile_usage
 
@@ -23,6 +24,9 @@ class FixtureOrganizer:
 
     def gameShortName(self):
         return self.game
+
+    def loadOrderMechanism(self):
+        return LoadOrderMechanism.PluginsTxt
 
     def primaryPlugins(self):
         return ['Skyrim.esm']

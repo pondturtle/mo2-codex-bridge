@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from mo2_codex_bridge.operations import Operations
 from mo2_codex_bridge.running_apps import RunningApplications, _ProcessSequencesUnsupported
 from test_command_wrapper import CommandObserver
-from test_skse_exit import OTHER
+from test_skse_exit import FakeGame, OTHER
 
 
 DYNDOLOD = r"C:\fixture\DynDOLODx64.exe"
@@ -99,10 +99,11 @@ class DirectToolGuardTests(unittest.TestCase):
             operations = Operations(None, None, data, None)
             operations.running = self.guard
             operations.snapshot = Mock(return_value={"profile": "Fixture", "revision": "exact", "plugins": [], "mo2_version": "2.5.2",
-                                        "paths": {"downloads": folder}})
+                                        "recovery_identity": {"game": "SkyrimSE"}, "paths": {"downloads": folder}})
             operations._prepare_managed_profile_write = Mock(return_value=(None, Mock()))
             operations.install_archive = Mock(return_value={"simulated": True})
             operations.o = Mock()
+            operations.o.managedGame.return_value = FakeGame()
             operations.o.modsPath.return_value = folder
             operations.o.modList.return_value.allMods.return_value = []
             archive = Path(folder) / "fixture.zip"

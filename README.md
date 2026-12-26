@@ -4,9 +4,11 @@ Ask Codex questions about your mod list while Mod Organizer 2 is open. It can te
 
 **New installations start in read-only mode.** You decide whether Codex can make changes. Removing mods requires a separate permission.
 
-**[Download 0.5 for Windows](https://github.com/pondturtle/mo2-codex-bridge/releases/download/v0.5.0/MO2-Codex-Bridge-0.5.0.zip)** · [What’s new](CHANGELOG.md#05) · [User guide](GUIDE.md) · [Known issues](#known-issues)
+**0.5.4 Beta. A full independent review of 0.5.4 has not been completed.** Back up your installation and try it in a disposable MO2 instance first.
 
-Tested with **MO2 2.5.2** and **Skyrim Special Edition**. Some features require Skyrim SE. See [game support](GUIDE.md#game-support) before using the bridge with another game.
+Download [0.5.4 Beta](https://github.com/pondturtle/mo2-codex-bridge/releases/tag/v0.5.4-beta) or [stable 0.5.0](https://github.com/pondturtle/mo2-codex-bridge/releases/tag/v0.5.0) · [Changes since 0.5.0](CHANGELOG.md#054-beta) · [User guide](GUIDE.md) · [Known issues](#known-issues)
+
+Targets **MO2 2.5.2** and **Skyrim Special Edition**. Changes to your mods, profiles and settings require Skyrim SE. See [game support](GUIDE.md#game-support) before using the bridge with another game.
 
 ## What you can ask Codex
 
@@ -47,6 +49,9 @@ Open **Tools → MO2 Codex Bridge**. You can allow changes while leaving permane
 **Profiles share mod files.** Removing a mod can affect every profile that uses it. Keep your own backups. The bridge saves profile and configuration records, but it doesn’t keep a copy of a removed mod.
 
 ## Known issues
+
+- A priority move that would leave a plugin missing a master can be refused with a message beginning with “Restore”. Check the named plugin and master before trying another move.
+- Shared renames still have limits of 512 MiB and 12,000 entries.
 
 - Some installers need your input. If an update stops, ask Codex to check the original job and both versions before trying again.
 - MO2 can forget whether plugins with certain accented filenames were enabled. Check them after restarting.

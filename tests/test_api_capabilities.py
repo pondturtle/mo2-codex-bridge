@@ -134,9 +134,22 @@ class APICapabilitiesTests(unittest.TestCase):
                                        ("api_capabilities", "running", "fixture"),
                                        ("api_capabilities", "done", "other-fixture")):
             with self.subTest(action=action, status=status, job_id=job_id):
-                receipt = {"job_id": job_id, "action": action, "status": status, "result": {}}
+                receipt = {"job_id": job_id, "action": action, "status": status}
+                if status == "failed":
+                    receipt["error"] = "denied"
+                elif status == "done":
+                    receipt["result"] = {}
                 client.job.return_value = receipt
-                self.assertEqual(call_tool(client, "mo2_job", {"job_id": "fixture"}), receipt)
+                if job_id == "fixture":
+                    self.assertEqual(call_tool(client, "mo2_job", {"job_id": "fixture"}), receipt)
+                else:
+                    reply = mcp_server.dispatch({"method": "tools/call", "params": {
+                        "name": "mo2_job", "arguments": {"job_id": "fixture"}}}, client)
+                    self.assertTrue(reply["isError"])
+                    detail = json.loads(reply["content"][0]["text"])
+                    self.assertEqual(detail["job_id"], "fixture")
+                    self.assertTrue(detail["pending"])
+                    self.assertNotIn("result", detail)
         client.call.assert_not_called()
 
 

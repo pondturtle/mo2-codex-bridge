@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLabel,
 
 from .audit_log import append_audit
 from .common import VERSION, RemovedActionError, removed_action_message, write_json
-from .operations import Operations, READ_ACTIONS, WRITE_ACTIONS
+from .operations import Operations, ProfileSelectionRefused, READ_ACTIONS, WRITE_ACTIONS
 from .session_file import acquire_bridge_owner, publish_session, remove_owned_session
 from .transport import LocalTransport
 from .job_store import JobStore, SubmissionQueueFull, WritePermissionDenied, public_job
@@ -159,7 +159,7 @@ class BridgePlugin(mobase.IPluginTool):
         self.ops.archive_installer = self.archive_installer
         self.jobs = JobStore(self.data)
         self.ops.link_job_backup = lambda backup: self.jobs.link_backup(self.active_job, backup)
-        self.ops.recovery_job = self.jobs.cached_for_recovery
+        self.ops.recovery_job = lambda job_id: self.jobs.cached_for_recovery(job_id)
         self.ops.report_job_phase = lambda phase: self.jobs.report_phase(getattr(self, 'active_job', None), phase)
         self.ops.staged_inspection_interruption = lambda: self.active_staged_inspection
         try:
@@ -172,7 +172,7 @@ class BridgePlugin(mobase.IPluginTool):
             self.ops.running.script_extender = lambda: organizer.gameFeatures().gameFeature(mobase.ScriptExtender)
         self.ops.running.mods_path = lambda: organizer.modsPath()
         self.ops.running.game_data_path = lambda: organizer.managedGame().dataDirectory().absolutePath()
-        self.ops.job_retention = self.jobs.describe
+        self.ops.job_retention = lambda: self.jobs.describe()
         observe = getattr(getattr(self.ops, 'conflict_scans', None), 'observe', None)
         if observe is not None:
             observe(organizer)
@@ -351,7 +351,7 @@ class BridgePlugin(mobase.IPluginTool):
         # controls and uses row zero to open the profile manager.
         index = combo.findText(name) if combo is not None and combo.isEnabled() else -1
         if index <= 0 or combo.itemText(index) != name:
-            raise ValueError('MO2 profile selector does not contain this profile')
+            raise ProfileSelectionRefused('MO2 profile selector does not contain this profile')
         combo.setCurrentIndex(index)
 
     def before_native_write(self):
@@ -430,27 +430,36 @@ class BridgePlugin(mobase.IPluginTool):
 
     def refresh_sync(self):
         """Wait for MO2's documented asynchronous refresh without blocking Qt events."""
+        import time
+
         # Do not pump an unrelated Qt event loop between a caller's final
         # authorization and refresh(True), which can itself save profile data.
         phase = 'before_request'
         try:
-            self.wait_for_native_idle(wait=False)
+            started = time.monotonic()
+            self.wait_for_native_idle(wait=False, started=started)
+            authorize = getattr(getattr(self, 'ops', None), 'refresh_authority', None)
+            if authorize is not None:
+                authorize()
+            if time.monotonic() >= started + 15:
+                raise RuntimeError('MO2 refresh preflight timed out before the request.')
             phase = 'request'
             self._refresh_pending = True
             try:
                 self.organizer.refresh(True)
                 phase = 'completion'
-                if not self.wait_for_native_refresh():
-                    raise RuntimeError('Could not observe the requested MO2 rebuild. Inspect the job before retrying.')
+                self.wait_for_native_refresh(require_rebuild=True, started=started)
             finally:
                 self._refresh_pending = False
             phase = 'after_completion'
-            self.wait_for_native_idle(wait=False)
+            self.wait_for_native_idle(wait=False, started=started)
         except Exception as error:
             error.bridge_failure = {**getattr(error, 'bridge_failure', {}), 'refresh_phase': phase}
             raise
 
-    def wait_for_native_idle(self, *, wait=True):
+    def wait_for_native_idle(self, *, wait=True, started=None):
+        import time
+
         # OrganizerCore::refreshDirectoryStructure discards overlapping work.
         # A queued callback can itself start another rebuild. Require an
         # immediate callback, not just a disconnected subscription.
@@ -458,48 +467,134 @@ class BridgePlugin(mobase.IPluginTool):
         # Keep nested reads and refreshes out until the native stack returns.
         if getattr(self, '_refresh_pending', False):
             raise RuntimeError('A bridge refresh is still in progress.')
+        if started is None:
+            started = time.monotonic()
         if wait:
             self._refresh_pending = True
             try:
-                if not self.wait_for_native_refresh():
+                if not self.wait_for_native_refresh(started=started):
                     return
             finally:
                 self._refresh_pending = False
         idle = []
-        if self.organizer.onNextRefresh(lambda: idle.append(True), True) or not idle:
+        queued = self.organizer.onNextRefresh(lambda: idle.append(True), True)
+        if queued is not False or idle != [True]:
             raise RuntimeError('MO2 started another refresh. Inspect live state before retrying.')
+        now = time.monotonic()
+        if now >= started + 15:
+            error = RuntimeError('MO2 refresh timed out during idle confirmation. Inspect the job before retrying.')
+            error.bridge_failure = {'refresh_wait': {'outcome': 'timeout', 'budget_ms': 15000,
+                'elapsed_ms': int((now - started) * 1000), 'queued': False,
+                'callback_observed': True, 'timer_fired': False, 'early_wakes': 0}}
+            raise error
 
-    def wait_for_native_refresh(self):
-        loop = None
-        done = False
+    def wait_for_native_refresh(self, *, require_rebuild=False, started=None):
+        from math import ceil
+        import time
+
+        if started is None:
+            started = time.monotonic()
+        limit = started + 15
+        loop = queued = None
+        callback_at = first_wake = None
+        early_wakes = 0
+        expired = stalled = False
+
+        def check_time():
+            nonlocal outcome
+            now = time.monotonic()
+            if expired or now >= limit:
+                outcome = 'timeout'
+                raise RuntimeError('MO2 refresh timed out. Inspect live state before retrying.')
+            if getattr(self, 'stopping', False):
+                outcome = 'stopping'
+                raise RuntimeError('MO2 stopped during refresh. Inspect the job before retrying.')
+            return now
 
         def completed():
-            nonlocal done
-            done = True
-            if loop is not None:
+            nonlocal callback_at
+            if callback_at is not None:
+                return
+            callback_at = time.monotonic()
+            if loop is not None and not expired and not stalled:
                 loop.quit()
 
-        queued = self.organizer.onNextRefresh(completed, True)
-        if done:
-            if queued:
-                raise RuntimeError('MO2 reported an inconsistent refresh callback.')
-            return False
-        if not queued:
-            raise RuntimeError('MO2 refresh callback is unavailable. Inspect live state before retrying.')
-        loop = QEventLoop()
-        timeout = QTimer()
-        timeout.setSingleShot(True)
-        timeout.timeout.connect(loop.quit)
+        def wake():
+            # A Qt timeout is a wakeup, not elapsed-time evidence. Rearm
+            # inside the same loop. Never re-enter it after an outside quit.
+            nonlocal first_wake, early_wakes, expired, stalled
+            if loop is None or callback_at is not None or expired or stalled:
+                return
+            now = time.monotonic()
+            if first_wake is None:
+                first_wake = now
+            if now >= limit:
+                expired = True
+            elif early_wakes < 32:
+                early_wakes += 1
+                try:
+                    timeout.start(ceil((limit - now) * 1000))
+                    return
+                except Exception:
+                    # Do not let a Python exception escape a Qt slot.
+                    stalled = True
+            else:
+                stalled = True
+            loop.quit()
+
+        outcome = 'subscription_failed'
         try:
-            timeout.start(15000)
-            loop.exec()
-        finally:
-            timeout.stop()
-            # A late callback must not hold or signal a completed event loop.
+            check_time()
+            queued = bool(self.organizer.onNextRefresh(completed, True))
+            check_time()
+            if callback_at is not None:
+                if queued:
+                    outcome = 'inconsistent_callback'
+                    raise RuntimeError('MO2 reported an inconsistent refresh callback.')
+                if require_rebuild:
+                    outcome = 'immediate_idle'
+                    raise RuntimeError('Could not observe the requested MO2 rebuild. Inspect the job before retrying.')
+                return False
+            if not queued:
+                outcome = 'callback_unavailable'
+                raise RuntimeError('MO2 refresh callback is unavailable. Inspect live state before retrying.')
+            outcome = 'wait_failed'
+            loop = QEventLoop()
+            timeout = QTimer()
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(wake)
+            exit_code = None
+            try:
+                timeout.start(ceil((limit - check_time()) * 1000))
+                check_time()
+                if callback_at is None and not stalled:
+                    exit_code = loop.exec()
+            finally:
+                # A late callback must not hold or signal a completed event loop.
+                loop = None
+                timeout.stop()
+                timeout = None
+            # A callback runs before refreshLists on the native stack. It
+            # and the return to Python both have to beat the same deadline.
+            check_time()
+            if stalled:
+                outcome = 'timer_unreliable'
+                raise RuntimeError('MO2 refresh timer could not sustain the wait. Inspect the job before retrying.')
+            if callback_at is None or (type(exit_code) is int and exit_code != 0):
+                outcome = 'loop_exited'
+                raise RuntimeError('MO2 refresh wait ended before confirmation. Inspect the job before retrying.')
+            return True
+        except Exception as error:
             loop = None
-        if not done:
-            raise RuntimeError('MO2 refresh timed out. Inspect live state before retrying.')
-        return True
+            details = {'outcome': outcome, 'elapsed_ms': int((time.monotonic() - started) * 1000),
+                       'budget_ms': 15000, 'queued': queued, 'callback_observed': callback_at is not None,
+                       'timer_fired': first_wake is not None, 'early_wakes': early_wakes}
+            if callback_at is not None:
+                details['callback_ms'] = int((callback_at - started) * 1000)
+            if first_wake is not None:
+                details['first_timer_ms'] = int((first_wake - started) * 1000)
+            error.bridge_failure = {**getattr(error, 'bridge_failure', {}), 'refresh_wait': details}
+            raise
 
     def start(self, main_window):
         if (self.owner_error is not None or self.stopping or self.server is not None
@@ -800,7 +895,8 @@ class BridgePlugin(mobase.IPluginTool):
                 raise RuntimeError('Close the current MO2 dialog before inspecting saved profile settings')
             operation_started = True
             result = self.ops.dispatch(job['action'], job['params'])
-            if job['action'] == 'update_archive':
+            if (job['action'] == 'update_archive' or
+                    (job['action'] == 'set_mod_active' and result.get('plugin_lists_verified') is False)):
                 result['job_id'] = job['job_id']
             finish_phase(job)
             job.update(status='done', result=result)

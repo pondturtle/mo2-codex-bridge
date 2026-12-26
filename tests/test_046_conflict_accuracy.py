@@ -53,10 +53,14 @@ class ConflictAccuracyTests(unittest.TestCase):
         path = self.competing()
         path.parent.mkdir()
         path.touch()
-        infos = self.file_infos([])
+        # Prove the index identifies the same path as loose. A new physical
+        # file alone no longer establishes this after an archive was indexed.
+        entries = [SimpleNamespace(filePath=str(path), origins=['A', 'B'], archive='')]
+        infos = self.file_infos(entries)
         row = self.pair('loose', 'A')
         self.assertEqual(Path(row['winning_physical_path']), path)
-        infos.assert_not_called()
+        self.assertEqual(infos.call_count, 2)
+        entries.clear()
         path.unlink()
         row = self.pair('unknown')
         self.assertEqual(row['origins_in_priority_order'], ['A', 'B'])
@@ -207,6 +211,7 @@ class ConflictAccuracyTests(unittest.TestCase):
         path.touch()
         self.organizer.ml.displayName = lambda name: 'Localized display' if name == 'A' else name
         self.index(['A', 'Data', 'B'], path.parent.parent)
+        test_conflict_reporting.confirm_loose(self.organizer, path.parent.parent, [self.relative], ['A', 'Data', 'B'])
         row = self.pair('loose', 'A')
         self.assertEqual(row['origins_in_priority_order'], ['A', 'Data', 'B'])
         self.index(['Localized display', 'B'], path.parent.parent)
@@ -217,6 +222,7 @@ class ConflictAccuracyTests(unittest.TestCase):
         # Unicode lowercasing maps Kelvin sign to k. Windows ordinal upcasing
         # keeps this symbol distinct from the ordinary ASCII letter.
         self.index(['B', 'K', '\u212a'], self.mod_folder)
+        test_conflict_reporting.confirm_loose(self.organizer, self.mod_folder, [self.relative], ['B', 'K', '\u212a'])
         row = self.pair('loose', 'B')
         self.assertEqual(row['other_providers'], ['K', '\u212a'])
         self.assertEqual(row['relationship'], 'wins')

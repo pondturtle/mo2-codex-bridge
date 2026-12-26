@@ -291,6 +291,12 @@ def choose(owner, params):
     # A permissions callback may have replaced the dialog, control or page.
     if state(owner).get('dialog_revision') != current['dialog_revision']:
         raise _InstallerStateChanged('Installer changed before selection')
+    # Also covers automatic Quick Install. A nested installer event loop
+    # can outlive the context in which installMod was authorized.
+    try:
+        owner.ops.check_game()
+    except ValueError as error:
+        raise _InstallerPreflightRefusal(str(error), job_id) from error
     evidence = getattr(owner, '_archive_install_evidence', None)
     parent = owner.active_job
     target = owner.installer_controls[current['controls'][0]['id']]

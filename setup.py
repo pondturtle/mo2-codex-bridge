@@ -19,9 +19,9 @@ from pathlib import Path
 
 # Separate release pins so setup need not import code it has not checked.
 # They detect mixed extractions, not replacement of the installer itself.
-VERSION = '0.5.0'
-COMPONENT_SHA256 = '4a2595ccff62ff07d3af33fc09f9c540821666b09daf06cee764a9ec6062daef'
-CONNECTOR_SHA256 = '3edd93e42f998a8bc20b3285384ab70b0d8e90b7a7bc83eebe8e404cdae8f9ba'
+VERSION = '0.5.4'
+COMPONENT_SHA256 = '3a0cab7f2cfa7dde8bfcb4defe817687d27a91364270b45312dce18484835f47'
+CONNECTOR_SHA256 = 'e03e25be8efce7bee318668ab67565610c5804daa91748d9433df3d1b086900d'
 RECORD = '.bridge-install.json'
 CONNECTOR = 'mo2_bridge.pyz'
 CONNECTOR_RECORD = '.bridge-connector.json'
@@ -38,7 +38,7 @@ REQUIRED = {'__init__.py', 'common.py', 'dialogs.py', 'operations.py', 'persiste
             'mod_rename.py', 'native_rename_model.py', 'staged_payload.py', 'staged_recovery.py',
             'staged_resume.py', 'recovery_history.py', 'recovery_storage.py', 'audit_log.py',
             'mo2_settings.py', 'prospective_plugins.py', 'plugin_identity.py', 'nexus_archive_hashes.py', 'plugin_order_locks.py',
-            'profile_state_diff.py', 'disk_work.py', 'agent_reads.py'}
+            'profile_state_diff.py', 'disk_work.py', 'agent_reads.py', 'game_capabilities.py'}
 
 
 class SetupInstallError(RuntimeError):
@@ -138,7 +138,7 @@ def ensure_mo2_closed():
         raise ValueError('Close MO2 before installing or upgrading its bridge')
 
 
-def inventory(root):
+def inventory(root, *, collect_source=None):
     root = Path(root)
     if not root.exists():
         return None
@@ -159,6 +159,8 @@ def inventory(root):
             raise ValueError('Unexpected file in bridge component; preserve and inspect it: ' + relative)
         raw = path.read_bytes()
         result[relative] = {'sha256': digest(raw), 'bytes': len(raw)}
+        if collect_source is not None and relative in REQUIRED:
+            collect_source[relative] = raw
     return result
 
 
@@ -201,13 +203,15 @@ def declared_version(raw):
 
 def source_payload(source):
     root = Path(source) / 'mo2_codex_bridge'
-    files = inventory(root)
+    # Use the exact bytes hashed on the first pass. Still independently
+    # inventory the complete tree after parsing and check the release pin.
+    payload = {}
+    files = inventory(root, collect_source=payload)
     if files is None or not REQUIRED <= set(files):
         raise ValueError('Bridge release is missing required modules')
     members = code_inventory(files)
     if members.keys() - REQUIRED:
         raise ValueError('Bridge release contains unexpected Python modules. Extract it into an empty directory.')
-    payload = {name: (root / name).read_bytes() for name in members}
     for name, raw in payload.items():
         for node in ast.walk(ast.parse(raw, filename=name)):
             if isinstance(node, ast.ImportFrom) and node.level:

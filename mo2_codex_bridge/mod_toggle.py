@@ -4,6 +4,7 @@ OrganizerCore::updateModsActiveState (2.5.2) switches only sole providers,
 saves the plugin lists even for an asset mod, and on disable does this before
 removing the origin. Do not repair a surprising result with more setters.
 """
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from .order_recovery import SKYRIM_SE_FULL_PLUGIN_LIMIT, validate_core_plugin_pr
 from .persistence import plugin_file_lines, require_known_activations
 from .plugin_identity import plugin_filename_key, windows_name_key
 from .plugin_order_locks import _affected, _refuse, verified_locks
-from .profile_usage import MAX_MODS, MAX_PLUGINS, _safe_stat
+from .profile_usage import MAX_MODS, MAX_PLUGINS, _bounded, _safe_stat
 from .prospective_plugins import (
     _activation_order, _inventory, activation_providers, incoming_wins, read_headers, read_provider_header,
 )
@@ -95,6 +96,93 @@ def _read_others(ops, others, budget, held=None):
                 raise ValueError('A provider folder has no stable identity: ' + origin)
         outside[key] = read_provider_header(Path(folders[origin][0]), origin, plugin, budget, held)
     return outside, folders
+
+
+def priority_plugin_headers(ops, view, name, held, *, planned=None, crossed=()):
+    """Prove current and prospective winners for active plugins in the moved mod.
+
+    Only this folder moves. Sample its top-level plugin names independently
+    of the index, including losing providers. Never infer the next winner
+    from the order of alternatives returned by getFileOrigins.
+    """
+    if not any(row['active'] for row in view['plugins']):
+        return {}
+    root, identity = checked_mod_folder(ops, name)
+    leaves = set()
+    with os.scandir(root) as items:
+        for entry in _bounded(items, 4096, 'Priority mod root entries'):
+            if entry.name[-4:].lower() in ('.esp', '.esm', '.esl'):
+                key = plugin_filename_key(entry.name)
+                if key in leaves:
+                    raise ValueError('Ambiguous plugin name in the moved folder')
+                leaves.add(key)
+    # A missing leaf must not hide an indexed collision. Check only
+    # incumbents in the crossed range, with no reads of unrelated headers.
+    target = windows_name_key(name)
+    peers = {windows_name_key(row['name']) for row in crossed if row['active'] or row['foreign']}
+    rows = {}
+    for plugin in view['plugins']:
+        if not plugin['active']:
+            continue
+        key = plugin_filename_key(plugin['name'])
+        if key in leaves:
+            if key in rows:
+                raise ValueError('Ambiguous active plugin in priority move')
+            rows[key] = plugin
+        elif peers:
+            owner = windows_name_key(plugin['origin'])
+            if owner == target or owner in peers:
+                origins = ops.o.getFileOrigins(plugin['name'])
+                if not isinstance(origins, (list, tuple)) or not all(isinstance(n, str) for n in origins):
+                    raise ValueError('MO2 plugin provider evidence is unavailable')
+                keys = set(map(windows_name_key, origins))
+                if target in keys and not peers.isdisjoint(keys):
+                    raise ValueError('Missing physical plugin for indexed priority collision: ' + plugin['name'])
+    if not rows:
+        return {}
+    if len(rows) > 256:
+        raise ValueError('Too many active plugins for bounded priority verification')
+    providers = _providers(ops, view, rows, rows)
+    # Only managed active folders with a verified location participate in
+    # a numeric plugin swap. Data and Overwrite have fixed precedence.
+    def ranks(mods):
+        result = {row['name']: row['priority'] for row in mods
+                  if row['active'] and not row['foreign'] and not row['separator']}
+        if any(windows_name_key(n) in ('data', 'overwrite') for n in result):
+            raise ValueError('A mod name collides with Data or Overwrite')
+        return result
+
+    current = ranks(view['mods'])
+    future = current if planned is None else ranks(planned)
+    current_files, changes = {}, {}
+    for key, origins in providers.items():
+        plugin = rows[key]['name']
+        if name not in origins:
+            raise ValueError('The moved plugin is absent from the MO2 index: ' + plugin)
+        def rank(origin, priorities):
+            if windows_name_key(origin) == 'data':
+                return -1
+            if windows_name_key(origin) == 'overwrite':
+                return len(view['mods'])
+            if origin not in priorities:
+                raise ValueError('Unverified plugin provider in priority move: ' + plugin)
+            return priorities[origin]
+        if max(origins, key=lambda origin: rank(origin, current)) != origins[0]:
+            raise ValueError('Plugin winner disagrees with active mod priority: ' + plugin)
+        winner = max(origins, key=lambda origin: rank(origin, future))
+        current_files[key] = (origins[0], plugin)
+        if winner != origins[0]:
+            changes[key] = (winner, plugin)
+
+    budget = [_HEADER_BUDGET]
+    headers, _ = _read_others(ops, current_files, budget, held)
+    next_headers, _ = _read_others(ops, changes, budget, held)
+    for key, header in headers.items():
+        if not _same_header(rows[key], header):
+            raise ValueError('Plugin winner differs from its physical header: ' + header['name'])
+    if not identity[1] or checked_mod_folder(ops, name) != (root, identity):
+        raise ValueError('Moved mod folder changed during priority verification')
+    return {key: (sorted(origins), next_headers.get(key, headers[key])) for key, origins in providers.items()}
 
 
 def _winners(ops, before, original, headers, name, active, locks):

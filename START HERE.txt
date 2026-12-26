@@ -1,8 +1,9 @@
-MO2 Codex Bridge 0.5.0
-======================
+MO2 Codex Bridge 0.5.4 Beta
+===========================
 
 For Windows and Mod Organizer 2.5.2 with Python plugin support.
-Tested with Skyrim Special Edition and Python 3.13 and 3.15.
+A full independent review of 0.5.4 has not been completed.
+Back up first and try this beta in a disposable MO2 instance.
 
 1. Extract the entire ZIP into a new, empty folder. Don't install it as
    a game mod. Finish any bridge jobs, close MO2 and disconnect the
@@ -28,7 +29,7 @@ Tested with Skyrim Special Edition and Python 3.13 and 3.15.
 
 4. If setup reports a problem, keep MO2 closed and open GUIDE.md.
    Otherwise, open MO2 and check Tools > MO2 Codex Bridge. Reconnect
-   Codex and ask it to confirm version 0.5.0 and your active profile.
+   Codex and ask it to confirm version 0.5.4 and your active profile.
 
 New installations start read-only. Check both permissions after an
 upgrade. Keep your own backups. Removing a mod affects shared files,

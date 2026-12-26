@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from client import BridgePendingError
 import test_035_quick_install_polling as polls
 import test_04rc4_panel as panel
 
@@ -44,6 +45,20 @@ class ObserverPollingTests(unittest.TestCase):
         self.assertEqual(self.optional_polls, [900, 1650, 2400])
 
     def test_wrong_action_cannot_claim_support(self):
+        with self.assertRaises(BridgePendingError) as caught:
+            self.run_install('update_archive')
+        self.assertEqual(caught.exception.job_id, 'install-job')
+        self.assertTrue(caught.exception.failure['pending'])
+        self.assertEqual(self.optional_polls, [])
+        self.assertEqual(self.choices, [])
+        self.assertEqual(self.submissions, ['update_archive'])
+
+    def test_legacy_observer_without_action_still_uses_normal_fallback(self):
+        def legacy(job_id):
+            job = self.job(job_id)
+            job.pop('action', None)
+            return job
+        self.client.job = legacy
         self.assertEqual(self.run_install('update_archive'), {'installed': True})
         self.assertEqual(self.optional_polls, [0, 750, 1500, 2250])
 

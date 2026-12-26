@@ -7,6 +7,7 @@ from itertools import islice
 from pathlib import Path
 
 from .common import contained_path, digest, relative_path_parts
+from .game_capabilities import SE_INIS, is_skyrim_se
 from .nexus_archive import _fingerprint, _read_handle
 from .profile_usage import _read_saved, _safe_stat, saved_profile_flags
 
@@ -14,13 +15,6 @@ _BOMS = {'utf-8': b'\xef\xbb\xbf', 'utf-16-le': b'\xff\xfe', 'utf-16-be': b'\xfe
 _ENCODINGS = {'utf-8', 'utf-8-sig', 'utf-16', 'utf-16-le', 'utf-16-be', 'cp1252'}
 _FILE_LIMIT = 1024 * 1024
 _FRAGMENT_LIMIT = 16 * 1024
-_SSE_INIS = {'skyrim.ini', 'skyrimprefs.ini', 'skyrimcustom.ini'}
-
-
-def is_skyrim_se(name):
-    return isinstance(name, str) and name.isascii() and name.lower() == 'skyrimse'
-
-
 _INVALID_INIS = 'Missing, ambiguous or unsupported Skyrim SE game INI declarations'
 
 
@@ -40,7 +34,11 @@ def declared_inis(game):
         names = game.iniFiles()
     except (AttributeError, RuntimeError, TypeError):
         raise ValueError(_INVALID_INIS) from None
-    if not isinstance(names, (list, tuple)) or len(names) != len(_SSE_INIS):
+    return ini_basenames(names, SE_INIS)
+
+
+def ini_basenames(names, expected):
+    if not isinstance(names, (list, tuple)) or len(names) != len(expected):
         raise ValueError(_INVALID_INIS)
     declared = {}
     for name in names:
@@ -48,7 +46,7 @@ def declared_inis(game):
             raise ValueError(_INVALID_INIS)
         relative = re.sub(r'^[A-Za-z]:[\\/]', '', name)
         leaf = relative_path_parts(relative, existing=True)[-1]
-        if not leaf.isascii() or leaf.lower() not in _SSE_INIS or leaf.lower() in declared:
+        if not leaf.isascii() or leaf.lower() not in expected or leaf.lower() in declared:
             raise ValueError(_INVALID_INIS)
         declared[leaf.lower()] = leaf
     return declared
@@ -60,7 +58,7 @@ def _local_settings_enabled(data):
 
 def profile_configuration_path(organizer, filename):
     """Resolve a saved local INI without calling MO2's repair-capable getters."""
-    if not isinstance(filename, str) or not filename.isascii() or filename.lower() not in _SSE_INIS:
+    if not isinstance(filename, str) or not filename.isascii() or filename.lower() not in SE_INIS:
         raise ValueError('Use a profile-local Skyrim SE game INI filename')
     declared = _declared_inis(organizer)
     root = Path(organizer.profilePath())

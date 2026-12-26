@@ -125,7 +125,9 @@ class PollTests(unittest.TestCase):
         def job(key):
             self.assertEqual(key, 'only')
             self.polls.append(round(clock[0], 5))
-            return {'job_id': key, 'status': 'done' if done and clock[0] >= done else 'running', 'result': 'ok'}
+            if done and clock[0] >= done:
+                return {'job_id': key, 'status': 'done', 'result': {'ok': True}}
+            return {'job_id': key, 'status': 'running'}
         obj = NS(submit=Mock(return_value={'job_id': 'only'}), job=job)
         with patch.object(client, 'time', NS(monotonic=lambda: clock[0], sleep=lambda t: clock.__setitem__(0, clock[0]+t))):
             result = client.BridgeClient.call(obj, action, {}, timeout)
@@ -140,7 +142,7 @@ class PollTests(unittest.TestCase):
         self.assertEqual(self.elapsed, 30.1)
         self.assertLess(len(self.polls), 80)
         self.assertEqual(self.polls[:3], [0, .15, .3])
-        self.assertEqual(self.run_call('status', 10, 4.1), 'ok')
+        self.assertEqual(self.run_call('status', 10, 4.1), {'ok': True})
         self.assertLessEqual(self.elapsed, 4.61)
 
     def test_interactive_calls_keep_short_cadence(self):

@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from test_bridge import LoadOrderMechanism
 from test_operation_fixes import OperationFixture, plugin_bytes
 from test_command_wrapper import CommandObserver
 from test_direct_tool_guard import DYNDOLOD, LODGEN
@@ -20,6 +21,7 @@ class LaunchReadOnlyIntegrationTests(OperationFixture):
         self.enterContext(patch('mo2_codex_bridge.plugin_order_locks.live_locked_names', return_value=()))
         self.organizer.managedGame = lambda: SimpleNamespace(
             gameShortName=lambda: "SkyrimSE", gameNexusName=lambda: "skyrimspecialedition",
+            loadOrderMechanism=lambda: LoadOrderMechanism.PluginsTxt,
             primaryPlugins=lambda: ["Master.esm"], enabledPlugins=lambda: [],
         )
         self.organizer.appVersion = lambda: SimpleNamespace(displayString=lambda *_: "2.5.2")

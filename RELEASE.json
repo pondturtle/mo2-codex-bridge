@@ -1,7 +1,7 @@
 {
-  "version": "0.5.0",
-  "display_version": "0.5",
-  "status": "Public release for MO2 2.5.2 on Windows.",
+  "version": "0.5.4",
+  "display_version": "0.5.4",
+  "status": "Public beta for MO2 2.5.2 on Windows. A full independent review of 0.5.4 has not been completed.",
   "upstream": "https://github.com/shadowpendant69/mo2-codex-bridge",
   "upstream_base": "54f490224a1ceec53fc54e2a640ee8e8ec6cc202",
   "license": "MIT",
@@ -11,16 +11,18 @@
     "3.15.2"
   ],
   "live_checks": [
-    "The corresponding release candidate passed nine disposable MO2 sessions on Windows with synthetic Skyrim Special Edition profiles.",
-    "Checks covered ZIP installation, update priority, two FOMOD choices, expected refusals and recovery information after restart.",
-    "Interrupted activation and timing races were simulated offline. The free Nexus download handoff remains unverified in live use."
+    "The test campaign included 26 disposable MO2 sessions across the beta code and a comparison build on Windows with synthetic Skyrim Special Edition profiles.",
+    "Checks included ZIP and FOMOD installation, staged updates, restart persistence, a two-provider priority change and a missing-master refusal.",
+    "The installed beta code also passed a read-only version, capability and profile check on regular MO2. No live mod changes were tested there.",
+    "Busy removal timing and three-provider replacement warnings have offline coverage only. The full three-provider sequence still needs native testing."
   ],
   "changes": [
-    "Preview mod toggles, inspect Overwrite and check multiple mods or file conflicts together.",
-    "Reduce repeated disk reads and shorten common replies.",
-    "Protect saved plugin choices and recheck update files, permissions and recovery records.",
-    "Check Nexus file identity during installation and require approval for unverified activation.",
-    "Improve recovery after an interrupted upgrade."
+    "Numeric priority moves check which mod would supply each affected plugin. The bridge can refuse a move if the new provider needs a missing master.",
+    "Replacement previews warn when several other mods could take over a plugin. File conflict checks recheck the winning mod for individual paths.",
+    "Mod removal and changes to dependent plugins require evidence that MO2 is idle. Shared renames check for ambiguous profile entries and external references.",
+    "Compact diagnostics can summarize plugin problems and show remaining plugin slots. You can also request mod flags and game details.",
+    "Refresh waits use a single deadline. After an interrupted update or partial change, the bridge keeps the original job ID and remaining checks visible.",
+    "Before changing a setup, the bridge checks the managed game and load order method. Changes still require Skyrim Special Edition."
   ],
-  "offline_regression_tests": 2897
+  "offline_regression_tests": 3139
 }

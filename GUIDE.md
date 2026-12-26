@@ -4,15 +4,19 @@
 
 ## Game support
 
-This release was tested on Windows with Mod Organizer 2.5.2 and Skyrim Special Edition. You’ll need MO2’s Python plugin support and a separate installation of Python for the connector. We tested the connector with Python 3.13 and 3.15.
+**0.5.4 Beta. A full independent review of 0.5.4 has not been completed.** Back up first and try the beta in a disposable instance. For the last stable release, see [stable 0.5.0](https://github.com/pondturtle/mo2-codex-bridge/releases/tag/v0.5.0).
 
-Some read-only tools may work with other games. The bridge currently relies on Skyrim SE for verified plugin changes, placing and renaming mods, comparing saved lists, editing profile INIs and checking plugin limits. Don’t assume a game is fully supported just because MO2 recognizes it.
+This beta targets Windows, Mod Organizer 2.5.2 and Skyrim Special Edition. You’ll need MO2’s Python plugin support and a separate installation of Python for the connector. We tested the connector with Python 3.13 and 3.15.
+
+The bridge checks which game MO2 manages and how it saves plugin order. It only changes mods, plugins, profiles or configuration when MO2 confirms Skyrim Special Edition with text-based load order. This prevents a change intended for one profile from altering shared file timestamps.
+
+Some inspections may work for other games. Reading game details for classic Skyrim does not enable changes. Nexus downloads have separate checks for the game and file you requested.
 
 The bridge still repeats a few of MO2’s rules. For example, it checks Skyrim’s INI filenames and guesses the original mod name from a backup folder. Treat a suggested match as a clue. Check the actual folder before acting on it.
 
 ## First installation
 
-1. Download **MO2-Codex-Bridge-0.5.0.zip** from [the 0.5 release](https://github.com/pondturtle/mo2-codex-bridge/releases/tag/v0.5.0). Extract the entire ZIP into an empty folder. Keep the files together.
+1. Download **MO2-Codex-Bridge-0.5.4-beta.zip** from the [0.5.4 Beta](https://github.com/pondturtle/mo2-codex-bridge/releases/tag/v0.5.4-beta) release. Extract the entire ZIP into an empty folder. Keep the files together.
 2. Close MO2. Open PowerShell in the extracted folder containing `setup.py`.
 3. Replace `C:\Tools\MO2` below with the folder containing your copy of `ModOrganizer.exe`. Run this command to see where setup will put the files.
 
@@ -42,7 +46,7 @@ In your client’s MCP settings, add a server named `mo2_bridge`. Copy the comma
 
 ### Check the connection
 
-Open MO2, select the profile you want and open **Tools → MO2 Codex Bridge**. Look for **Connection ready**. Enable the connector in Codex and ask it to confirm the bridge version and active profile. The release is **0.5** and the installed version is **0.5.0**.
+Open MO2, select the profile you want and open **Tools → MO2 Codex Bridge**. Look for **Connection ready**. Enable the connector in Codex and ask it to confirm the bridge version and active profile. The beta identifies itself as **0.5.4**.
 
 If Codex can see a different profile or installation, stop before allowing changes. The standard setup connects one MO2 installation per Windows user.
 
@@ -70,7 +74,7 @@ Use **Tools → MO2 Codex Bridge** to set permissions. Leave both boxes off if y
 
 Turning off general changes greys out the removal setting but remembers its value. Check it before turning general changes back on. To stop incoming requests entirely, disable the plugin in **Settings → Plugins**. After enabling it again, close games and tools and restart MO2 before making changes.
 
-**Keep your own backups.** Profiles share mod files. Even a change made on a test profile can affect other profiles. Before removal, verify the exact folder and all profiles that use it. The bridge checks plugin dependencies in the active profile only. Removal requires a local NTFS mods folder that the bridge can verify. Close other programs that could write to it. Don’t rely on the Recycle Bin.
+**Keep your own backups.** Profiles share mod files. Even a change made on a test profile can affect other profiles. Wait for MO2 to finish refreshing. Before removal, verify the exact folder and all profiles that use it. The bridge checks plugin dependencies in the active profile only. Removal requires a local NTFS mods folder that the bridge can verify. Close other programs that could write to it. Don’t rely on the Recycle Bin.
 
 The bridge keeps records of changes and copies of affected configuration and profile files. It does **not** copy a whole mod before removing it. You can ask how much space the records use. The report leaves files in place and tells you if it couldn’t count everything. The bridge can list MO2’s own mod backups. Use MO2 to create or restore them.
 
@@ -86,9 +90,13 @@ For simple ZIPs the bridge can compare installed files with the archive. Some FO
 
 ## Troubleshooting
 
+If Codex loses its connection, reconnect and check the original job ID before requesting any more changes. Restart MO2 cleanly when the Bridge reports an unconfirmed structural refresh or interrupted launch monitoring.
+
+A shared rename checks all profiles. An ambiguous row, an expired approval, more than 12,000 entries or more than 512 MiB stops the operation. A reported size can be a lower bound. If another program has occupied the old name, inspect both folders before attempting recovery.
+
 ### An install or update stopped
 
-Ask Codex to check the original job, the installed folders and which versions are active. A timeout can happen after files have been installed. Starting over could create a duplicate.
+Ask Codex to check the original job, the installed folders and which versions are active. A timeout can leave a disabled stage or an enabled mod whose saved state is uncertain. Check the original receipt and saved lists. Starting over could create a duplicate.
 
 Some interrupted ZIP updates can continue after a fresh check and your approval. If the switch had already started, both versions might be active. Check file winners, plugins and saved order before changing anything. If recovery records are missing or disagree, inspect the files manually.
 

@@ -120,6 +120,7 @@ class PrimaryInventoryIntegrationTests(unittest.TestCase):
     def optional_catalog(self):
         self.organizer.managedGame = lambda: types.SimpleNamespace(
             gameShortName=lambda: 'SkyrimSE',
+            loadOrderMechanism=lambda: test_bridge.LoadOrderMechanism.PluginsTxt,
             primaryPlugins=lambda: ['MASTER.ESM', OPTIONAL_PRIMARY])
 
     def test_full_restore_persists_with_absent_optional_primary(self):

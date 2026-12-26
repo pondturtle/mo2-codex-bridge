@@ -49,14 +49,14 @@ class PostInstallWaitTests(OperationFixture):
         self.read_identity = archive_worker.archive_identity
         self.gui_thread = get_ident()
 
-    def archive_identity(self, path, cancelled):
+    def archive_identity(self, path, cancelled, **options):
         if self.install_calls:
             self.worker_events.append((get_ident(), cancelled))
             self.post_started.set()
             if not self.release.wait(3):
                 raise AssertionError('The fixture did not release its post-install worker')
             self.before_post_read()
-        return self.read_identity(path, cancelled)
+        return self.read_identity(path, cancelled, **options)
 
     def wait(self, done, timeout_ms):
         self.assertEqual(get_ident(), self.gui_thread)

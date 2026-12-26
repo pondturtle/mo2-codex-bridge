@@ -16,6 +16,7 @@ class ModChangePlan:
     summary: dict
     evidence: dict
     apply: Callable
+    crossed_enabled_or_foreign: int | None = None
 
 
 class ModChangePreviews:
@@ -27,6 +28,7 @@ class ModChangePreviews:
     def _build(self, action, arguments, before, issued, *, resources=None):
         if not isinstance(action, str) or action not in self.builders:
             raise ValueError('Unsupported preview action')
+        self.ops.check_game(before)
         plan = self.builders[action](arguments, before, issued, resources)
         observed = self.ops.snapshot(include_version_notices=False, require_all_mods=True)
         if observed['revision'] != before['revision']:
@@ -58,12 +60,22 @@ class ModChangePreviews:
             if not self.ops.disk_work.read_available():
                 return defer_disk_read({**stopped, 'blocked_reason': 'Another bridge storage operation is active'},
                                        'preview_mod_change', params)
-        plan, token = self._build(action, arguments, before, int(time.monotonic()))
-        blocked = bool(self.ops.running)
+        issued = int(time.monotonic())
+        plan, token = self._build(action, arguments, before, issued)
+        # Age starts at the signed timestamp, not at delivery. Never promise
+        # even one more whole second than remains after potentially slow I/O.
+        remaining = int(issued + PREVIEW_LIFETIME_SECONDS - time.monotonic())
+        reason = None
+        if self.ops.running:
+            reason = 'A game or MO2-launched tool is running'
+        elif not 0 < remaining <= PREVIEW_LIFETIME_SECONDS:
+            reason = 'Preview expired or too close to expiry during planning. No approval token issued.'
+        if action == 'place_mod' and plan.crossed_enabled_or_foreign is not None:
+            response['crossed_enabled_or_foreign'] = plan.crossed_enabled_or_foreign
         return {
-            **response, 'plan_token': None if blocked else token,
-            'expires_in_seconds': None if blocked else PREVIEW_LIFETIME_SECONDS,
-            'blocked_reason': 'A game or MO2-launched tool is running' if blocked else None,
+            **response, 'plan_token': None if reason else token,
+            'expires_in_seconds': None if reason else remaining,
+            'blocked_reason': reason,
             **plan.summary,
         }
 

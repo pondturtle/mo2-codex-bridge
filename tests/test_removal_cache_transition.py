@@ -60,7 +60,11 @@ class RemovalCacheTransitionTests(base.OperationFixture):
         self.assertEqual(failure['recovery_details']['stage'],'refresh-after-native-remove')
         self.assertTrue(failure['changes_may_have_occurred'])
         self.assertIs(failure['recovery_details']['restoring_mod_files_requires_user_backup'], True)
-        self.assertIn('controlled invalid mod index',failure['observation_error'])
+        # A failed rebuild cannot safely probe the invalid native indexes.
+        self.assertEqual(self.invalid_snapshot_attempts, 0)
+        self.assertNotIn('observed_state', failure)
+        self.assertTrue(failure['model_refresh_required'])
+        self.assertIn('controlled native refresh failure', failure['message'])
         backup=self.ops.data/'backups'/failure['backup_id']
         self.assertIn(b'+Disposable', (backup/'saved-profile/modlist.txt').read_bytes())
         self.assertFalse((backup/'removed-mod').exists())

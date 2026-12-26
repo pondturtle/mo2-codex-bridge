@@ -52,6 +52,10 @@ def prepare_resume(ops, result, stage):
         key = _session_key(ops)
     except RuntimeError:
         return result
+    try:
+        ops.check_game()
+    except ValueError:
+        return {**result, 'eligible_for_resume_review': False, 'blockers': ['game_write_blocked']}
     expires = monotonic_ns() + _TTL_SECONDS * 1_000_000_000
     signature = _signature(key, expires, stage.authorization)
     return {**result, 'resume_token': f'v1.{expires}.{signature}',
@@ -200,6 +204,7 @@ def _resume(ops, params, backup, resources):
             claim['approval_revision'] = auth['revision']
         change.check_activation(current, intermediate, activation)
         stage.recheck_claim_slot(None)
+        ops.check_game(current)
         recheck_claim = _claim_stage(stage.claim_slot, claim)
         own_journal = contained_path(backup, RESUME_JOURNAL)
         record = {**claim, 'phase': 'activation_started'}

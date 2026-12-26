@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from .common import digest, safe_existing_name
+from .game_capabilities import game_support
 from .persistence import plugin_name_risks, plugin_name_warning
 from .planned_profile_state import PROFILE_FILES, expected_modlist
 from .plugin_identity import plugin_filename_key
@@ -186,14 +187,15 @@ def profile_state_diff(ops, params):
     }
     if compact:
         result['compact'] = True
-        result['next_read_only_check'] = {'action': 'snapshot', 'params': {}}
+        result['next_read_only_check'] = {'action': 'status', 'params': {'compact': True}}
         result['scope'] = ('Saved versus live rows. Order uses shared rows only. A missing row does not prove '
                            'an activation change. Repeat without compact for hashes and format.')
     if gaps:
         result.update(incomplete=True, reason='The live MO2 inventory is incomplete', **gaps)
     game = ops.o.managedGame()
-    if game.gameShortName().casefold() != 'skyrimse':
-        return {**result, 'reason': 'Native profile comparison supports Skyrim Special Edition only'}
+    support = game_support(game, getattr(ops, 'm', None))
+    if not support['supported']:
+        return {**result, 'reason': 'Native profile comparison supports Skyrim Special Edition only with PluginsTxt'}
     folder = Path(before['profile_path'])
     if not folder.is_absolute():
         return {**result, 'reason': 'MO2 did not report an absolute active profile directory'}
@@ -243,6 +245,8 @@ def profile_state_diff(ops, params):
         return {**result, 'files': {}, 'reason': 'MO2 profile or revision changed during the comparison'}
     second = _saved_observations(folder)
     changed = _final_observations(folder, first, second)
+    if support != game_support(ops.o.managedGame(), getattr(ops, 'm', None)):
+        return {**result, 'files': {}, 'reason': 'Game or load order mechanism changed during the comparison'}
     if (ops.o.profileName(), ops.o.profilePath()) != (profile, before['profile_path']):
         return {**result, 'files': {}, 'reason': 'MO2 profile changed during the comparison'}
     try:

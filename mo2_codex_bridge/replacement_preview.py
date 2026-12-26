@@ -132,6 +132,22 @@ def preview_mod_replacement(ops, params):
                                                            if key in old_plugins and key not in headers],
             "scope": "Current-profile plugin providers, headers and enabled states. New plugin enabled "
                      "defaults, asset winners, records and effects on saves require separate evidence."}
+    # This models a final state. A standalone toggle has a stricter rule
+    # when the retiring winner would have multiple unranked fallbacks.
+    # Reuse the revalidated inputs. Absence of a warning grants no approval.
+    if not blockers:
+        for key in affected:
+            if key not in old_plugins:
+                continue
+            alternatives = providers[key]["same_name_alternatives"]
+            incoming = key in headers and all(windows_name_key(n) != replacement_key for n in alternatives)
+            if len(alternatives) + incoming > 1:
+                report["standalone_disable"] = {
+                    "reason": "multiple_fallback_providers", "plugin": original[key]["name"],
+                    "message": "Stop before placement. If the old mod still wins after enabling, "
+                               "a separate disable would refuse. Review provider order and asset winners.",
+                }
+                break
     if len(json.dumps(report, ensure_ascii=True).encode("ascii")) > _MAX_REPORT_BYTES:
         raise ValueError("The replacement preview exceeds the report size limit")
     return report

@@ -10,6 +10,12 @@ from unittest.mock import patch
 import test_bridge
 
 
+def confirm_loose(organizer, root, paths, origins):
+    """Provide explicit index metadata independently of the files being verified."""
+    members = [SimpleNamespace(filePath=str(root / name), origins=origins, archive='') for name in paths]
+    organizer.findFileInfos = lambda folder, accept: [row for row in members if accept(row)]
+
+
 class ConflictReportingTests(unittest.TestCase):
     setUp_bridge = test_bridge.BridgeTests.setUp
     tearDown = test_bridge.BridgeTests.tearDown
@@ -42,6 +48,7 @@ class ConflictReportingTests(unittest.TestCase):
         self.competing_file()
         self.organizer.ml.active.discard('B')
         self.index(['A'], self.root / 'mods/A')
+        confirm_loose(self.organizer, self.root / 'mods/A', [self.relative], ['A'])
         before = self.ops.snapshot()
         result = self.scan()
         row, = result['conflicts']

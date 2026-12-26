@@ -15,7 +15,7 @@ from test_virtualized_tool_guard import DATA, MODS, PANDORA, VirtualizedObserver
 class StatusObservationTests(unittest.TestCase):
     def setUp(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
-        self.ops = Operations(SimpleNamespace(profileName=lambda: 'Test'), None, Path(root), None)
+        self.ops = Operations(SimpleNamespace(profileName=lambda: 'Test', managedGame=FakeGame), None, Path(root), None)
         self.ops.job_retention = lambda: {'read_receipt_seconds': 300}
         self.client = SimpleNamespace(call=lambda action, params, timeout: self.ops.dispatch(action, params))
         self.observer = FakeObserver()

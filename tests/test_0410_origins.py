@@ -52,6 +52,7 @@ class DualOrigins(unittest.TestCase):
         for expected, other in [('B', self.name), (self.name, 'B'), ('B', self.name)]:
             if self.organizer.ml.order[-1] != expected:
                 self.organizer.ml.setPriority('B', int(expected=='B'))
+            test_conflict_reporting.confirm_loose(self.organizer, self.roots[expected], [self.bsa], [expected, other])
             results = self.reports()
             for row in results:
                 self.assertEqual(row['origins_in_priority_order'], [expected, other])

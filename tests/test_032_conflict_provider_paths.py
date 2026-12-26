@@ -22,6 +22,7 @@ class ConflictProviderPathTests(unittest.TestCase):
     def test_unrelated_overwrite_link_does_not_veto_an_indexed_mod_winner(self):
         winner = self.file(self.relative)
         self.index(['B'], self.mod_folder)
+        test_conflict_reporting.confirm_loose(self.organizer, self.mod_folder, [self.relative], ['B'])
         unrelated = Path(self.organizer.overwritePath()) / 'textures'
         original = Path.is_junction
         with patch.object(Path, 'is_junction', lambda path: path == unrelated or original(path)):
@@ -57,6 +58,7 @@ class ConflictProviderPathTests(unittest.TestCase):
         overwrite.joinpath(self.relative).parent.mkdir()
         overwrite.joinpath(self.relative).write_bytes(b'actual overwrite')
         self.index(['Overwrite'], overwrite)
+        test_conflict_reporting.confirm_loose(self.organizer, overwrite, [self.relative], ['Overwrite'])
         overwritten = self.report()
         self.assertEqual(overwritten['current_winner'], 'Overwrite')
         self.assertEqual(Path(overwritten['winning_physical_path']), overwrite / self.relative)

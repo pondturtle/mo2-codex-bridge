@@ -247,10 +247,10 @@ class ArchiveWorkerTests(ArchiveWorkerFixture):
     def test_early_wait_return_surfaces_completed_post_install_worker_error(self):
         read_identity = archive_worker.archive_identity
 
-        def read_with_post_install_error(path, cancelled):
+        def read_with_post_install_error(path, cancelled, **options):
             if self.install_calls:
                 raise OSError('fixture archive-access failure')
-            return read_identity(path, cancelled)
+            return read_identity(path, cancelled, **options)
 
         def wait_without_final_notification(done, timeout):
             self.assertTrue(self.wait_for_worker(done, timeout))
@@ -273,11 +273,11 @@ class ArchiveWorkerTests(ArchiveWorkerFixture):
         started, release = Event(), Event()
         read_identity = archive_worker.archive_identity
 
-        def hold_post_install_worker(path, cancelled):
+        def hold_post_install_worker(path, cancelled, **options):
             if self.install_calls:
                 started.set()
                 self.assertTrue(release.wait(3))
-            return read_identity(path, cancelled)
+            return read_identity(path, cancelled, **options)
 
         def wait_until_installed(done, timeout):
             if not self.install_calls:

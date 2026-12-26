@@ -147,8 +147,9 @@ class IncompleteReadTests(unittest.TestCase):
         return self.ops.dispatch(action, params)
 
     def test_stale_plugin_evidence_withheld_until_priority_rebuild(self):
+        from test_operation_fixes import plugin_bytes
         for mod in self.ml.order:
-            (self.root / 'mods' / mod / 'Child.esp').write_bytes(mod.encode())
+            (self.root / 'mods' / mod / 'Child.esp').write_bytes(plugin_bytes(light=mod == 'A'))
         pl = self.organizer.pl
         pl.origin = lambda name: self.organizer.getFileOrigins(name)[0] if name == 'Child.esp' else 'Data'
         pl.isLightFlagged = lambda name: name == 'Child.esp' and pl.origin(name) == 'A'

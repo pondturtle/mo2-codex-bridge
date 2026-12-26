@@ -131,6 +131,14 @@ class ReplyTests(unittest.TestCase):
                 self.assertEqual(job['result'], value)
             for change in ({'job_id': 'other'}, {'status': 'running'}, {'status': 'failed'}, {'action': 'status'}):
                 self.bridge.job.return_value = {**job, **change}
-                self.assertEqual(json.loads(self.text('mo2_job', {'job_id': 'abc', 'compact': True})),
-                                 self.bridge.job.return_value)
+                # Direct lookup has no expected action. Mismatched identity
+                # and unfinished or failed replies carrying a result are invalid.
+                invalid = 'action' not in change
+                result = json.loads(self.text('mo2_job', {'job_id': 'abc', 'compact': True}, error=invalid))
+                if invalid:
+                    self.assertEqual(result['job_id'], 'abc')
+                    self.assertTrue(result['pending'])
+                    self.assertNotIn('result', result)
+                else:
+                    self.assertEqual(result, self.bridge.job.return_value)
 

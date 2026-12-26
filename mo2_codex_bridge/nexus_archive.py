@@ -410,7 +410,7 @@ def _scan(path, selector, **options):
 
 
 def _scan_targets(path, selectors, *, cancelled=None, previous_names=None, expected=None,
-                  expected_only=False, proof=None, blockers=None):
+                  expected_only=False, proof=None, blockers=None, partial_flags=None):
     files = _download_files(path, cancelled)
     groups = [{} for _ in selectors]
     if selectors == [None]:
@@ -467,6 +467,12 @@ def _scan_targets(path, selectors, *, cancelled=None, previous_names=None, expec
                 rivals[index].append((name, "ambiguous_identity"))
             continue
         rows = groups[index]
+        if partial_flags is not None and name_key.endswith(_UNFINISHED + _META):
+            # Only a single matching row can use this observation. Do not
+            # retain arbitrary sidecar values, even in a private worker result.
+            flags = {"true": True, "false": False}
+            partial_flags.update(key=archive_key, paused=flags.get(values.get("paused")),
+                                 removed=flags.get(values.get("removed")))
         ready = (Path(archive_key).suffix in INSTALLABLE_ARCHIVE_EXTENSIONS
                  and name_key == archive_key + _META and archive_key in files
                  and archive_key + _UNFINISHED not in files
@@ -766,6 +772,15 @@ def _current_nexus_handoff(root, identity, handoff, *, sampled, read_only, held)
         info = _file_info(root / name)
         if (info.st_dev, info.st_ino) != known_identity or not minimum <= info.st_size <= limit:
             return False
+    observation = handoff.get("_partial_sample")
+    if observation is not None:
+        # A status sample is informational only. Sample the latest size
+        # under the same metadata and inventory checks, without opening it.
+        try:
+            info = _file_info(root / observation["name"])
+            observation["stamp"] = _fingerprint(info)
+        except (OSError, ValueError):
+            observation["stamp"] = None
     return _finish_inventory_check(root, identity, directory, handoff["files"])
 
 
@@ -1153,6 +1168,8 @@ def revalidate_existing_archive(downloads_root, target, baseline, evidence, *, c
                                      single=True, read_only=True, raise_on_limit=raise_on_limit)
         root, identity = _matching_root(downloads_root, baseline)
         proof = evidence["_classification_proof"]
+        if handoff is not None and "_partial_sample" in evidence:
+            handoff["_partial_sample"] = evidence["_partial_sample"]
         return (proof["status"] == evidence["status"] and proof["target"] == target
                 and _classification_matches(root, identity, proof, cancelled=cancelled, handoff=handoff))
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
@@ -1194,11 +1211,19 @@ def _inspect_archive(downloads_root, target, baseline, cancelled, digests, *, ve
             include_absence = False  # Still report ordinary progress, never infer absence.
     blockers = []
     previous = set(baseline["names"]) if include_absence else None
+    partial_flags = {} if include_absence else None
     files, rows = _scan(root, selector, cancelled=cancelled, proof=sidecars,
-                        previous_names=previous, expected=expected, blockers=blockers)
+                        previous_names=previous, expected=expected, blockers=blockers, partial_flags=partial_flags)
     result = _inspect_rows(root, identity, target, baseline, selector, _classification_proof(files, sidecars, before),
                            rows, cancelled=cancelled, digests=digests, verify_initial_scan=verify_initial_scan,
                            defer_warm_recheck=defer_warm_recheck)
+    if partial_flags and not blockers and result["status"] == "incomplete":
+        try:
+            payload, meta = _transfer_paths(root, files, partial_flags.pop("key"), False)
+            result["_partial_sample"] = dict(partial_flags, name=payload.name,
+                                             meta=sidecars[meta.name.casefold()])
+        except ValueError:
+            pass  # An incomplete row does not necessarily have an exact partial pair.
     if include_absence and result["status"] in {"waiting", "metadata_only"}:
         try:
             if blockers:

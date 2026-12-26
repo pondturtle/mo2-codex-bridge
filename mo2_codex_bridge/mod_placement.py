@@ -226,5 +226,7 @@ def build_placement(ops, params, before, issued):
             result['priority_index_refreshed'] = True
         return result
 
-    return ModChangePlan(summary, evidence, apply)
+    # Only the preview needs this count. Keep the signed crossing list intact.
+    return ModChangePlan(summary, evidence, apply,
+                         crossed_enabled_or_foreign=sum(1 for row in crossed if _indexed_provider(row)))
 

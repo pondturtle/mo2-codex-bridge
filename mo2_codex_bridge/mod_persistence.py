@@ -109,7 +109,7 @@ class ModListPersistence:
     def verify(self, mods, check_live, *, plugin_check=None, final_check=None, final_pins=None,
                check_pending=None):
         reason = ['Saved mod order has not matched the planned state']
-        prior_bytes = prior_rows = None
+        prior_bytes = prior_rows = pending_order = None
 
         def parse(data):
             # Reuse only parsing, within this wait. Every observation still
@@ -125,6 +125,19 @@ class ModListPersistence:
             return rows
 
         def saved(checked, final):
+            nonlocal pending_order
+            if not checked and pending_order is not None:
+                # An unchanged list still contains the unavailable row. Skip
+                # only negative probes. Never reuse this for a final check.
+                try:
+                    order = observe_saved_lists(self.profile[1], ('loadorder.txt',), [MAX_PROFILE_LIST_BYTES],
+                                                file_limit=MAX_PROFILE_LIST_BYTES, organizer=self.o)
+                except (OSError, ValueError):
+                    return False
+                if order['loadorder.txt'][1] == pending_order:
+                    return False
+                pending_order = None
+                checked = True
             view = check_live() if checked else None
             if final and final_check:
                 final_check(view)
@@ -154,7 +167,14 @@ class ModListPersistence:
                                                 file_limit=MAX_PROFILE_LIST_BYTES, organizer=self.o)
                     matches, reason[0] = self._compare_saved(lists['modlist.txt'][1], self.expected_rows(mods), parse)
                     if matches:
-                        plugin_check(view, {key: data for key, (_, data, _) in lists.items()})
+                        exact = plugin_check(view, {key: data for key, (_, data, _) in lists.items()}, final=final)
+                        if not exact and not final:
+                            # A compatible inactive pair can precede MO2's
+                            # clean save. At the deadline the caller reports
+                            # residual rows separately from the verified mod.
+                            matches = False
+                            if len(lists['loadorder.txt'][1]) <= 256 * 1024:
+                                pending_order = lists['loadorder.txt'][1]
                 except (OSError, ValueError) as error:
                     reason[0] = 'Saved profile lists could not be verified: ' + str(error)
                     return False
